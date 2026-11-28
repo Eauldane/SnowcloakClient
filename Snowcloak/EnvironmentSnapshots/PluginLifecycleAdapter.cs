@@ -6,15 +6,13 @@ namespace Snowcloak.EnvironmentSnapshots;
 
 internal sealed class PluginLifecycleAdapter(IDalamudPluginInterface pi)
 {
-    private static readonly Guid SupportedModule = new("9a6f3e4f-c2f0-46f4-b211-7013dde20a8b");
+    // Dalamud's internal lifecycle - if it breaks check Inspect and ChangeOneAsync
     private const BindingFlags Members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private Task? _pending;
 
     public void Validate(IEnumerable<string> names)
     {
         if (_pending is { IsCompleted: false }) throw new InvalidOperationException("A plugin lifecycle operation is still running. Sync suspended.");
-        if (typeof(IDalamudPluginInterface).Module.ModuleVersionId != SupportedModule)
-            throw new NotSupportedException("Automatic restore lifecycle is unsupported for this Dalamud build.");
         foreach (var name in names) Inspect(name);
     }
 
@@ -27,7 +25,7 @@ internal sealed class PluginLifecycleAdapter(IDalamudPluginInterface pi)
     private bool Loaded(string name) => pi.InstalledPlugins.Single(p => p.InternalName == name).IsLoaded;
     private (object Local, MethodInfo Unload, MethodInfo Load) Inspect(string name)
     {
-        if (name is not ("Penumbra" or "Glamourer" or "CustomizePlus")) throw new NotSupportedException("Unknown restore plugin.");
+        if (!SnapshotPlugins.IsSupported(name)) throw new NotSupportedException("Unknown restore plugin.");
         var exposed = pi.InstalledPlugins.Single(p => p.InternalName == name);
         var wrapper = exposed.GetType();
         if (wrapper.FullName != "Dalamud.Plugin.ExposedPlugin") throw new NotSupportedException("Unsupported plugin lifecycle wrapper.");

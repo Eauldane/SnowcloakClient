@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Diagnostics;
 using Blake3;
 using Snowcloak.API.Dto.Backups;
 using Snowcloak.Core.EnvironmentSnapshots;
@@ -8,6 +9,10 @@ namespace Snowcloak.EnvironmentSnapshots;
 
 public sealed record CapturedSnapshot(string Staging, List<BackupFileDto> Files, List<BackupDocumentDto> Documents, string ContentHash) : IDisposable
 {
+    public string[] Mods { get; init; } = [];
+    public TimeSpan HashingTime { get; init; }
+    public TimeSpan DocumentTime { get; init; }
+    public TimeSpan StabilityTime { get; init; }
     public List<BackupFileDto> MetadataFiles { get; init; } = [];
     public Dictionary<string, List<string>> GamePathHints { get; init; } = [];
     public Dictionary<string, List<string>> SourcesByHash { get; init; } = [];
@@ -34,7 +39,7 @@ public sealed record CapturedSnapshot(string Staging, List<BackupFileDto> Files,
 }
 public sealed class SnapshotCapture
 {
-    public static Task<CapturedSnapshot> CaptureAsync(string modRoot, string[] mods, IReadOnlyDictionary<string, (string Root, string Version)> pluginRoots, string stagingRoot, CancellationToken ct, Func<CancellationToken, Task>? yield = null, Action<SnapshotCaptureProgress>? progress = null)
+    public static Task<CapturedSnapshot> CaptureAsync(string modRoot, IReadOnlyDictionary<string, (string Root, string Version)> pluginRoots, string stagingRoot, CancellationToken ct, Func<CancellationToken, Task>? yield = null, Action<SnapshotCaptureProgress>? progress = null)
         => Task.Run(async () =>
         {
             for (int attempt = 0; attempt < 3; attempt++)
@@ -42,10 +47,12 @@ public sealed class SnapshotCapture
                 string stage = Path.Combine(stagingRoot, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
                 try
                 {
+                    var mods = Inventory(modRoot);
                     var inputs = Enumerate(modRoot, mods, pluginRoots, ct, progress, attempt + 1);
                     int checkedFiles = 0;
                     progress?.Invoke(new(0, inputs.Count * 2, attempt + 1, ""));
                     var files = new List<BackupFileDto>(); var docs = new List<BackupDocumentDto>();
+                    TimeSpan hashingTime = default, documentTime = default;
                     var observed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     var sourcesByHash = new Dictionary<string, List<string>>();
                     foreach (var input in inputs)
@@ -53,9 +60,11 @@ public sealed class SnapshotCapture
                         ct.ThrowIfCancellationRequested();
                         if (yield != null) await yield(ct).ConfigureAwait(false);
                         progress?.Invoke(new(checkedFiles, inputs.Count * 2, attempt + 1, input.Mod + "/" + input.Path));
+                        var started = Stopwatch.GetTimestamp();
                         if (input.Plugin == null)
                         {
                             var rawHash = await HashAsync(input.FullPath, ct).ConfigureAwait(false); observed[input.FullPath] = rawHash;
+                            hashingTime += Stopwatch.GetElapsedTime(started);
                             files.Add(new() { Mod = input.Mod, Path = input.Path, Hash = rawHash, Size = new FileInfo(input.FullPath).Length });
                             if (!sourcesByHash.TryGetValue(rawHash, out var sources)) sourcesByHash[rawHash] = sources = [];
                             sources.Add(input.FullPath);
@@ -90,11 +99,14 @@ public sealed class SnapshotCapture
                             docs.Add(new() { Plugin = input.Plugin, Path = input.Path, Json = json, Version = pluginRoots[input.Plugin].Version });
                             File.Delete(pending);
                         }
+                        documentTime += Stopwatch.GetElapsedTime(started);
                         progress?.Invoke(new(++checkedFiles, inputs.Count * 2, attempt + 1, input.Mod + "/" + input.Path));
                     }
-                    var after = Enumerate(modRoot, mods, pluginRoots, ct, progress, attempt + 1);
+                    var stabilityStarted = Stopwatch.GetTimestamp();
+                    var afterMods = Inventory(modRoot);
+                    var after = Enumerate(modRoot, afterMods, pluginRoots, ct, progress, attempt + 1);
                     progress?.Invoke(new(checkedFiles, inputs.Count * 2, attempt + 1, ""));
-                    bool stable = inputs.SequenceEqual(after);
+                    bool stable = mods.SequenceEqual(afterMods, StringComparer.Ordinal) && inputs.SequenceEqual(after);
                     foreach (var input in after)
                     {
                         if (yield != null) await yield(ct).ConfigureAwait(false);
@@ -102,6 +114,8 @@ public sealed class SnapshotCapture
                         progress?.Invoke(new(++checkedFiles, inputs.Count * 2, attempt + 1, input.Mod + "/" + input.Path));
                     }
                     if (!stable) { Directory.Delete(stage, true); continue; }
+                    var stabilityTime = Stopwatch.GetElapsedTime(stabilityStarted);
+                    var metadataStarted = Stopwatch.GetTimestamp();
                     files = files.OrderBy(f => f.Mod, StringComparer.Ordinal).ThenBy(f => f.Path, StringComparer.Ordinal).ToList();
                     docs = docs.OrderBy(d => d.Plugin, StringComparer.Ordinal).ThenBy(d => d.Path, StringComparer.Ordinal).ToList();
                     var hints = new Dictionary<string, List<string>>();
@@ -125,14 +139,18 @@ public sealed class SnapshotCapture
                     }
                     files.RemoveAll(f => f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                     docs = docs.OrderBy(d => d.Plugin, StringComparer.Ordinal).ThenBy(d => d.Path, StringComparer.Ordinal).ToList();
+                    if (!mods.SequenceEqual(Inventory(modRoot), StringComparer.Ordinal)) { Directory.Delete(stage, true); continue; }
                     var digest = Hasher.Hash(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { Files = files, Documents = docs }))).ToString().ToUpperInvariant();
-                    return new CapturedSnapshot(stage, files, docs, digest) { GamePathHints = hints, SourcesByHash = sourcesByHash, MetadataFiles = metadataFiles };
+                    documentTime += Stopwatch.GetElapsedTime(metadataStarted);
+                    return new CapturedSnapshot(stage, files, docs, digest) { Mods = mods, HashingTime = hashingTime, DocumentTime = documentTime, StabilityTime = stabilityTime,
+                        GamePathHints = hints, SourcesByHash = sourcesByHash, MetadataFiles = metadataFiles };
                 }
                 catch (IOException) when (attempt < 2) { Directory.Delete(stage, true); }
                 catch { Directory.Delete(stage, true); throw; }
             }
             throw new IOException("Selected content changed during three capture attempts. Retry when changes settle.");
         }, ct);
+    private static string[] Inventory(string root) => Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Order(StringComparer.Ordinal).ToArray();
     private static void AddGamePaths(JsonElement node, string mod, IReadOnlyDictionary<string, BackupFileDto> files, Dictionary<string, List<string>> hints)
     {
         if (node.ValueKind == JsonValueKind.Object)
@@ -175,8 +193,14 @@ public sealed class SnapshotCapture
         }
         foreach (var (plugin, settings) in pluginRoots.OrderBy(p => p.Key, StringComparer.Ordinal))
         {
-            var settingsRoot = SnapshotSafety.SourceRoot(settings.Root);
             if (File.Exists(settings.Root + ".json")) Add(new(SnapshotSafety.Source(Path.GetDirectoryName(settings.Root)!, Path.GetFileName(settings.Root) + ".json"), "@" + plugin, "@config.json", plugin));
+            // Check for stuff that only has a config file
+            if (!Directory.Exists(settings.Root))
+            {
+                if (!File.Exists(settings.Root + ".json")) throw new DirectoryNotFoundException("Plugin settings were not found: " + plugin);
+                continue;
+            }
+            var settingsRoot = SnapshotSafety.SourceRoot(settings.Root);
             foreach (var file in Walk(settingsRoot, ct))
             {
                 var relative = Path.GetRelativePath(settingsRoot, file).Replace('\\', '/');

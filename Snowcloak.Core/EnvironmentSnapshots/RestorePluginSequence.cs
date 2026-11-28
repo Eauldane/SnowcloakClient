@@ -5,7 +5,9 @@ public static class RestorePluginSequence
     public static async Task ChangeAsync(IReadOnlyDictionary<string, bool> original, bool reload,
         Func<string, bool> loaded, Func<string, bool, CancellationToken, Task> change, CancellationToken ct)
     {
-        string[] order = reload ? ["CustomizePlus", "Penumbra", "Glamourer"] : ["Glamourer", "CustomizePlus", "Penumbra"];
+        string[] order = reload
+            ? ["CustomizePlus", "Penumbra", "Glamourer", "SimpleHeels", "Honorific", "Moodles", "PetRenamer"]
+            : ["PetRenamer", "Moodles", "Honorific", "SimpleHeels", "Glamourer", "CustomizePlus", "Penumbra"];
         foreach (var plugin in order)
         {
             ct.ThrowIfCancellationRequested();

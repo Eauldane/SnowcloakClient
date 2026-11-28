@@ -20,6 +20,8 @@ public sealed partial class SecretKeyBackupFlow
     private SecretKeyBackupImportResult? _pendingInitialSetupImport;
     private Action<SecretKeyBackupImportResult>? _pendingInitialSetupCallback;
     private int? _selectedKeyIndex;
+    private string? _pendingImportPath, _pendingServiceUri;
+    private ServerStorage? _pendingImportServer;
 
     public SecretKeyBackupFlow(ILogger logger, SecretKeyBackupService backupService, FileDialogManager fileDialogManager)
     {
@@ -28,13 +30,26 @@ public sealed partial class SecretKeyBackupFlow
         _fileDialogManager = fileDialogManager;
     }
 
-    public bool HasMessage => !_message.IsNullOrEmpty();
+    public bool HasMessage => _pendingImportPath != null || !_message.IsNullOrEmpty();
 
     public void DrawStatus()
     {
         ElezenImgui.ColouredWrappedText(
-            "Snowcloak backup JSON files contain unencrypted login keys. Anyone with a copy can access those identities. Please store backups securely.",
+            "Backup files contain unencrypted login keys.",
             ImGuiColors.DalamudYellow);
+
+        if (_pendingImportPath is { } importPath && _pendingImportServer is { } importServer)
+        {
+            ImGui.TextWrapped("Backup service: " + _pendingServiceUri);
+            ImGui.TextWrapped("Selected service: " + importServer.ServerUri);
+            if (ImGui.Button("Import to selected service"))
+            {
+                _pendingImportPath = null; _pendingImportServer = null;
+                CompleteImportIntoServer(importPath, importServer, true);
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel import")) { _pendingImportPath = null; _pendingImportServer = null; }
+        }
 
         if (_message.IsNullOrEmpty())
             return;
@@ -46,7 +61,6 @@ public sealed partial class SecretKeyBackupFlow
         if (_pendingInitialSetupImport == null || _pendingInitialSetupImport.KeyChoices.Count == 0)
             return;
 
-        ImGui.TextUnformatted("Choose which imported key this character should use.");
         var selected = _pendingInitialSetupImport.KeyChoices.FirstOrDefault(choice => choice.KeyIndex == _selectedKeyIndex);
         if (ImGui.BeginCombo("Imported key", selected == null ? "Choose a key..." : GetChoiceLabel(selected)))
         {
@@ -89,7 +103,7 @@ public sealed partial class SecretKeyBackupFlow
                 var backup = _backupService.Export(selectedServer, path);
                 _lastDirectory = Path.GetDirectoryName(path) ?? string.Empty;
                 SetStatus(
-                    $"Snowcloak backup exported: {backup.SecretKeyCount} key(s), {backup.CharacterAssignmentCount} assignment(s), {backup.UserNoteCount} user note(s). It contains unencrypted login keys; protect the file as you would a password.",
+                    $"Exported: {backup.SecretKeyCount} keys, {backup.CharacterAssignmentCount} assignments, {backup.UserNoteCount} notes.",
                     success: true);
             }
             catch (Exception ex)
@@ -110,18 +124,29 @@ public sealed partial class SecretKeyBackupFlow
 
             try
             {
-                var imported = _backupService.ImportIntoServer(path, selectedServer);
-                _lastDirectory = Path.GetDirectoryName(path) ?? string.Empty;
-                SetStatus(
-                    $"Backup merged without replacing existing data: added {imported.AddedSecretKeyCount} key(s), {imported.AddedCharacterAssignmentCount} assignment(s), and {imported.AddedUserNoteCount} user note(s).",
-                    success: true);
+                var service = _backupService.ReadServiceUri(path);
+                if (!string.IsNullOrWhiteSpace(service) && !string.Equals(service.TrimEnd('/'), selectedServer.ServerUri.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+                { _message = null; _pendingImportPath = path; _pendingImportServer = selectedServer; _pendingServiceUri = service; return; }
+                CompleteImportIntoServer(path, selectedServer, false);
             }
             catch (Exception ex)
             {
                 LogRestoreFailure(_logger, ex);
-                SetStatus("Secret key backup restore failed. Ensure the file is a valid backup JSON.", success: false);
+                SetStatus(ex is InvalidDataException ? ex.Message : "Key import failed.", success: false);
             }
         }, 1, initialDirectory);
+    }
+
+    private void CompleteImportIntoServer(string path, ServerStorage server, bool useSelectedService)
+    {
+        try
+        {
+            var imported = _backupService.ImportIntoServer(path, server, useSelectedService);
+            _lastDirectory = Path.GetDirectoryName(path) ?? string.Empty;
+            SetStatus($"Imported: {imported.AddedSecretKeyCount} keys, {imported.AddedCharacterAssignmentCount} assignments, {imported.AddedUserNoteCount} notes.", true);
+        }
+        catch (Exception ex)
+        { LogRestoreFailure(_logger, ex); SetStatus(ex is InvalidDataException ? ex.Message : "Key import failed.", false); }
     }
     
     public void BeginImportForInitialSetup(Action<SecretKeyBackupImportResult> onImported)
@@ -140,13 +165,9 @@ public sealed partial class SecretKeyBackupFlow
                 _pendingInitialSetupCallback = _pendingInitialSetupImport == null ? null : onImported;
                 _selectedKeyIndex = null;
                 SetStatus(
-                    imported.CurrentCharacterAssigned
-                        ? imported.AutoAssignedCurrentCharacter
-                            ? $"Backup merged for {imported.ServiceName}. This character was assigned to the only key in the backup. Attempting to connect."
-                            : $"Backup merged for {imported.ServiceName}. This character already has an assignment. Attempting to connect."
-                        : imported.KeyChoices.Count > 0
-                            ? $"Backup merged for {imported.ServiceName}. Select an imported key for this character below."
-                            : $"Backup merged for {imported.ServiceName}, but it contains no usable keys for this character.",
+                    imported.CurrentCharacterAssigned ? $"Imported for {imported.ServiceName}. Connecting..."
+                        : imported.KeyChoices.Count > 0 ? $"Imported for {imported.ServiceName}. Select a key."
+                        : $"Imported for {imported.ServiceName}. No keys available.",
                     success: true);
 
                 onImported(imported);
@@ -154,7 +175,7 @@ public sealed partial class SecretKeyBackupFlow
             catch (Exception ex)
             {
                 LogInitialImportFailure(_logger, ex);
-                SetStatus("Secret key backup import failed. Ensure the file is a valid backup JSON.", success: false);
+                SetStatus(ex is InvalidDataException ? ex.Message : "Key import failed.", success: false);
             }
         }, 1, initialDirectory);
     }
@@ -171,7 +192,7 @@ public sealed partial class SecretKeyBackupFlow
             _pendingInitialSetupImport = null;
             _pendingInitialSetupCallback = null;
             _selectedKeyIndex = null;
-            SetStatus($"Assigned the imported key for {assigned.ServiceName}. Attempting to connect.", success: true);
+            SetStatus($"Key assigned for {assigned.ServiceName}. Connecting...", success: true);
             callback?.Invoke(assigned);
         }
         catch (InvalidOperationException ex)

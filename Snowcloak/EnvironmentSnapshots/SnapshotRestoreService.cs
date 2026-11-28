@@ -39,6 +39,9 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     private bool _unreadableRecovery;
     private CancellationTokenSource? _operation;
     private TaskCompletionSource _operationFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private CancellationTokenSource? _previewOperation;
+    private TaskCompletionSource _previewFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool _disposing;
     public SnapshotProgress Progress { get; } = new();
     public string? Error { get; private set; }
     public bool Previewing { get; private set; }
@@ -52,10 +55,14 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     public bool PluginShouldBeLoaded(string plugin) => _journal?.LoadedPlugins.GetValueOrDefault(plugin) == true;
     public bool PluginLoaded(string plugin) => _pi.InstalledPlugins.Any(p => p.InternalName == plugin && p.IsLoaded);
     public bool NeedsRecovery => _unreadableRecovery || _journal?.Consistent == false;
+    public bool UnreadableRecovery => _unreadableRecovery;
     public string[] RequiredPlugins { get; private set; } = [];
     public Guid Snapshot { get; private set; }
     public string ModRoot { get; set; } = "";
     public bool AllowPartial { get; set; }
+    public string[] SkippedMods => _journal?.SkippedMods ?? [];
+    public string[] UnavailablePaths => _journal?.UnavailablePaths ?? [];
+    public bool PartialRestore => UnavailablePaths.Length > 0;
     public bool RolledBack { get; private set; }
     public bool ManualVerified { get; set; }
     public Dictionary<string, string> CustomizePlusCodes { get; private set; } = [];
@@ -67,60 +74,75 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         if (File.Exists(JournalPath))
         {
             try { _journal = RestoreJournal.Load(JournalPath); }
-            catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
             {
                 _lease = SnapshotExclusion.AcquireAsync(CancellationToken.None).GetAwaiter().GetResult();
-                _unreadableRecovery = true; Error = "Recovery journal unreadable - Sync suspended"; Progress.Phase(SnapshotPhase.Failed); Status = "Recovery journal is unreadable. Sync stays suspended; preserve recovery data and repair the journal before continuing."; return;
+                _unreadableRecovery = true; Error = "Recovery journal unreadable - Sync suspended"; Progress.Phase(SnapshotPhase.Failed);
+                Status = "The recovery journal needs repair before syncing can resume."; return;
             }
             if (!_journal.Consistent)
             {
                 _lease = SnapshotExclusion.AcquireAsync(CancellationToken.None).GetAwaiter().GetResult();
-                ModRoot = _journal.ModRoot; Snapshot = _journal.Snapshot;
+                ModRoot = _journal.ModRoot; Snapshot = _journal.Snapshot; AllowPartial = _journal.AllowPartial;
                 RequiredPlugins = _journal.LoadedPlugins.Keys.ToArray(); RolledBack = _journal.RolledBack;
-                Status = "Interrupted restore: syncing is suspended. Resume the restore or roll back before resuming.";
+                Status = "Interrupted restore: syncing is suspended. Resume recovery or roll back before resuming.";
+            }
+            else if (PartialRestore)
+            {
+                ModRoot = _journal.ModRoot; Snapshot = _journal.Snapshot;
+                Progress.Phase(SnapshotPhase.Complete); Status = "Partial restore complete.";
             }
         }
     }
     public Task PreviewAsync(Guid id) => PreviewCoreAsync(id, false);
     private async Task PreviewCoreAsync(Guid id, bool recovering)
     {
-        if (Busy || Previewing || _lease != null && !recovering) return;
+        if (_disposing || Busy || Previewing || _lease != null && !recovering) return;
+        using var operation = new CancellationTokenSource();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _previewOperation = operation; _previewFinished = finished; var ct = operation.Token;
         RepairUnavailable = false; Previewing = true; Error = null; Progress.Reset(); Progress.Phase(SnapshotPhase.Preview);
+        Choices = []; CustomizePlusCodes = [];
         try
         {
-            var summary = await _backups.ReadAsync<BackupSummaryDto>($"backups/{id}/summary").ConfigureAwait(false);
+            var summary = await _backups.ReadAsync<BackupSummaryDto>($"backups/{id}/summary", ct).ConfigureAwait(false);
             if (!summary.Complete) throw new InvalidOperationException("Only complete snapshots can be restored.");
             Snapshot = id; if (string.IsNullOrWhiteSpace(ModRoot)) ModRoot = _backups.ModRoot ?? ""; var previewChoices = new List<RestoreChoice>(); var previewCodes = new Dictionary<string, string>();
             if (string.IsNullOrWhiteSpace(ModRoot)) throw new IOException("Select a usable Penumbra destination before preview.");
             for (int offset = 0; ; offset += 256)
             {
-                var page = await _backups.ReadAsync<BackupPageDto>($"backups/{id}/page?offset={offset}").ConfigureAwait(false);
+                var page = await _backups.ReadAsync<BackupPageDto>($"backups/{id}/page?offset={offset}", ct).ConfigureAwait(false);
                 foreach (var file in page.Files)
                 {
+                    ct.ThrowIfCancellationRequested();
                     if (file.Mod.StartsWith('@') && !PersistentPluginFiles.Include(file.Path)) continue;
                     var target = Target(file.Mod, file.Path);
                     bool exists = System.IO.File.Exists(target);
-                    var existingHash = exists ? await SnapshotCapture.HashAsync(target, CancellationToken.None).ConfigureAwait(false) : null;
+                    var existingHash = exists ? await SnapshotCapture.HashAsync(target, ct).ConfigureAwait(false) : null;
                     bool equal = existingHash == file.Hash;
                     previewChoices.Add(new() { File = file, ExistingHash = existingHash, Destination = target, Conflict = exists && !equal, Unchanged = equal, GlobalSettings = file.Mod.StartsWith('@') });
                 }
                 if (page.Files.Count < 256) break;
             }
-            foreach (var batch in previewChoices.Where(c => c.File != null).Select(c => c.File!.Hash).Distinct().Chunk(256))
-                foreach (var obj in await _backups.CheckObjectsAsync(id, batch, CancellationToken.None).ConfigureAwait(false))
-                    foreach (var choice in previewChoices.Where(c => c.File?.Hash == obj.Hash)) { choice.Available = obj.Available && !obj.Forbidden; choice.SharedProtectionUntil = obj.ProtectedUntilUtc; }
-            var docs = await _backups.ReadAsync<List<BackupDocumentDto>>($"backups/{id}/documents").ConfigureAwait(false);
-            foreach (var document in docs)
+            var choicesByHash = previewChoices.Where(c => c.File != null).ToLookup(c => c.File!.Hash, StringComparer.Ordinal);
+            foreach (var batch in choicesByHash.Select(g => g.Key).Chunk(256))
+                foreach (var obj in await _backups.CheckObjectsAsync(id, batch, ct).ConfigureAwait(false))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    foreach (var choice in choicesByHash[obj.Hash]) { choice.Available = obj.Available && !obj.Forbidden; choice.SharedProtectionUntil = obj.ProtectedUntilUtc; }
+                }
+            await foreach (var document in _backups.ReadDocumentsAsync(id, ct).ConfigureAwait(false))
             {
+                ct.ThrowIfCancellationRequested();
                 bool packageDocument = ModPackageDocuments.IsPackage(document);
                 if (!packageDocument && !PersistentPluginFiles.Include(document.Path)) continue;
                 if (packageDocument) _ = ModPackageDocuments.ReadBytes(document);
                 var target = TargetDocument(document);
                 bool exists = System.IO.File.Exists(target);
                 bool binary = PersistentDocumentCodec.IsOpaque(document.Json);
-                bool equal = exists && (binary ? Convert.ToBase64String(await System.IO.File.ReadAllBytesAsync(target).ConfigureAwait(false)) == JsonNode.Parse(document.Json)!["SnowcloakOpaqueDocumentV1"]?.GetValue<string>() : JsonNode.DeepEquals(JsonNode.Parse(await System.IO.File.ReadAllTextAsync(target).ConfigureAwait(false)), JsonNode.Parse(document.Json)));
+                bool equal = await MatchesDocumentAsync(target, document, ct).ConfigureAwait(false);
                 bool global = !packageDocument && (document.Path == "@config.json" || Path.GetFileName(document.Path).Equals("config.json", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(document.Path).Equals("configuration.json", StringComparison.OrdinalIgnoreCase));
-                previewChoices.Add(new() { Title = DocumentTitle(document), Document = document, ExistingHash = exists ? await SnapshotCapture.HashAsync(target, CancellationToken.None).ConfigureAwait(false) : null, Destination = target, Conflict = exists && !equal, GlobalSettings = global, Unchanged = equal });
+                previewChoices.Add(new() { Title = DocumentTitle(document), Document = document, ExistingHash = exists ? await SnapshotCapture.HashAsync(target, ct).ConfigureAwait(false) : null, Destination = target, Conflict = exists && !equal, GlobalSettings = global, Unchanged = equal });
                 if (document.Plugin == "CustomizePlus" && document.Path.StartsWith("templates/", StringComparison.OrdinalIgnoreCase) && !binary)
                 {
                     var json = JsonNode.Parse(document.Json)!;
@@ -129,11 +151,14 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 }
             }
             SnapshotSafety.AssertUnique(previewChoices.Select(c => c.Destination));
+            ct.ThrowIfCancellationRequested();
             Choices = previewChoices; CustomizePlusCodes = previewCodes;
             Status = "Restore preview ready.";
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        { Progress.Phase(SnapshotPhase.Cancelled); Status = recovering ? "Recovery preview cancelled - Sync suspended" : "Restore preview cancelled."; }
         catch (Exception ex) { Error = ex.Message; Progress.Phase(SnapshotPhase.Failed); Status = "Preview failed: " + ex.Message; Choices = []; }
-        finally { Previewing = false; }
+        finally { Previewing = false; _previewOperation = null; finished.TrySetResult(); }
     }
     private static string DocumentTitle(BackupDocumentDto document)
     {
@@ -153,22 +178,38 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     {
         if (!mod.StartsWith('@')) return SnapshotSafety.Destination(ModRoot, mod + "/" + relative);
         var plugin = mod[1..];
-        if (plugin is not ("Penumbra" or "Glamourer" or "CustomizePlus")) throw new InvalidDataException("Unknown plugin destination.");
+        if (!SnapshotPlugins.IsSupported(plugin)) throw new InvalidDataException("Unknown plugin destination.");
         if (relative == "@config.json") return SnapshotSafety.Destination(_pi.ConfigDirectory.Parent!.FullName, plugin + ".json");
         return SnapshotSafety.Destination(Path.Combine(_pi.ConfigDirectory.Parent!.FullName, plugin), relative);
     }
     public void ResumeInterruptedRestore()
     {
-        if (_journal?.Consistent != false || _lease == null || Busy) return;
-        if (!_journal.Entries.Any(e => e.Applying || e.Applied)) { _ = ResumeStagingAsync(_journal); return; }
-        if (!_journal.RolledBack && _journal.Entries.All(e => e.Applied))
+        if (_disposing || _journal?.Consistent != false || _lease == null || Busy || Previewing) return;
+        if (_journal.RecoveryPhase == null || _journal.RolledBack
+            || _journal.RecoveryPhase is RestoreRecoveryPhase.RollingBack or RestoreRecoveryPhase.ReloadingRollback)
         {
-            RequiredPlugins = _journal.LoadedPlugins.Keys.ToArray(); AwaitingReload = true; Error = null;
-            Progress.Phase(SnapshotPhase.Verifying); Status = "Files restored - Verification required";
-            return;
+            _ = RollbackAsync(); return;
         }
+        if (_journal.RecoveryPhase == RestoreRecoveryPhase.Staging) { _ = ResumeStagingAsync(_journal); return; }
+        if (_journal.RecoveryPhase == RestoreRecoveryPhase.Reloading || _journal.Entries.All(e => e.Applied))
+        { _ = ResumeFinalizationAsync(); return; }
         RequiredPlugins = _journal.LoadedPlugins.Keys.ToArray(); AwaitingUnload = true; Error = null; Progress.Phase(SnapshotPhase.Unload);
         Status = "Recovery ready - Resume restore";
+    }
+    private async Task ResumeFinalizationAsync()
+    {
+        _operationFinished = new(TaskCreationOptions.RunContinuationsAsynchronously); _operation = new();
+        try
+        {
+            RequiredPlugins = _journal!.LoadedPlugins.Keys.ToArray(); ManualVerified = false;
+            if (_journal.RecoveryPhase != RestoreRecoveryPhase.Reloading)
+                await _lifecycle.ChangeAsync(_journal.LoadedPlugins, false, _operation.Token).ConfigureAwait(false);
+            await VerifyAndReconcileInstalledAsync(_operation.Token).ConfigureAwait(false);
+            await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, _operation.Token).ConfigureAwait(false);
+            Status = "Files restored.";
+        }
+        catch (Exception ex) { await RecoverFailedRestoreAsync(ex).ConfigureAwait(false); }
+        finally { _operation.Dispose(); _operation = null; _operationFinished.TrySetResult(); }
     }
     private async Task ResumeStagingAsync(RestoreJournal interrupted)
     {
@@ -180,11 +221,15 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         }
         catch (Exception ex) { Error = ex.Message; Status = "Recovery needs attention"; }
     }
-    public void Cancel() { try { _operation?.Cancel(); } catch (ObjectDisposedException) { } }
+    public void Cancel()
+    {
+        try { _previewOperation?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _operation?.Cancel(); } catch (ObjectDisposedException) { }
+    }
     public Task StageAsync() => StageCoreAsync(null);
     private async Task StageCoreAsync(RestoreJournal? interrupted)
     {
-        if (Busy || Previewing || _lease != null && interrupted == null || Snapshot == Guid.Empty) return;
+        if (_disposing || Busy || Previewing || _lease != null && interrupted == null || Snapshot == Guid.Empty) return;
         _operationFinished = new(TaskCreationOptions.RunContinuationsAsynchronously); _operation = new(); var ct = _operation.Token;
         RepairUnavailable = false; Error = null; RolledBack = false; Progress.Reset(); Progress.Phase(SnapshotPhase.Staging);
         try
@@ -193,15 +238,15 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             _lease ??= await SnapshotExclusion.AcquireAsync(ct).ConfigureAwait(false);
             _mediator.Publish(new HaltScanMessage("Environment restore"));
             while (_monitor.IsScanRunning) await Task.Delay(100, ct).ConfigureAwait(false);
-            _lifecycle.Validate(_pi.InstalledPlugins.Where(p => p.InternalName is "Penumbra" or "Glamourer" or "CustomizePlus").Select(p => p.InternalName));
+            _lifecycle.Validate(_pi.InstalledPlugins.Where(p => SnapshotPlugins.IsSupported(p.InternalName)).Select(p => p.InternalName));
             var originalModRoot = _backups.ModRoot;
             if (interrupted != null)
             {
                 var oldStage = Path.Combine(_pi.ConfigDirectory.FullName, "restore-recovery");
                 if (Directory.Exists(oldStage)) Directory.Delete(oldStage, true);
             }
-            _journal = new() { Snapshot = Snapshot, ModRoot = ModRoot, RepairOperationId = interrupted?.RepairOperationId };
-            foreach (var plugin in _pi.InstalledPlugins.Where(p => p.InternalName is "Penumbra" or "Glamourer" or "CustomizePlus"))
+            _journal = new() { Snapshot = Snapshot, ModRoot = ModRoot, AllowPartial = AllowPartial, RepairOperationId = interrupted?.RepairOperationId, RecoveryPhase = RestoreRecoveryPhase.Staging };
+            foreach (var plugin in _pi.InstalledPlugins.Where(p => SnapshotPlugins.IsSupported(p.InternalName)))
                 _journal.LoadedPlugins.Add(plugin.InternalName, interrupted?.LoadedPlugins.GetValueOrDefault(plugin.InternalName) ?? plugin.IsLoaded);
             RequiredPlugins = _journal.LoadedPlugins.Keys.ToArray();
             _journal.Save(JournalPath);
@@ -223,10 +268,6 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 Status = "Snapshot contents already present."; Progress.Phase(SnapshotPhase.Complete); Release(); return;
             }
             var stage = Path.Combine(_pi.ConfigDirectory.FullName, "restore-recovery"); Directory.CreateDirectory(stage);
-            var requiredBytes = selected.Sum(c => c.File?.Size ?? Encoding.UTF8.GetByteCount(c.Document!.Json));
-            var rollbackBytes = selected.Where(c => System.IO.File.Exists(c.Destination)).Sum(c => new FileInfo(c.Destination).Length);
-            foreach (var driveRoot in selected.Select(c => Path.GetPathRoot(c.Destination)!).Append(Path.GetPathRoot(stage)!).Distinct(StringComparer.OrdinalIgnoreCase))
-                if (new DriveInfo(driveRoot).AvailableFreeSpace < checked(requiredBytes + rollbackBytes + 64 * 1024 * 1024)) throw new IOException("Insufficient free space for staging, restore and rollback.");
             var hashes = selected.Where(c => c.File != null).Select(c => c.File!.Hash).Distinct().ToArray();
             if (hashes.Length > 0)
             {
@@ -251,9 +292,33 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 await _repair.WaitAsync(new() { OperationId = _journal.RepairOperationId!.Value, Context = Snowcloak.API.Dto.FileRepair.FileRepairContext.Backup, ContextId = Snapshot.ToString(), Hashes = missing }, message => { Status = message; Progress.Phase(SnapshotPhase.Downloading, path: message); }, ct).ConfigureAwait(false);
                 foreach (var batch in missing.Chunk(256)) foreach (var obj in await _backups.CheckObjectsAsync(Snapshot, batch, ct).ConfigureAwait(false)) available[obj.Hash] = obj;
             }
-            foreach (var choice in Choices.Where(c => c.File != null)) choice.Available = available.GetValueOrDefault(choice.File!.Hash)?.Available ?? choice.Available;
-            if (!AllowPartial && available.Values.Any(o => o.Forbidden || !o.Available && !local.ContainsKey(o.Hash))) throw new MissingRepairContentException();
-            Progress.Phase(SnapshotPhase.Downloading, selected.Count(c => c.Document != null || (available[c.File!.Hash].Available || local.ContainsKey(c.File.Hash)) && !available[c.File.Hash].Forbidden)); int stagedCount = 0;
+            foreach (var choice in Choices.Where(c => c.File != null))
+                if (available.TryGetValue(choice.File!.Hash, out var obj)) choice.Available = choice.Unchanged || !obj.Forbidden && (obj.Available || local.ContainsKey(obj.Hash));
+            var unavailable = selected.Where(c => c.File is { } f && (available[f.Hash].Forbidden || !available[f.Hash].Available && !local.ContainsKey(f.Hash))).ToList();
+            if (unavailable.Count > 0 && !AllowPartial) throw new MissingRepairContentException();
+            _journal.UnavailablePaths = unavailable.Select(c => c.File!.Mod + "/" + c.File.Path).Order(StringComparer.Ordinal).ToArray();
+            _journal.SkippedMods = unavailable.Where(c => !c.File!.Mod.StartsWith('@')).Select(c => c.File!.Mod).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray();
+            if (PartialRestore)
+            {
+                var skipped = _journal.SkippedMods.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                selected.RemoveAll(c => c.File is { } f ? f.Mod.StartsWith('@') || skipped.Contains(f.Mod)
+                    : !ModPackageDocuments.IsPackage(c.Document!) || skipped.Contains(c.Document!.Path.Split('/')[0]));
+                var neededHashes = selected.Where(c => c.File != null).Select(c => c.File!.Hash).ToHashSet(StringComparer.Ordinal);
+                foreach (var hash in local.Keys.Where(h => !neededHashes.Contains(h)).ToArray())
+                { System.IO.File.Delete(local[hash]); local.Remove(hash); }
+                _journal.Save(JournalPath);
+                if (selected.Count == 0)
+                {
+                    if (_journal.RepairOperationId is { } completedRepair) await _repair.ReleaseAsync(completedRepair).ConfigureAwait(false);
+                    await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, CancellationToken.None).ConfigureAwait(false);
+                    _journal.Consistent = true; _journal.Save(JournalPath); Release();
+                    Progress.Phase(SnapshotPhase.Complete); Status = "Partial restore complete. No mods restored."; return;
+                }
+            }
+            var alreadyStagedBytes = selected.Where(c => c.File != null).Select(c => c.File!).DistinctBy(f => f.Hash)
+                .Where(f => local.ContainsKey(f.Hash)).Sum(f => f.Size);
+            CheckSpace(selected.Select(c => (c.Destination, c.File?.Size ?? DocumentBytes(c.Document!).LongLength)), true, alreadyStagedBytes);
+            Progress.Phase(SnapshotPhase.Downloading, selected.Count); int stagedCount = 0;
             foreach (var choice in selected)
             {
                 ct.ThrowIfCancellationRequested();
@@ -263,7 +328,6 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 var staged = Path.Combine(stage, "stage", Guid.NewGuid().ToString("N")); Directory.CreateDirectory(Path.GetDirectoryName(staged)!);
                 if (choice.File is { } file)
                 {
-                    if (available[file.Hash].Forbidden) { if (!AllowPartial) throw new MissingRepairContentException(); continue; }
                     if (local.TryGetValue(file.Hash, out var localPath))
                     {
                         if (localUsed.Add(file.Hash)) { System.IO.File.Move(localPath, staged, false); local[file.Hash] = staged; }
@@ -271,7 +335,6 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                     }
                     else
                     {
-                    if (!available[file.Hash].Available) continue;
                     Progress.StartUpload(file.Mod + "/" + file.Path, 0, SnapshotPhase.Downloading);
                     using var response = await _backups.DownloadObjectAsync(Snapshot, file.Hash, available[file.Hash].Url, ct).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
@@ -279,6 +342,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                     Progress.StartUpload(file.Mod + "/" + file.Path, length, SnapshotPhase.Downloading);
                     await using var input = new SnapshotUploadStream(await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), _ => Task.CompletedTask, ct, bytes => Progress.Transfer(received += bytes, length));
                     await ScfFile.ValidateAndExtractToPathAsync(input, staged, new ScfValidationRequest(new ScfExpectedRawHash(file.Hash), ScfReadLimits.Default), ct).ConfigureAwait(false);
+                    local[file.Hash] = staged; localUsed.Add(file.Hash);
                     Progress.EndTransfer();
                     }
                     if (new FileInfo(staged).Length != file.Size) throw new InvalidDataException("Restored length differs from the manifest.");
@@ -286,17 +350,13 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 else
                 {
                     var document = choice.Document!;
-                    var parsed = JsonNode.Parse(document.Json)!;
                     if (!ModPackageDocuments.IsPackage(document))
                     {
                         var installed = _pi.InstalledPlugins.SingleOrDefault(p => p.InternalName == document.Plugin);
-                        if (installed == null || installed.Version.ToString() != document.Version) throw new InvalidDataException("Plugin version differs from the snapshot: " + document.Plugin);
+                        if (installed == null) throw new InvalidDataException("Required plugin is not installed: " + document.Plugin);
                     }
                     else _ = ModPackageDocuments.ReadBytes(document);
-                    if (PenumbraRestoreSettings.IsSettings(document.Plugin, document.Path)) parsed = PenumbraRestoreSettings.WithRoot(document.Json, ModRoot);
-                    if (PersistentDocumentCodec.IsOpaque(document.Json))
-                        await System.IO.File.WriteAllBytesAsync(staged, PersistentDocumentCodec.DecodeBytes(document.Json), ct).ConfigureAwait(false);
-                    else await System.IO.File.WriteAllTextAsync(staged, parsed.ToJsonString(), ct).ConfigureAwait(false);
+                    await System.IO.File.WriteAllBytesAsync(staged, DocumentBytes(document), ct).ConfigureAwait(false);
                 }
                 _journal.Entries.Add(new() { Destination = target, Staged = staged, PluginJson = choice.Document is { } savedDocument && !PersistentDocumentCodec.IsOpaque(savedDocument.Json), ExpectedOriginalHash = target == choice.Destination ? choice.ExistingHash : null, StagedHash = await SnapshotCapture.HashAsync(staged, ct).ConfigureAwait(false), Original = Path.Combine(stage, "originals", Guid.NewGuid().ToString("N")) });
                 Progress.Advance(++stagedCount, choice.Document != null ? choice.Document.Plugin + "/" + choice.Document.Path : choice.File!.Mod + "/" + choice.File.Path);
@@ -307,13 +367,14 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 SnapshotSafety.VerifyDestination(entry.Destination);
                 if (entry.Destination != Choices.FirstOrDefault(c => c.Destination == entry.Destination)?.Destination && System.IO.File.Exists(entry.Destination)) throw new IOException("A destination appeared during staging.");
             }
-            if (selected.Any(c => c.File != null && !c.File.Mod.StartsWith('@') || c.Document is { } metadata && ModPackageDocuments.IsPackage(metadata)) && !string.Equals(originalModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)
+            if (!PartialRestore && selected.Any(c => c.File != null && !c.File.Mod.StartsWith('@') || c.Document is { } metadata && ModPackageDocuments.IsPackage(metadata)) && !string.Equals(originalModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)
                 && !selected.Any(c => c.Document is { } settings && PenumbraRestoreSettings.IsSettings(settings.Plugin, settings.Path)))
             {
                 var configPath = PenumbraRestoreSettings.ExistingPath(_pi.ConfigDirectory.Parent!.FullName);
                 if (!_journal.Entries.Any(e => e.Destination == configPath))
                 {
                     var config = PenumbraRestoreSettings.WithRoot(await System.IO.File.ReadAllTextAsync(configPath, ct).ConfigureAwait(false), ModRoot);
+                    CheckSpace([(configPath, Encoding.UTF8.GetByteCount(config.ToJsonString()))], true);
                     var stagedRoot = Path.Combine(stage, "stage", Guid.NewGuid().ToString("N"));
                     await System.IO.File.WriteAllTextAsync(stagedRoot, config.ToJsonString(), ct).ConfigureAwait(false);
                     _journal.Entries.Add(new() { Destination = configPath, Staged = stagedRoot, PluginJson = true, ExpectedOriginalHash = await SnapshotCapture.HashAsync(configPath, ct).ConfigureAwait(false), StagedHash = await SnapshotCapture.HashAsync(stagedRoot, ct).ConfigureAwait(false), Original = Path.Combine(stage, "originals", Guid.NewGuid().ToString("N")) });
@@ -322,9 +383,10 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             if (_journal.Entries.Count == 0) throw new InvalidOperationException("No restore contents are available.");
             SnapshotSafety.AssertUnique(_journal.Entries.Select(e => e.Destination));
             _journal.Save(JournalPath);
+            CheckSpace(_journal.Entries.Select(e => (e.Destination, new FileInfo(e.Staged).Length)), false);
             Progress.Phase(SnapshotPhase.Unload); Status = "Disabling plugins";
             await _lifecycle.ChangeAsync(_journal.LoadedPlugins, false, ct).ConfigureAwait(false);
-            foreach (var unchanged in Choices.Where(c => c.Unchanged && c.Document != null && !ModPackageDocuments.IsPackage(c.Document) && !selected.Any(s => s.Destination == c.Destination)))
+            foreach (var unchanged in Choices.Where(c => !PartialRestore && c.Unchanged && c.Document != null && !ModPackageDocuments.IsPackage(c.Document) && !selected.Any(s => s.Destination == c.Destination)))
             {
                 var relative = unchanged.Document!.Path == "@config.json" ? unchanged.Document.Plugin + ".json" : unchanged.Document.Plugin + "/" + unchanged.Document.Path;
                 if (PluginRestoreVerification.CompareAfterReload(relative)
@@ -341,7 +403,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             await CopyStagedAsync(ct).ConfigureAwait(false);
             Progress.Phase(SnapshotPhase.Reload); Status = "Re-enabling plugins";
             await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, ct).ConfigureAwait(false);
-            Status = "Files restored - Verify names, collections and references";
+            Status = PartialRestore ? "Mods restored. Plugin settings unchanged." : "Files restored.";
         }
         catch (Exception ex)
         {
@@ -355,6 +417,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     {
         if (_journal == null) throw new InvalidOperationException("Recovery journal unavailable.");
         foreach (var entry in _journal.Entries) if (!System.IO.File.Exists(entry.Staged)) throw new IOException("A staged file disappeared.");
+        CheckSpace(_journal.Entries.Select(e => (e.Destination, new FileInfo(e.Staged).Length)), false);
         RolledBack = false; _journal.RolledBack = false; ManualVerified = false; Error = null;
         int installedCount = 0; Progress.Phase(SnapshotPhase.Installing, _journal.Entries.Count);
         await Task.Run(() => _journal.Install(JournalPath, ct, entry =>
@@ -365,21 +428,49 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             if (SnapshotCapture.HashAsync(entry.Staged, ct).GetAwaiter().GetResult() != entry.StagedHash) throw new InvalidDataException("Staged restore bytes changed.");
             if (!entry.Applying && (System.IO.File.Exists(entry.Destination) ? SnapshotCapture.HashAsync(entry.Destination, ct).GetAwaiter().GetResult() != entry.ExpectedOriginalHash : entry.ExpectedOriginalHash != null)) throw new IOException("Destination changed before restore.");
         }, entry => Progress.Advance(++installedCount, Path.GetFileName(entry.Destination)))).ConfigureAwait(false);
+        await VerifyAndReconcileInstalledAsync(ct).ConfigureAwait(false);
+    }
+    private async Task VerifyAndReconcileInstalledAsync(CancellationToken ct)
+    {
+        var journal = _journal!;
+        var modPrefix = SnapshotSafety.SourceRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        bool IsModPath(RestoreEntry entry) => entry.Destination.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase);
+        bool IsModPayload(RestoreEntry entry) => !entry.PluginJson && IsModPath(entry);
+        var beforeReload = journal.RecoveryPhase != RestoreRecoveryPhase.Reloading;
         Progress.Phase(SnapshotPhase.Verifying);
-        await _journal.VerifyInstalledAsync(SnapshotCapture.HashAsync, ct).ConfigureAwait(false);
+        await journal.VerifyInstalledAsync(SnapshotCapture.HashAsync, ct, beforeReload ? null : IsModPayload).ConfigureAwait(false);
         Progress.Phase(SnapshotPhase.Reconciling);
-        var physicalModRoot = SnapshotSafety.SourceRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar);
-        var verifiedPaths = _journal.Entries
-            .Where(e => e.Destination.StartsWith(physicalModRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            .ToDictionary(e => e.Destination, e => e.StagedHash, StringComparer.OrdinalIgnoreCase);
+        var verifiedPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in journal.Entries.Where(IsModPath))
+            verifiedPaths.Add(entry.Destination, beforeReload || !entry.PluginJson ? entry.StagedHash
+                : await SnapshotCapture.HashAsync(entry.Destination, ct).ConfigureAwait(false));
         using (SnapshotExclusion.EnterRestoreMutation())
         {
             _cache.ReconcileRestoredPackagePaths(verifiedPaths);
         }
+        journal.RecoveryPhase = RestoreRecoveryPhase.Reloading; journal.Save(JournalPath);
         AwaitingUnload = false; AwaitingReload = true; Progress.Phase(SnapshotPhase.Reload);
         Status = "Files restored";
     }
-    private sealed class MissingRepairContentException() : IOException("Some files could not be recovered. Retry, restore available files only, or cancel.");
+    private sealed class MissingRepairContentException() : IOException("Some files could not be recovered. Retry, skip incomplete mods, or cancel.");
+    private byte[] DocumentBytes(BackupDocumentDto document)
+    {
+        if (PersistentDocumentCodec.IsOpaque(document.Json)) return PersistentDocumentCodec.DecodeBytes(document.Json);
+        var parsed = PenumbraRestoreSettings.IsSettings(document.Plugin, document.Path)
+            ? PenumbraRestoreSettings.WithRoot(document.Json, ModRoot) : JsonNode.Parse(document.Json)!;
+        return Encoding.UTF8.GetBytes(parsed.ToJsonString());
+    }
+    private void CheckSpace(IEnumerable<(string Destination, long Bytes)> files, bool includeStaging, long alreadyStagedBytes = 0)
+    {
+        var recoveryVolume = Path.GetPathRoot(SnapshotSafety.SourceRoot(Path.GetDirectoryName(JournalPath)!))!;
+        var savedOriginals = _journal?.Entries.Where(e => System.IO.File.Exists(e.Original)).Select(e => e.Destination).ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
+        var sizes = files.Select(file => new RestoreSpaceFile(Path.GetPathRoot(file.Destination)!, file.Bytes,
+            savedOriginals.Contains(file.Destination)
+                ? 0 : System.IO.File.Exists(file.Destination) ? new FileInfo(file.Destination).Length : 0));
+        foreach (var (volume, bytes) in RestoreSpace.RequiredBytes(recoveryVolume, sizes, includeStaging, alreadyStagedBytes))
+            if (new DriveInfo(volume).AvailableFreeSpace < checked(bytes + 64 * 1024 * 1024))
+                throw new IOException("Insufficient free space for staging, restore and rollback on " + volume);
+    }
     public async Task InstallAsync()
     {
         if (!AwaitingUnload || _journal == null || Busy || _journal.Entries.Count == 0) return;
@@ -393,7 +484,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             await CopyStagedAsync(_operation.Token).ConfigureAwait(false);
             Progress.Phase(SnapshotPhase.Reload);
             await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, _operation.Token).ConfigureAwait(false);
-            Status = "Files restored - Verify names, collections and references";
+            Status = "Files restored.";
         }
         catch (Exception ex) { await RecoverFailedRestoreAsync(ex).ConfigureAwait(false); }
         finally { _operation.Dispose(); _operation = null; _operationFinished.TrySetResult(); }
@@ -405,74 +496,94 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         {
             if (_journal != null && !_journal.Consistent)
             {
-                if (_journal.Entries.Any(e => e.Applying))
+                if (_journal.RolledBack || _journal.Entries.Any(e => e.Applying || e.Applied))
                 {
-                    await _lifecycle.ChangeAsync(_journal.LoadedPlugins, false, CancellationToken.None).ConfigureAwait(false);
-                    await Task.Run(() => _journal.Rollback(JournalPath)).ConfigureAwait(false);
-                    _journal.Consistent = false; _journal.RolledBack = true; RolledBack = true;
-                    await _journal.VerifyRollbackAsync(SnapshotCapture.HashAsync, CancellationToken.None).ConfigureAwait(false);
-                    AwaitingUnload = false; AwaitingReload = true; ManualVerified = false;
+                    await RollbackCoreAsync().ConfigureAwait(false);
+                    RolledBack = true;
                 }
-                Progress.Phase(SnapshotPhase.Reload);
-                await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, CancellationToken.None).ConfigureAwait(false);
-                if (RolledBack) { ClearCompletedRollback(); Error = failure.Message; }
-                else if (!_journal.Entries.Any(e => e.Applying))
-                { ClearCompletedRollback(); Error = failure.Message; }
-                else _journal.Save(JournalPath);
+                else
+                {
+                    Progress.Phase(SnapshotPhase.Reload);
+                    await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, CancellationToken.None).ConfigureAwait(false);
+                    ClearCompletedRollback();
+                }
             }
             else Release();
+            Error = failure.Message;
             Progress.Phase(failure is OperationCanceledException ? SnapshotPhase.Cancelled : SnapshotPhase.Failed);
-            Status = RolledBack ? "Restore rolled back - Verification required" : "Restore stopped: " + failure.Message;
+            Status = RolledBack ? "Restore stopped - Original files restored" : "Restore stopped: " + failure.Message;
         }
         catch (Exception recovery)
         {
             Progress.Phase(SnapshotPhase.Failed); Error = failure.Message + " - Recovery: " + recovery.Message;
             Status = "Recovery required - Sync suspended";
+            AwaitingUnload = false; AwaitingReload = false; ManualVerified = false;
             if (_journal != null) { _journal.Consistent = false; _journal.Save(JournalPath); }
         }
     }
     private static async Task<bool> MatchesDocumentAsync(string target, BackupDocumentDto document, CancellationToken ct)
     {
-        if (!System.IO.File.Exists(target)) return false;
         if (PersistentDocumentCodec.IsOpaque(document.Json))
-            return (await System.IO.File.ReadAllBytesAsync(target, ct).ConfigureAwait(false)).AsSpan().SequenceEqual(PersistentDocumentCodec.DecodeBytes(document.Json));
-        return JsonNode.DeepEquals(JsonNode.Parse(await System.IO.File.ReadAllTextAsync(target, ct).ConfigureAwait(false)), JsonNode.Parse(document.Json));
+        {
+            var expected = PersistentDocumentCodec.DecodeBytes(document.Json);
+            return System.IO.File.Exists(target) && (await System.IO.File.ReadAllBytesAsync(target, ct).ConfigureAwait(false)).AsSpan().SequenceEqual(expected);
+        }
+        var saved = JsonNode.Parse(document.Json);
+        if (!System.IO.File.Exists(target)) return false;
+        try { return JsonNode.DeepEquals(JsonNode.Parse(await System.IO.File.ReadAllTextAsync(target, ct).ConfigureAwait(false)), saved); }
+        catch (System.Text.Json.JsonException) { return false; }
     }
     public async Task FinishAsync()
     {
-        if (!AwaitingReload || _journal == null) return;
-        if (!ManualVerified) { Error = "Verification required."; Status = "Confirm in-game names, inheritance, automation links and Customize+ references before finishing."; return; }
+        if (!AwaitingReload || _journal == null || Busy || _journal.RolledBack || _journal.RecoveryPhase != RestoreRecoveryPhase.Reloading) return;
+        if (!ManualVerified) { Error = "Verification required."; Status = "Check restored settings before finishing."; return; }
         if (_pi.InstalledPlugins.Any(p => RequiredPlugins.Contains(p.InternalName) && _journal.LoadedPlugins[p.InternalName] && !p.IsLoaded)) { Error = "Reload required plugins."; Status = "Reload the plugins that were loaded before restore."; return; }
-        if (!string.Equals(_backups.ModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)) { Error = "Penumbra mod root mismatch."; Status = "Penumbra mod root differs after reload; correct it before finishing."; return; }
+        if (!PartialRestore && !string.Equals(_backups.ModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)) { Error = "Penumbra mod root mismatch."; Status = "Penumbra mod root differs after reload; correct it before finishing."; return; }
         if (_journal.RepairOperationId is { } repair) await _repair.ReleaseAsync(repair).ConfigureAwait(false);
         _journal.Consistent = true; _journal.Save(JournalPath); AwaitingReload = false; Release(); _mediator.Publish(new EnvironmentRestoreCompletedMessage());
         Progress.Phase(RolledBack ? SnapshotPhase.RolledBack : SnapshotPhase.Complete); Error = null;
-        Status = "Restore complete. Assign characters to restored collections; recovery originals remain until discarded.";
+        Status = PartialRestore ? "Partial restore complete."
+            : "Restore complete.";
     }
     public async Task RollbackAsync()
     {
-        if (_journal == null || Busy) return;
+        if (_journal == null || Busy || Previewing) return;
         _operationFinished = new(TaskCreationOptions.RunContinuationsAsynchronously); _operation = new();
         try
         {
-            Progress.Phase(SnapshotPhase.Unload);
-            await _lifecycle.ChangeAsync(_journal.LoadedPlugins, false, CancellationToken.None).ConfigureAwait(false);
-            if (_journal.RolledBack)
-            {
-                foreach (var entry in _journal.Entries.Where(e => e.Existed || e.ExpectedOriginalHash == null)) entry.Applying = true;
-            }
-            foreach (var entry in _journal.Entries.Where(e => e.Applying)) SnapshotSafety.VerifyDestination(entry.Destination);
-            await Task.Run(() => _journal.Rollback(JournalPath)).ConfigureAwait(false);
-            _journal.Consistent = false; _journal.RolledBack = true; _journal.Save(JournalPath);
-            RolledBack = true; ManualVerified = false; AwaitingUnload = false; AwaitingReload = true;
-            Progress.Phase(SnapshotPhase.Verifying);
-            await _journal.VerifyRollbackAsync(SnapshotCapture.HashAsync, CancellationToken.None).ConfigureAwait(false);
-            Progress.Phase(SnapshotPhase.Reload);
-            await _lifecycle.ChangeAsync(_journal.LoadedPlugins, true, CancellationToken.None).ConfigureAwait(false);
-            ClearCompletedRollback();
+            await RollbackCoreAsync().ConfigureAwait(false);
+            RolledBack = true; Progress.Phase(SnapshotPhase.RolledBack); Status = "Restore rolled back - Original files restored";
         }
         catch (Exception ex) { Error = ex.Message; Progress.Phase(SnapshotPhase.Failed); Status = "Rollback failed - Sync suspended"; }
         finally { _operation.Dispose(); _operation = null; _operationFinished.TrySetResult(); }
+    }
+    private async Task RollbackCoreAsync()
+    {
+        var journal = _journal!;
+        AwaitingUnload = false; AwaitingReload = false; ManualVerified = false; RolledBack = true;
+        var reloadOnly = journal.RecoveryPhase == RestoreRecoveryPhase.ReloadingRollback;
+        journal.Consistent = false; journal.RolledBack = true;
+        if (!reloadOnly) journal.RecoveryPhase = RestoreRecoveryPhase.RollingBack;
+        journal.Save(JournalPath);
+        if (!reloadOnly)
+        {
+            Progress.Phase(SnapshotPhase.Unload);
+            await _lifecycle.ChangeAsync(journal.LoadedPlugins, false, CancellationToken.None).ConfigureAwait(false);
+            foreach (var entry in journal.Entries.Where(e => e.Applying || e.Applied || e.Existed)) SnapshotSafety.VerifyDestination(entry.Destination);
+            await Task.Run(() => journal.Rollback(JournalPath)).ConfigureAwait(false);
+        }
+        Progress.Phase(SnapshotPhase.Verifying);
+        if (reloadOnly)
+        {
+            var modPrefix = SnapshotSafety.SourceRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            await journal.VerifyRollbackAsync(SnapshotCapture.HashAsync, CancellationToken.None,
+                entry => !entry.PluginJson && entry.Destination.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
+        }
+        else await journal.VerifyRollbackAsync(SnapshotCapture.HashAsync, CancellationToken.None).ConfigureAwait(false);
+        journal.RecoveryPhase = RestoreRecoveryPhase.ReloadingRollback; journal.Save(JournalPath);
+        Progress.Phase(SnapshotPhase.Reload);
+        await _lifecycle.ChangeAsync(journal.LoadedPlugins, true, CancellationToken.None).ConfigureAwait(false);
+        ClearCompletedRollback();
     }
     private void ClearCompletedRollback()
     {
@@ -504,14 +615,15 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     }
     public void DiscardRecovery()
     {
-        if (_lease != null || Busy || _journal?.Consistent == false) return;
+        if (_lease != null || Busy || Previewing || _journal?.Consistent == false) return;
         if (Directory.Exists(Path.GetDirectoryName(JournalPath))) Directory.Delete(Path.GetDirectoryName(JournalPath)!, true);
         if (Directory.Exists(RecoveryArchiveRoot)) Directory.Delete(RecoveryArchiveRoot, true);
         _journal = null;
     }
     public async ValueTask DisposeAsync()
     {
-        _operation?.Cancel();
+        _disposing = true; Cancel();
+        if (Previewing) await _previewFinished.Task.ConfigureAwait(false);
         if (Busy) await _operationFinished.Task.ConfigureAwait(false);
         _lease?.Dispose(); _lease = null;
     }

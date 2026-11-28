@@ -135,15 +135,17 @@ public sealed class DailySnapshotState
 {
     public bool Enabled { get; set; }
     public Guid? Snapshot { get; set; }
+    public Guid? DraftSnapshot { get; set; }
+    public string? DraftContentHash { get; set; }
     public DateTimeOffset? Verified { get; set; }
     public int Failures { get; set; }
     public DateTimeOffset? RetryAfter { get; set; }
     public string[] Mods { get; set; } = [];
-    public string[] Plugins { get; set; } = ["Penumbra", "Glamourer", "CustomizePlus"];
+    public string[] Plugins { get; set; } = [.. SnapshotPlugins.Names];
     public bool AllInstalledMods { get; set; }
     public bool Due(DateTimeOffset now, DateTimeOffset started, bool ready) => Enabled && Snapshot.HasValue && ready
         && now >= started.AddMinutes(5) && (!Verified.HasValue || now >= Verified.Value.AddHours(24))
         && (!RetryAfter.HasValue || now >= RetryAfter.Value);
-    public void Success(Guid id, DateTimeOffset now) { Snapshot = id; Verified = now; Failures = 0; RetryAfter = null; }
+    public void Success(Guid id, DateTimeOffset now) { Snapshot = id; DraftSnapshot = null; DraftContentHash = null; Verified = now; Failures = 0; RetryAfter = null; }
     public void Failure(DateTimeOffset now) { Failures++; RetryAfter = now.AddMinutes(Math.Min(360, 5 * Math.Pow(2, Math.Min(7, Failures - 1)))); }
 }

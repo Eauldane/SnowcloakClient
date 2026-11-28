@@ -7,7 +7,7 @@ public static class PluginRestoreVerification
     public static bool CompareAfterReload(string relative)
     {
         var parts = relative.Split('/');
-        if (parts.Length < 2 || parts[0] is not ("Penumbra" or "Glamourer" or "CustomizePlus")) return true;
+        if (parts.Length < 2 || !SnapshotPlugins.IsSupported(parts[0])) return true;
         if (relative.EndsWith(".bak", StringComparison.OrdinalIgnoreCase)) return false;
         return relative is not ("Penumbra/mod_filesystem/selected_nodes.json"
             or "CustomizePlus/profile_filesystem/selected_nodes.json"

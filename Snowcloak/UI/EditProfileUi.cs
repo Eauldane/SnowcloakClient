@@ -116,6 +116,7 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
 
     protected override void DrawInternal()
     {
+        if (_backupService.Error is { } backupError) ElezenImgui.ColouredWrappedText(backupError, ImGuiColors.DalamudRed);
         DrawFirstRunTutorial();
         DrawProfileScopeNotice();
         ConsumeOperations();
@@ -193,7 +194,7 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         var draft = _backupService.GetDraft(_session.LoadedIdent);
         if (draft != null)
         {
-            ImGui.TextColored(ImGuiColors.DalamudYellow, $"Autosaved draft available ({draft.UpdatedAtUtc:u}).");
+            ImGui.TextColored(ImGuiColors.DalamudYellow, _backupService.SaveFailed ? "Unsaved local draft" : $"Saved draft ({draft.UpdatedAtUtc:u})");
             if (ImGui.Button("Restore autosaved draft"))
             {
                 LoadDocument(draft.Document, markDirty: true);

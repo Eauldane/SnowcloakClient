@@ -27,6 +27,7 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
     private static readonly string[] Tabs = ["Backup", "Restore"];
     private string _activeTab = "Backup";
     private bool _showPreview, _restoreOptions;
+    private bool _followRestore;
     private string _reviewedRoot = "";
     private Guid? _delete;
     private bool ActionBusy => _action?.IsCompleted == false || _restore.Busy || _restore.Previewing;
@@ -35,7 +36,7 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
         : base(logger, mediator, "Snowcloak backups###EnvironmentBackups", performance)
     {
         _service = service; _restore = restore; IsOpen = false;
-        if (_restore.NeedsRecovery) _activeTab = "Restore";
+        if (_restore.NeedsRecovery || _restore.HasRecoveryData) { _activeTab = "Restore"; _followRestore = true; }
         Flags = ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNavFocus;
         Size = new Vector2(620, 480); SizeCondition = ImGuiCond.FirstUseEver;
         SetScaledSizeConstraints(new Vector2(430, 260), new Vector2(1400, 1200));
@@ -53,9 +54,10 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
     }
     private async Task RunActionAsync(Func<Task> operation)
     { try { await operation().ConfigureAwait(false); } catch (Exception ex) { _actionError = ex.Message; } }
-    private static string PluginName(string value) => value == "CustomizePlus" ? "Customize+" : value;
+    private static string PluginName(string value) => SnapshotPlugins.DisplayName(value);
     private async Task ReviewRestoreAsync(Guid id)
     {
+        _followRestore = true;
         _showPreview = true;
         await _restore.PreviewAsync(id).ConfigureAwait(false);
         _reviewedRoot = _restore.ModRoot;
@@ -87,6 +89,7 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
             _review = null;
         }
         bool restoreActive = _restore.Busy || _restore.Previewing || _restore.AwaitingUnload || _restore.AwaitingReload;
+        bool restoreShown = _compact && (_followRestore || _restore.NeedsRecovery) && !_service.Busy;
         ModernSection.Header(restoreActive ? FontAwesomeIcon.Download : FontAwesomeIcon.Archive, restoreActive ? "Restoring backup" : _service.Busy ? "Backing up" : "Backups");
         var viewIcon = _compact ? FontAwesomeIcon.Expand : FontAwesomeIcon.Compress;
         var viewLabel = _compact ? "Expand" : "Compact";
@@ -99,20 +102,22 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
             ImGui.SetWindowSize((_compact ? new Vector2(460, 390) : new Vector2(620, 480)) * scale);
         }
         ModernSection.SoftSeparator();
-        var progress = _compact && restoreActive ? _restore.Progress.Read() : _service.Progress.Read();
+        Error(_service.ScheduleWarning);
+        var progress = restoreShown ? _restore.Progress.Read() : _service.Progress.Read();
         if (_service.Busy || _compact)
         {
-            SnapshotProgressUi.Steps(progress.Phase, _compact && restoreActive);
+            SnapshotProgressUi.Steps(progress.Phase, restoreShown);
             using var progressSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(9, 4) * scale);
             using (var panel = ImRaii.Child("BackupProgress", new Vector2(-1, 240 * scale), true))
-                if (panel) SnapshotProgressUi.Draw(progress, _service.Paused, _service.WaitingForSync, _compact && restoreActive);
+                if (panel) SnapshotProgressUi.Draw(progress, _service.Paused, _service.WaitingForSync, restoreShown);
+            if (restoreShown) SnapshotProgressUi.Text(_restore.Status);
             if (_service.Busy)
             {
                 if (ElezenImgui.ShowIconButton(_service.Paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause, _service.Paused ? "Resume" : "Pause")) _service.TogglePause();
                 ImGui.SameLine(); if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, "Cancel backup")) ImGui.OpenPopup("CancelBackup");
             }
-            if (_compact && _restore.Busy && ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, "Cancel restore")) _restore.Cancel();
-            Error(_compact && restoreActive ? _restore.Error : _service.Error);
+            if (_compact && (_restore.Busy || _restore.Previewing) && ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, _restore.Previewing ? "Cancel preview" : "Cancel restore")) _restore.Cancel();
+            Error(restoreShown ? _restore.Error : _service.Error);
         }
         if (_compact)
         {
@@ -142,15 +147,17 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
             if (result.Files > 0) SnapshotProgressUi.Text($"{result.Files:N0} files - Reused {ElezenTools.UI.ElezenImgui.ByteToString(result.ReusedBytes)} - Sent {ElezenTools.UI.ElezenImgui.ByteToString(result.SentBytes)}");
             Error(_service.Error); ModernSection.SoftSeparator();
         }
-        ModernSection.Header(FontAwesomeIcon.Archive, "Back up everything");
+        ModernSection.Header(FontAwesomeIcon.Archive, "Environment backup");
+        SnapshotProgressUi.Text("Settings retained. Mod files use shared storage.");
+        ElezenImgui.AttachTooltip("Mod recovery depends on server files, local copies or donors.");
         SnapshotProgressUi.Text(_review != null ? "Checking installed mods..." : $"All {_mods.Length:N0} installed mods");
         if (_plugins.Length > 0) SnapshotProgressUi.Text(string.Join(" - ", _plugins.Select(PluginName)));
-        ElezenImgui.AttachTooltip("Includes all installed mods (including unselected options), as well as your configs for them.");
+        ElezenImgui.AttachTooltip("Includes all installed mods (including unselected options) and settings for installed Penumbra, Glamourer, Customize+, Heels, Honorific, Moodles and Pet Names plugins.");
         SnapshotProgressUi.Path(_service.ModRoot ?? "Can't read Penumbra folder!");
         ModernSection.SoftSeparator();
         if (_service.Current.Snapshot.HasValue) _automatic = _service.Current.Enabled;
         if (ImGui.Checkbox("Back up automatically each day", ref _automatic) && _service.Current.Snapshot.HasValue) _service.SetAutomatic(_automatic);
-        ElezenImgui.AttachTooltip("When enabled, Snowcloak will check for newly installed mods or config changes every 24 hours and back them up for you.");
+        ElezenImgui.AttachTooltip("When enabled, Snowcloak will check for newly installed mods, supported plugins or config changes every 24 hours and back them up for you.");
         if (_service.Current.Snapshot.HasValue)
         {
             SnapshotProgressUi.Text(_service.Current.Verified is { } verified ? $"Last checked  {verified.ToLocalTime():dd MMM HH:mm}" : "Not checked yet");
@@ -160,7 +167,7 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
         if (reason != null) SnapshotProgressUi.Text(reason, SnowcloakColours.BooleanFalse);
         bool hasContents = _mods.Length > 0 || _plugins.Length > 0;
         using (ImRaii.Disabled(_review != null || _reviewError != null || !hasContents || reason != null))
-            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Upload, "Back up now")) { _historyLoaded = false; _ = _service.BackupAsync(_plugins, _automatic); }
+            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Upload, "Back up now")) { _followRestore = false; _historyLoaded = false; _ = _service.BackupAsync(_plugins, _automatic); }
         ImGui.SameLine();
         using (ImRaii.Disabled(_review != null)) if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Sync, "Refresh")) BeginReview();
         if (SnapshotExclusion.Blocked) SnapshotProgressUi.Text("Finish or roll back the restore first");
@@ -193,10 +200,24 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
     private void DrawRestore()
     {
         Error(_restore.Error);
+        if (_restore.PartialRestore)
+        {
+            SnapshotProgressUi.Text("Partial restore");
+            if (ImGui.TreeNode($"Skipped mods ({_restore.SkippedMods.Length:N0})"))
+            {
+                foreach (var mod in _restore.SkippedMods) SnapshotProgressUi.Path(mod);
+                ImGui.TreePop();
+            }
+            if (ImGui.TreeNode($"Unavailable files ({_restore.UnavailablePaths.Length:N0})"))
+            {
+                foreach (var path in _restore.UnavailablePaths) SnapshotProgressUi.Path(path);
+                ImGui.TreePop();
+            }
+        }
         if (_restore.Busy || _restore.Previewing || ActionBusy && _restore.Progress.Read().Phase is SnapshotPhase.Verifying or SnapshotPhase.Reconciling)
         {
             SnapshotProgressUi.Draw(_restore.Progress.Read(), false, false, true);
-            if (_restore.Busy && ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, "Cancel restore")) _restore.Cancel();
+            if ((_restore.Busy || _restore.Previewing) && ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, _restore.Previewing ? "Cancel preview" : "Cancel restore")) _restore.Cancel();
             return;
         }
         if (_restore.AwaitingUnload || _restore.AwaitingReload)
@@ -226,12 +247,12 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
         if (_restore.NeedsRecovery) { DrawRecovery(); return; }
         if (_restore.Progress.Read().Phase is SnapshotPhase.Complete or SnapshotPhase.RolledBack)
         {
-            SnapshotProgressUi.Text("Restore complete", SnowcloakColours.OnlineBlue);
+            SnapshotProgressUi.Text(_restore.Status, SnowcloakColours.OnlineBlue);
         }
         if (_restore.HasRecoveryData)
         {
             using (ImRaii.Disabled(ActionBusy || _service.Busy))
-                _discardRequested = true;
+                if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Discard originals")) _discardRequested = true;
             ModernSection.SoftSeparator();
         }
         if (!_showPreview) { DrawHistory(); return; }
@@ -245,6 +266,8 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
         var plugins = _restore.Choices.Where(c => c.Document != null).Select(c => PluginName(c.Document!.Plugin)).Distinct().ToArray();
         if (mods > 0) SnapshotProgressUi.Text($"All {mods:N0} mods in this backup");
         if (plugins.Length > 0) SnapshotProgressUi.Text(string.Join(" - ", plugins));
+        var payloads = _restore.Choices.Where(c => c.File != null).ToArray();
+        if (payloads.Length > 0) SnapshotProgressUi.Text($"Server files: {payloads.Count(c => c.Available == true):N0} / {payloads.Length:N0} available");
         SnapshotProgressUi.Path(_restore.ModRoot);
         SnapshotProgressUi.Text("Replaces matching saved setup");
         using (ImRaii.Disabled(ActionBusy || _service.Busy))
@@ -264,7 +287,8 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
             {
                 SnapshotProgressUi.Text("Some files are unavailable", SnowcloakColours.BooleanFalse);
                 bool partial = _restore.AllowPartial;
-                if (ImGui.Checkbox("Restore available files only", ref partial)) _restore.AllowPartial = partial;
+                if (ImGui.Checkbox("Skip incomplete mods", ref partial)) _restore.AllowPartial = partial;
+                if (partial) SnapshotProgressUi.Text("If files remain unavailable, incomplete mods will be skipped and plugin setup and collections will be kept.");
             }
             bool destinationChanged = !string.Equals(_reviewedRoot, _restore.ModRoot, StringComparison.Ordinal);
             using (ImRaii.Disabled(destinationChanged || _restore.HasRecoveryData || _restore.Error != null && !_restore.RepairUnavailable))
@@ -284,12 +308,13 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
     }
     private void DrawRecovery()
     {
-        ModernSection.Header(FontAwesomeIcon.Undo, "Interrupted restore");
+        ModernSection.Header(FontAwesomeIcon.Undo, "Restore recovery");
         if (!_restore.HasRecoveryData) { SnapshotProgressUi.Text("No recovery data"); return; }
+        if (_restore.UnreadableRecovery) { SnapshotProgressUi.Text(_restore.Status); return; }
         SnapshotProgressUi.Text(_restore.NeedsRecovery ? "Restore incomplete - Sync suspended" : "Original files saved", _restore.NeedsRecovery ? SnowcloakColours.BooleanFalse : SnowcloakColours.OnlineBlue);
 
         using var disabled = ImRaii.Disabled(ActionBusy || _service.Busy);
-        if (_restore.NeedsRecovery && !_restore.AwaitingUnload && !_restore.AwaitingReload && ElezenImgui.ShowIconButton(FontAwesomeIcon.Play, "Resume restore")) { _restore.ResumeInterruptedRestore(); _openRestoreTab = true; }
+        if (_restore.NeedsRecovery && !_restore.AwaitingUnload && !_restore.AwaitingReload && ElezenImgui.ShowIconButton(FontAwesomeIcon.Play, "Resume recovery")) { _restore.ResumeInterruptedRestore(); _openRestoreTab = true; }
         if (_restore.NeedsRecovery || _restore.AwaitingUnload || _restore.AwaitingReload)
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Undo, "Roll back")) Run(RollbackRestoreAsync);

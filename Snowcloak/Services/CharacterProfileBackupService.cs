@@ -12,6 +12,11 @@ public sealed class CharacterProfileBackupService
     private readonly string _backupPath;
     private readonly Lock _syncRoot = new();
     private CharacterProfileBackupFile _file;
+    private bool _unreadable;
+    private bool _saveFailed;
+    public string? Error { get; private set; }
+    public string? RecoveryPath { get; private set; }
+    public bool SaveFailed => _saveFailed || _unreadable;
 
     public CharacterProfileBackupService(ILogger<CharacterProfileBackupService> logger, SnowcloakConfigService configService)
     {
@@ -49,6 +54,9 @@ public sealed class CharacterProfileBackupService
         lock (_syncRoot)
         {
             var draft = _file.Drafts.FirstOrDefault(d => d.Ident.Equals(ident, StringComparison.Ordinal));
+            if (draft != null && !_saveFailed && !_unreadable
+                && (string.IsNullOrWhiteSpace(characterLabel) || draft.CharacterLabel == characterLabel.Trim())
+                && JsonSerializer.Serialize(draft.Document) == JsonSerializer.Serialize(document)) return;
             if (draft == null)
             {
                 draft = new CharacterProfileDraft { Ident = ident };
@@ -57,7 +65,7 @@ public sealed class CharacterProfileBackupService
 
             if (!string.IsNullOrWhiteSpace(characterLabel))
                 draft.CharacterLabel = characterLabel.Trim();
-            draft.Document = document;
+            draft.Document = JsonSerializer.Deserialize<CharacterProfileDocumentDto>(JsonSerializer.Serialize(document))!;
             draft.UpdatedAtUtc = DateTimeOffset.UtcNow;
             Persist();
         }
@@ -112,11 +120,26 @@ public sealed class CharacterProfileBackupService
         try
         {
             if (!File.Exists(_backupPath)) return new();
-            return JsonSerializer.Deserialize<CharacterProfileBackupFile>(File.ReadAllText(_backupPath)) ?? new();
+            var loaded = JsonSerializer.Deserialize<CharacterProfileBackupFile>(File.ReadAllText(_backupPath))
+                ?? throw new InvalidDataException("Profile backups are null.");
+            if (loaded.Profiles == null || loaded.Drafts == null) throw new InvalidDataException("Profile backup lists are null.");
+            if (loaded.Profiles.Any(p => p == null || p.KnownIdents == null)
+                || loaded.Drafts.Any(d => d == null || d.Ident == null || d.Document == null)) throw new InvalidDataException("Profile backup entries are invalid.");
+            return loaded;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not load RP profile backups from {path}", _backupPath);
+            _unreadable = true;
+            try
+            {
+                RecoveryPath = _backupPath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" + Guid.NewGuid().ToString("N");
+                File.Move(_backupPath, RecoveryPath);
+                _unreadable = false;
+                Error = "Profile backups unreadable. Original: " + RecoveryPath;
+            }
+            catch (Exception preserveError) when (preserveError is IOException or UnauthorizedAccessException)
+            { RecoveryPath = _backupPath; Error = "Profile backups unreadable. Autosave blocked: " + _backupPath; }
             return new();
         }
     }
@@ -125,15 +148,20 @@ public sealed class CharacterProfileBackupService
     {
         try
         {
+            if (_unreadable) throw new IOException("Unreadable profile backups deleted.");
             var directory = Path.GetDirectoryName(_backupPath);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             var temporaryPath = _backupPath + ".tmp";
             File.WriteAllText(temporaryPath, JsonSerializer.Serialize(_file, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temporaryPath, _backupPath, true);
+            _saveFailed = false;
+            Error = RecoveryPath == null ? null : "Unreadable profile backup saved at: " + RecoveryPath;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not save RP profile backups to {path}", _backupPath);
+            _saveFailed = true;
+            Error = "Profile backup save failed: " + ex.Message;
         }
     }
 
@@ -157,7 +185,7 @@ public sealed class CharacterProfileBackupService
         {
             Ident = draft.Ident,
             CharacterLabel = draft.CharacterLabel,
-            Document = draft.Document,
+            Document = JsonSerializer.Deserialize<CharacterProfileDocumentDto>(JsonSerializer.Serialize(draft.Document))!,
             UpdatedAtUtc = draft.UpdatedAtUtc,
         };
     }

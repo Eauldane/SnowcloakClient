@@ -81,13 +81,13 @@ public sealed class StateDocumentStore : IHostedService, IDisposable
                 document.SetCurrent(value);
                 return;
             }
+        }
 
-            if (TryLoadSqliteBackup(document, out value))
-            {
-                document.SetCurrent(value);
-                lock (_lock) _dirty.Add(document);
-                return;
-            }
+        if (TryLoadSqliteBackup(document, out var revision))
+        {
+            document.SetCurrent(revision);
+            lock (_lock) _dirty.Add(document);
+            return;
         }
 
         if (TryLoadLegacy(document, out var recovered))
@@ -187,8 +187,7 @@ public sealed class StateDocumentStore : IHostedService, IDisposable
         if (!Directory.Exists(backupFolder))
             return false;
 
-        var prefix = fileName.Split('.')[0];
-        var backups = Directory.EnumerateFiles(backupFolder, prefix + "*")
+        var backups = ConfigBackupFiles.Find(backupFolder, fileName)
             .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc);
 
         foreach (var backup in backups)

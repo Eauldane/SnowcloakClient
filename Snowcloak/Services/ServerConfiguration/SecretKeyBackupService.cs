@@ -2,6 +2,7 @@
 using Snowcloak.Configuration.Models;
 using System.Text.Json;
 using Snowcloak.Core.PlayerData;
+using Snowcloak.API.Protocol;
 
 namespace Snowcloak.Services.ServerConfiguration;
 
@@ -23,7 +24,7 @@ public sealed class SecretKeyBackupService
     {
         ArgumentNullException.ThrowIfNull(selectedServer);
 
-        var notes = _notesStore.GetNotesForServer(new Uri(selectedServer.ServerUri, UriKind.Absolute));
+        var notes = _notesStore.GetNotesForServer(selectedServer.ServerUri);
         var backup = new SecretKeyBackupFile()
         {
             Version = SecretKeyBackupVersion,
@@ -35,15 +36,27 @@ public sealed class SecretKeyBackupService
             Notes = CloneNotes(notes)
         };
 
-        File.WriteAllText(path, JsonSerializer.Serialize(backup, ExportOptions));
+        var temporary = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { JsonSerializer.Serialize(stream, backup, ExportOptions); stream.Flush(true); }
+            File.Move(temporary, path, true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
         return new SecretKeyBackupExportResult(backup.SecretKeys.Count, backup.CharacterAssignments.Count, backup.Notes.UidServerComments.Count);
     }
 
-    public SecretKeyBackupImportResult ImportIntoServer(string path, ServerStorage selectedServer)
+    public string ReadServiceUri(string path) => LoadBackup(path).ServiceUri;
+
+    public SecretKeyBackupImportResult ImportIntoServer(string path, ServerStorage selectedServer, bool useSelectedService = false)
     {
         ArgumentNullException.ThrowIfNull(selectedServer);
 
         var imported = LoadBackup(path);
+        if (!useSelectedService && !string.IsNullOrWhiteSpace(imported.ServiceUri)
+            && !string.Equals(imported.ServiceUri.TrimEnd('/'), selectedServer.ServerUri.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Backup service differs from the selected service.");
         var merge = MergeBackupIntoServer(imported, selectedServer);
         int serverIndex = Array.IndexOf(_serverRegistry.GetServerApiUrls(), selectedServer.ServerUri);
         return CreateImportResult(selectedServer, serverIndex, merge,
@@ -53,21 +66,44 @@ public sealed class SecretKeyBackupService
     public SecretKeyBackupImportResult ImportForInitialSetup(string path)
     {
         var imported = LoadBackup(path);
+        var originalSelection = _serverRegistry.CurrentServerIndex;
         int targetServerIndex = ResolveServerIndex(imported);
-        var targetServer = _serverRegistry.GetServerByIndex(targetServerIndex);
-
-        var merge = MergeBackupIntoServer(imported, targetServer);
-
-        bool autoAssignedCurrentCharacter = false;
-        bool currentCharacterAssigned = _serverRegistry.HasCurrentCharacterAssignment(targetServerIndex);
-        if (!currentCharacterAssigned && merge.ImportedKeyChoices.Count == 1)
+        bool createServer = targetServerIndex < 0;
+        var targetServer = targetServerIndex < 0 ? new ServerStorage
+        { ServerUri = imported.ServiceUri, ServerName = string.IsNullOrWhiteSpace(imported.ServiceName) ? imported.ServiceUri : imported.ServiceName }
+            : _serverRegistry.GetServerByIndex(targetServerIndex);
+        var originalKeys = targetServer.SecretKeys;
+        var originalAssignments = targetServer.Authentications;
+        var originalPause = targetServer.FullPause;
+        var originalNotes = _notesStore.GetNotesForServer(targetServer.ServerUri);
+        try
         {
-            _serverRegistry.AddCurrentCharacterToServer(targetServerIndex, merge.ImportedKeyChoices[0].KeyIndex, save: true);
-            autoAssignedCurrentCharacter = true;
-            currentCharacterAssigned = _serverRegistry.HasCurrentCharacterAssignment(targetServerIndex);
+            var merge = MergeBackupIntoServer(imported, targetServer);
+            if (createServer)
+            {
+                _serverRegistry.AddServer(targetServer);
+                targetServerIndex = Array.IndexOf(_serverRegistry.GetServerApiUrls(), targetServer.ServerUri);
+            }
+            bool autoAssignedCurrentCharacter = false;
+            bool currentCharacterAssigned = _serverRegistry.HasCurrentCharacterAssignment(targetServerIndex);
+            if (!currentCharacterAssigned && merge.ImportedKeyChoices.Count == 1)
+            {
+                _serverRegistry.AddCurrentCharacterToServer(targetServerIndex, merge.ImportedKeyChoices[0].KeyIndex, save: true);
+                autoAssignedCurrentCharacter = _serverRegistry.HasCurrentCharacterAssignment(targetServerIndex);
+                currentCharacterAssigned = autoAssignedCurrentCharacter;
+            }
+            _serverRegistry.SelectServer(targetServerIndex);
+            return CreateImportResult(targetServer, targetServerIndex, merge, currentCharacterAssigned, autoAssignedCurrentCharacter);
         }
-
-        return CreateImportResult(targetServer, targetServerIndex, merge, currentCharacterAssigned, autoAssignedCurrentCharacter);
+        catch
+        {
+            targetServer.SecretKeys = originalKeys; targetServer.Authentications = originalAssignments;
+            targetServer.FullPause = originalPause;
+            _notesStore.ReplaceNotesForServer(targetServer.ServerUri, originalNotes, save: true);
+            if (createServer && _serverRegistry.GetServerApiUrls().Contains(targetServer.ServerUri, StringComparer.OrdinalIgnoreCase)) _serverRegistry.DeleteServer(targetServer);
+            _serverRegistry.CurrentServerIndex = originalSelection;
+            throw;
+        }
     }
 
     public SecretKeyBackupImportResult AssignCurrentCharacter(SecretKeyBackupImportResult imported, int keyIndex)
@@ -100,28 +136,17 @@ public sealed class SecretKeyBackupService
             uri => string.Equals(uri, imported.ServiceUri, StringComparison.OrdinalIgnoreCase));
         if (existingIndex >= 0)
         {
-            _serverRegistry.SelectServer(existingIndex);
             return existingIndex;
         }
-
-        _serverRegistry.AddServer(new ServerStorage()
-        {
-            ServerName = string.IsNullOrWhiteSpace(imported.ServiceName) ? imported.ServiceUri : imported.ServiceName,
-            ServerUri = imported.ServiceUri,
-        });
-
-        serverApiUrls = _serverRegistry.GetServerApiUrls();
-        int createdIndex = Array.FindIndex(serverApiUrls,
-            uri => string.Equals(uri, imported.ServiceUri, StringComparison.OrdinalIgnoreCase));
-        if (createdIndex < 0)
-            throw new InvalidOperationException($"Could not create service entry for {imported.ServiceUri}.");
-
-        _serverRegistry.SelectServer(createdIndex);
-        return createdIndex;
+        return -1;
     }
 
     private BackupMergeResult MergeBackupIntoServer(SecretKeyBackupFile imported, ServerStorage selectedServer)
     {
+        var target = selectedServer;
+        var originalKeys = target.SecretKeys;
+        var originalAssignments = target.Authentications;
+        selectedServer = new ServerStorage { ServerUri = target.ServerUri, SecretKeys = CloneSecretKeys(target.SecretKeys), Authentications = CloneAuthentications(target.Authentications) };
         var keyIndices = new Dictionary<int, int>();
         var keyChoices = new List<SecretKeyBackupKeyChoice>();
         int addedSecretKeys = 0;
@@ -156,9 +181,7 @@ public sealed class SecretKeyBackupService
             }
 
             keyIndices[importedKey.Key] = localKeyIndex;
-            if (normalisedKey.Length == 64
-                && normalisedKey.All(char.IsAsciiHexDigit)
-                && keyChoices.All(choice => choice.KeyIndex != localKeyIndex))
+            if (keyChoices.All(choice => choice.KeyIndex != localKeyIndex))
             {
                 keyChoices.Add(new SecretKeyBackupKeyChoice(localKeyIndex, selectedServer.SecretKeys[localKeyIndex].FriendlyName));
             }
@@ -167,12 +190,8 @@ public sealed class SecretKeyBackupService
         int addedAssignments = 0;
         foreach (var importedAssignment in imported.CharacterAssignments)
         {
-            if (importedAssignment.SecretKeyIdx == -1
-                || string.IsNullOrWhiteSpace(importedAssignment.CharacterName)
-                || !keyIndices.TryGetValue(importedAssignment.SecretKeyIdx, out int localKeyIndex))
-            {
-                continue;
-            }
+            if (importedAssignment.SecretKeyIdx == -1 || IsPlaceholder(importedAssignment)) continue;
+            int localKeyIndex = keyIndices[importedAssignment.SecretKeyIdx];
 
             var character = new CharacterIdentity(importedAssignment.ContentId,
                 importedAssignment.CharacterName, importedAssignment.WorldId);
@@ -205,13 +224,27 @@ public sealed class SecretKeyBackupService
             addedAssignments++;
         }
 
-        var serverUri = new Uri(selectedServer.ServerUri, UriKind.Absolute);
+        if (selectedServer.Authentications.Any(a => a.PendingLegacyIdents.Distinct(StringComparer.Ordinal).Count() > CharacterIdentityProtocol.MaximumLegacyAliases))
+            throw new InvalidDataException("Merged assignments exceed the legacy alias limit.");
+        var serverUri = selectedServer.ServerUri;
         var notes = _notesStore.GetNotesForServer(serverUri);
+        var originalNotes = CloneNotes(notes);
         int addedUserNotes = MergeMissing(notes.UidServerComments, imported.Notes.UidServerComments);
         MergeMissing(notes.GidServerComments, imported.Notes.GidServerComments);
         MergeMissing(notes.UidLastSeenNames, imported.Notes.UidLastSeenNames);
-        _notesStore.ReplaceNotesForServer(serverUri, notes, save: true);
-        _serverRegistry.Save();
+        try
+        {
+            target.SecretKeys = selectedServer.SecretKeys; target.Authentications = selectedServer.Authentications;
+            _notesStore.ReplaceNotesForServer(serverUri, notes, save: true);
+            _serverRegistry.Save();
+        }
+        catch
+        {
+            target.SecretKeys = originalKeys; target.Authentications = originalAssignments;
+            _notesStore.ReplaceNotesForServer(serverUri, originalNotes, save: true);
+            _serverRegistry.Save();
+            throw;
+        }
 
         return new BackupMergeResult(addedSecretKeys, addedAssignments, addedUserNotes, keyChoices);
     }
@@ -263,6 +296,25 @@ public sealed class SecretKeyBackupService
         imported.CharacterAssignments ??= [];
         imported.Notes ??= new ServerNotesStorage();
 
+        if (!string.IsNullOrWhiteSpace(imported.ServiceUri)
+            && (!Uri.TryCreate(imported.ServiceUri, UriKind.Absolute, out var service)
+                || service.Scheme is not ("ws" or "wss" or "http" or "https") || !string.IsNullOrEmpty(service.UserInfo)))
+            throw new InvalidDataException("Backup service address is invalid.");
+        if (imported.SecretKeys.Any(k => k.Key < 0 || k.Value == null || k.Value.Key == null
+            || k.Value.Key.Trim().Length != 64 || !k.Value.Key.Trim().All(char.IsAsciiHexDigit)))
+            throw new InvalidDataException("Backup contains an invalid secret key.");
+        if (imported.CharacterAssignments.Any(a => a == null || a.PendingLegacyIdents == null
+            || a.SecretKeyIdx < -1 || a.SecretKeyIdx != -1 && !IsPlaceholder(a) && (string.IsNullOrWhiteSpace(a.CharacterName) || a.WorldId == 0)))
+            throw new InvalidDataException("Backup contains an invalid character assignment.");
+        foreach (var assignment in imported.CharacterAssignments)
+        {
+            if (assignment.PendingLegacyIdents.Any(alias => !CharacterIdentityProtocol.IsDigest(alias)))
+                throw new InvalidDataException("Backup contains an invalid legacy identity.");
+            assignment.PendingLegacyIdents = assignment.PendingLegacyIdents.Distinct(StringComparer.Ordinal).ToList();
+            if (assignment.PendingLegacyIdents.Count > CharacterIdentityProtocol.MaximumLegacyAliases)
+                throw new InvalidDataException("Backup exceeds the legacy alias limit.");
+        }
+
         if (imported.CharacterAssignments.Any(a =>
                 a.SecretKeyIdx != -1 && !imported.SecretKeys.ContainsKey(a.SecretKeyIdx)))
         {
@@ -271,6 +323,7 @@ public sealed class SecretKeyBackupService
 
         return imported;
     }
+    private static bool IsPlaceholder(Authentication assignment) => assignment.ContentId == 0 && assignment.WorldId == 0 && string.IsNullOrWhiteSpace(assignment.CharacterName);
 
     private static Dictionary<int, SecretKey> CloneSecretKeys(Dictionary<int, SecretKey> source)
     {
@@ -291,6 +344,7 @@ public sealed class SecretKeyBackupService
             PendingLegacyIdents = a.PendingLegacyIdents.ToList(),
             CharacterName = a.CharacterName,
             WorldId = a.WorldId,
+            IdentityBindingId = a.IdentityBindingId,
             SecretKeyIdx = a.SecretKeyIdx
         }).ToList();
     }

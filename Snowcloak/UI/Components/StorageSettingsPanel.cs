@@ -31,7 +31,7 @@ public sealed partial class StorageSettingsPanel : IDisposable
     private readonly Dictionary<string, object> _selectedComboItems = new(StringComparer.Ordinal);
     private bool _cacheDirectoryHasOtherFilesThanCache;
     private bool _cacheDirectoryIsValidPath = true;
-    private (int, int, FileCacheEntity) _currentProgress;
+    private (int, int, FileCacheEntity?) _currentProgress;
     private bool _isDirectoryWritable;
     private bool _isOneDrive;
     private bool _isPenumbraDirectory;
@@ -407,6 +407,7 @@ public sealed partial class StorageSettingsPanel : IDisposable
                 _validationCts?.Dispose();
                 _validationCts = new CancellationTokenSource();
                 var token = _validationCts.Token;
+                _currentProgress = default;
                 _validationTask = Task.Run(() => _fileCacheManager.ValidateLocalIntegrity(_validationProgress, token));
             }
         }
@@ -430,8 +431,16 @@ public sealed partial class StorageSettingsPanel : IDisposable
                 }
                 else
                 {
-                    ElezenImgui.WrappedText(string.Format(CultureInfo.InvariantCulture, "Storage validation is running: {0}/{1}", _currentProgress.Item1, _currentProgress.Item2));
-                    ElezenImgui.WrappedText(string.Format(CultureInfo.InvariantCulture, "Current item: {0}", _currentProgress.Item3.ResolvedFilepath));
+                    var progress = _currentProgress;
+                    if (progress.Item3 is { } currentFile)
+                    {
+                        ElezenImgui.WrappedText(string.Format(CultureInfo.InvariantCulture, "Storage validation is running: {0}/{1}", progress.Item1, progress.Item2));
+                        ElezenImgui.WrappedText(string.Format(CultureInfo.InvariantCulture, "Current item: {0}", currentFile.ResolvedFilepath));
+                    }
+                    else
+                    {
+                        ElezenImgui.WrappedText("Storage validation is starting...");
+                    }
                 }
             }
         }

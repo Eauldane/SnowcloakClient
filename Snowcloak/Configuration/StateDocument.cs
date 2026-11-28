@@ -48,7 +48,7 @@ public abstract class StateDocument<T> : IStateDocument where T : ISnowcloakConf
     {
         var migrations = Migrations;
         if (migrations.Count == 0)
-            return JsonSerializer.Deserialize<T>(text) ?? new T();
+            return JsonSerializer.Deserialize<T>(text) ?? throw new InvalidDataException("State document is null.");
 
         if (JsonNode.Parse(text) is not JsonObject node)
             throw new InvalidDataException("State document root is not a JSON object.");
@@ -60,7 +60,7 @@ public abstract class StateDocument<T> : IStateDocument where T : ISnowcloakConf
                 node = migration.Apply(node);
         }
 
-        return node.Deserialize<T>() ?? new T();
+        return node.Deserialize<T>() ?? throw new InvalidDataException("State document is null.");
     }
 
     public object CreateDefault() => new T();

@@ -106,8 +106,7 @@ public sealed class ConfigStore : IHostedService, IDisposable
         if (!Directory.Exists(backupFolder))
             return false;
 
-        var prefix = document.FileName.Split('.')[0];
-        var backups = Directory.EnumerateFiles(backupFolder, prefix + "*")
+        var backups = ConfigBackupFiles.Find(backupFolder, document.FileName)
             .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc);
 
         foreach (var backup in backups)
@@ -206,11 +205,10 @@ public sealed class ConfigStore : IHostedService, IDisposable
             var backupFolder = Path.Combine(ConfigurationDirectory, BackupFolder);
             Directory.CreateDirectory(backupFolder);
 
-            var split = document.FileName.Split('.');
-            var prefix = split[0];
-            var ext = split.Length > 1 ? split[^1] : "json";
+            var prefix = Path.GetFileNameWithoutExtension(document.FileName);
+            var ext = Path.GetExtension(document.FileName).TrimStart('.');
 
-            var existing = Directory.EnumerateFiles(backupFolder, prefix + "*")
+            var existing = ConfigBackupFiles.Find(backupFolder, document.FileName)
                 .Select(f => new FileInfo(f))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .ToList();

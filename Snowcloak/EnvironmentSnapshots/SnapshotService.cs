@@ -2,6 +2,8 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Diagnostics;
+using Microsoft.Extensions.Logging;
 using Dalamud.Plugin;
 using Microsoft.Extensions.Hosting;
 using Snowcloak.API.Dto.Backups;
@@ -30,10 +32,13 @@ public sealed class SnapshotService : BackgroundService
     private readonly FileUploadManager _uploads;
     private readonly Snowcloak.FileRepair.FileRepairService _repair;
     private readonly SnowMediator _mediator;
+    private readonly ILogger<SnapshotService>? _logger;
     private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly SemaphoreSlim _serial = new(1);
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
     private readonly Dictionary<string, DailySnapshotState> _states;
+    private volatile bool _scheduleUnreadable;
+    public string? ScheduleWarning { get; private set; }
     private CancellationTokenSource? _operation;
     private string? _activeServerKey;
     private volatile bool _paused;
@@ -57,13 +62,25 @@ public sealed class SnapshotService : BackgroundService
         get { lock (_states) { if (!_states.TryGetValue(Key, out var state)) _states[Key] = state = new(); return state; } }
     }
     public SnapshotService(IDalamudPluginInterface pi, IpcCallerPenumbra penumbra, ServerRegistry servers, ApiController api,
-        TokenProvider tokens, FileTransferOrchestrator transfers, FileUploadManager uploads, SnowMediator mediator, Snowcloak.FileRepair.FileRepairService repair)
+        TokenProvider tokens, FileTransferOrchestrator transfers, FileUploadManager uploads, SnowMediator mediator, Snowcloak.FileRepair.FileRepairService repair, ILogger<SnapshotService>? logger = null)
     {
         _repair = repair;
+        _logger = logger;
         _pi = pi; _penumbra = penumbra; _servers = servers; _api = api; _tokens = tokens; _transfers = transfers; _uploads = uploads; _mediator = mediator;
-        _states = File.Exists(StatePath) ? JsonSerializer.Deserialize<Dictionary<string, DailySnapshotState>>(File.ReadAllText(StatePath)) ?? [] : [];
+        try
+        {
+            _states = File.Exists(StatePath)
+                ? JsonSerializer.Deserialize<Dictionary<string, DailySnapshotState>>(File.ReadAllText(StatePath)) ?? throw new InvalidDataException("Backup schedule is null.")
+                : [];
+            if (_states.Values.Any(state => state == null)) throw new InvalidDataException("Backup schedule contains a null entry.");
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            _states = []; _scheduleUnreadable = true;
+            ScheduleWarning = "Snowcloak couldn't read your backup schedule! Automatic backups are disabled until you reset it.";
+        }
     }
-    public string[] InstalledPlugins() => _pi.InstalledPlugins.Where(p => p.InternalName is "Penumbra" or "Glamourer" or "CustomizePlus").Select(p => p.InternalName).ToArray();
+    public string[] InstalledPlugins() => _pi.InstalledPlugins.Where(p => SnapshotPlugins.IsSupported(p.InternalName)).Select(p => p.InternalName).ToArray();
     public Task<string[]> InstalledModsAsync() => Task.Run(InstalledMods);
     public string[] InstalledMods() => ModRoot == null || !Directory.Exists(ModRoot) ? [] : Directory.GetDirectories(ModRoot).Select(Path.GetFileName).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray();
     public void SetAutomatic(bool enabled) { Current.Enabled = enabled && Current.Snapshot.HasValue; if (!enabled && _automaticOperation) Cancel(); SaveState(); }
@@ -71,7 +88,11 @@ public sealed class SnapshotService : BackgroundService
     public void Cancel() { try { _operation?.Cancel(); } catch (ObjectDisposedException) { } }
     private void SaveState()
     {
-        lock (_states) { Directory.CreateDirectory(_pi.ConfigDirectory.FullName); File.WriteAllText(StatePath + ".tmp", JsonSerializer.Serialize(_states)); File.Move(StatePath + ".tmp", StatePath, true); }
+        lock (_states)
+        {
+            Directory.CreateDirectory(_pi.ConfigDirectory.FullName); File.WriteAllText(StatePath + ".tmp", JsonSerializer.Serialize(_states)); File.Move(StatePath + ".tmp", StatePath, true);
+            _scheduleUnreadable = false; ScheduleWarning = null;
+        }
     }
     private async Task YieldAsync(CancellationToken ct)
     {
@@ -133,22 +154,26 @@ public sealed class SnapshotService : BackgroundService
             if (!_penumbra.APIAvailable || !_pi.InstalledPlugins.Any(p => p.InternalName == "Penumbra" && p.IsLoaded)) throw new InvalidOperationException("Load Penumbra before backing up.");
             var root = ModRoot ?? throw new DirectoryNotFoundException("Penumbra mod root is unavailable.");
             Status = "Capturing stable contents...";
-            var mods = await Task.Run(InstalledMods, ct).ConfigureAwait(false);
             var pluginRoots = new Dictionary<string, (string Root, string Version)>();
             var pluginMetadata = _pi.InstalledPlugins.Where(p => plugins.Contains(p.InternalName)).Select(p => (p.InternalName, Version: p.Version.ToString(), p.IsLoaded)).OrderBy(p => p.InternalName, StringComparer.Ordinal).ToArray();
             foreach (var plugin in _pi.InstalledPlugins.Where(p => plugins.Contains(p.InternalName)))
             {
                 var path = Path.Combine(_pi.ConfigDirectory.Parent!.FullName, plugin.InternalName);
-                if (!Directory.Exists(path)) throw new DirectoryNotFoundException("Cannot locate persistent settings for " + plugin.InternalName);
+                if (!Directory.Exists(path) && !File.Exists(path + ".json")) throw new DirectoryNotFoundException("Cannot locate persistent settings for " + SnapshotPlugins.DisplayName(plugin.InternalName));
                 pluginRoots[plugin.InternalName] = (path, plugin.Version.ToString());
             }
-            if (pluginMetadata.Any(p => !p.IsLoaded) || plugins.Any(p => !pluginRoots.ContainsKey(p))) throw new InvalidOperationException("A selected plugin is unavailable.");
-            using var capture = await SnapshotCapture.CaptureAsync(root, mods, pluginRoots, Path.Combine(_pi.ConfigDirectory.FullName, "backup-staging"), ct, YieldAsync, update =>
+            var unavailable = plugins.Except(pluginMetadata.Where(p => p.IsLoaded).Select(p => p.InternalName)).ToArray();
+            if (unavailable.Length > 0) throw new InvalidOperationException("Load these plugins before backing up: " + string.Join(", ", unavailable.Select(SnapshotPlugins.DisplayName)));
+            var captureWatch = Stopwatch.StartNew();
+            using var capture = await SnapshotCapture.CaptureAsync(root, pluginRoots, Path.Combine(_pi.ConfigDirectory.FullName, "backup-staging"), ct, YieldAsync, update =>
             {
                 if (Progress.Read().Phase != update.Phase || Progress.Read().Attempt != update.Attempt)
                     Progress.Phase(update.Phase, update.Total, attempt: update.Attempt);
                 Progress.Advance(update.Done, update.Path);
             }).ConfigureAwait(false);
+            _logger?.LogInformation("Backup capture: {Milliseconds} ms, {Files} files, {Documents} documents", captureWatch.ElapsedMilliseconds, capture.Files.Count, capture.Documents.Count);
+            _logger?.LogInformation("Backup capture phases: hashing {Hashing} ms, documents {Documents} ms, stability {Stability} ms",
+                capture.HashingTime.TotalMilliseconds, capture.DocumentTime.TotalMilliseconds, capture.StabilityTime.TotalMilliseconds);
             if (!pluginMetadata.SequenceEqual(_pi.InstalledPlugins.Where(p => plugins.Contains(p.InternalName)).Select(p => (p.InternalName, Version: p.Version.ToString(), p.IsLoaded)).OrderBy(p => p.InternalName, StringComparer.Ordinal)) || !string.Equals(root, ModRoot, StringComparison.Ordinal)) throw new IOException("Plugin inventory changed during capture.");
             if (serverKey != Key) throw new InvalidOperationException("Account or server changed during capture.");
             Progress.Inventory(capture.Files.Count + capture.MetadataFiles.Count, capture.Files.Concat(capture.MetadataFiles).Sum(f => f.Size), capture.Files.Select(f => f.Hash).Distinct().Count());
@@ -165,36 +190,57 @@ public sealed class SnapshotService : BackgroundService
                 {
                 }
             }
+            if (state.DraftSnapshot is { } pending)
+            {
+                try
+                {
+                    var draft = await ReadAsync<BackupSummaryDto>($"backups/{pending}/summary", ct).ConfigureAwait(false);
+                    if (draft.Complete && draft.ContentHash == capture.ContentHash) previous = draft;
+                    else if (!draft.Complete && draft.ContentHash != capture.ContentHash)
+                    { await RequestAsync<object>(HttpMethod.Delete, $"backups/{pending}", null, false, ct).ConfigureAwait(false); state.DraftSnapshot = null; state.DraftContentHash = null; SaveState(); }
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                { state.DraftSnapshot = null; state.DraftContentHash = null; SaveState(); }
+            }
             bool renew = previous?.Complete == true && previous.ContentHash == capture.ContentHash;
-            Guid id = renew ? previous!.Id : Guid.NewGuid();
+            Guid id = renew ? previous!.Id : state.DraftSnapshot is { } draftId && state.DraftContentHash == capture.ContentHash ? draftId : Guid.NewGuid();
+            if (!renew) { state.DraftSnapshot = id; state.DraftContentHash = capture.ContentHash; SaveState(); }
+            using var leaseGate = new SemaphoreSlim(1, 1); var lastLease = Stopwatch.GetTimestamp();
+            async Task RenewLeaseAsync(int? epoch, CancellationToken token)
+            {
+                await leaseGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (Stopwatch.GetElapsedTime(lastLease) < TimeSpan.FromMinutes(5)) return;
+                    await RequestAsync<object>(HttpMethod.Post, $"backups/{id}/lease" + (epoch.HasValue ? $"?epoch={epoch}" : ""), null, false, token).ConfigureAwait(false);
+                    lastLease = Stopwatch.GetTimestamp();
+                }
+                finally { leaseGate.Release(); }
+            }
             if (!renew)
             {
                 await RequestAsync<BackupSummaryDto>(HttpMethod.Post, "backups", new BackupCreateDto { Id = id, Label = "Environment backup", ContentHash = capture.ContentHash, ExpectedFiles = capture.Files.Count, ExpectedDocuments = capture.Documents.Count }, false, ct).ConfigureAwait(false);
                 foreach (var page in capture.Files.Chunk(256))
                 {
                     await YieldAsync(ct).ConfigureAwait(false);
+                    await RenewLeaseAsync(null, ct).ConfigureAwait(false);
                     await RequestAsync<object>(HttpMethod.Put, $"backups/{id}/files", page, false, ct).ConfigureAwait(false);
                     Progress.Advance(submitted += page.Length);
                 }
-                foreach (var document in capture.Documents)
-                {
-                    byte[] data = Encoding.UTF8.GetBytes(document.Json); var chunks = data.Chunk(512 * 1024).ToArray();
-                    for (int i = 0; i < chunks.Length; i++)
-                    {
-                        await YieldAsync(ct).ConfigureAwait(false);
-                        await RequestAsync<object>(HttpMethod.Put, $"backups/{id}/document", new BackupDocumentPartDto { Plugin = document.Plugin, Path = document.Path, Version = document.Version, Part = i, TotalParts = chunks.Length, Data = chunks[i] }, false, ct).ConfigureAwait(false);
-                    }
-                    Progress.Advance(++submitted, document.Plugin + "/" + document.Path);
-                }
+                var metadataWatch = Stopwatch.StartNew();
+                var requests = await UploadDocumentsAsync(id, capture.Documents, async token => { await YieldAsync(token).ConfigureAwait(false); await RenewLeaseAsync(null, token).ConfigureAwait(false); },
+                    document => Progress.Advance(++submitted, document.Plugin + "/" + document.Path), ct).ConfigureAwait(false);
+                _logger?.LogInformation("Backup metadata: {Milliseconds} ms, {Documents} documents, {Requests} requests", metadataWatch.ElapsedMilliseconds, capture.Documents.Count, requests);
             }
             int epoch = await RequestAsync<int>(HttpMethod.Post, $"backups/{id}/verify", null, false, ct).ConfigureAwait(false);
+            lastLease = Stopwatch.GetTimestamp();
             var unique = capture.Files.DistinctBy(f => f.Hash).ToArray();
             Progress.Phase(SnapshotPhase.Checking, unique.Length);
             var missing = new List<BackupFileDto>(); int checkedObjects = 0;
             foreach (var batch in unique.Chunk(256))
             {
                 await YieldAsync(ct).ConfigureAwait(false);
-                await RequestAsync<object>(HttpMethod.Post, $"backups/{id}/lease?epoch={epoch}", null, false, ct).ConfigureAwait(false);
+                await RenewLeaseAsync(epoch, ct).ConfigureAwait(false);
                 var objects = await RequestAsync<List<BackupObjectDto>>(HttpMethod.Post, $"files/backups/{id}/objects?epoch={epoch}", batch.Select(f => f.Hash).ToArray(), true, ct).ConfigureAwait(false);
                 foreach (var file in batch)
                 {
@@ -210,7 +256,7 @@ public sealed class SnapshotService : BackgroundService
                 async (hash, token) =>
                 {
                     await YieldAsync(token).ConfigureAwait(false);
-                    await RequestAsync<object>(HttpMethod.Post, $"backups/{id}/lease?epoch={epoch}", null, false, token).ConfigureAwait(false);
+                    await RenewLeaseAsync(epoch, token).ConfigureAwait(false);
                     if (serverKey != Key) throw new InvalidOperationException("Account or server changed during backup.");
                     var file = queued[hash];
                     await capture.StageMissingAsync(file, token).ConfigureAwait(false);
@@ -219,7 +265,8 @@ public sealed class SnapshotService : BackgroundService
                         capture.GamePathHints.GetValueOrDefault(hash, []).Concat(capture.Files.Where(f => f.Hash == hash).Select(f => f.Path)), token).ConfigureAwait(false);
                     Progress.PreparedUpload(new FileInfo(compressed).Length, file.Size);
                     File.Delete(Path.Combine(capture.Staging, hash));
-                    return new SnapshotUploadStream(File.OpenRead(compressed), WaitForPauseAsync, token);
+                    return new SnapshotUploadStream(File.OpenRead(compressed), async readToken =>
+                    { await WaitForPauseAsync(readToken).ConfigureAwait(false); await RenewLeaseAsync(epoch, readToken).ConfigureAwait(false); }, token);
                 },
                 async (hash, token) =>
                 {
@@ -239,7 +286,7 @@ public sealed class SnapshotService : BackgroundService
             Progress.Phase(SnapshotPhase.Finalizing);
             await RequestAsync<object>(HttpMethod.Post, $"files/backups/{id}/complete?epoch={epoch}", null, true, ct).ConfigureAwait(false);
             await RequestAsync<BackupSummaryDto>(HttpMethod.Post, $"backups/{id}/{(renew ? "renew" : "complete")}?epoch={epoch}", null, false, ct).ConfigureAwait(false);
-            state.Success(id, DateTimeOffset.UtcNow); state.Mods = mods; state.Plugins = plugins; state.AllInstalledMods = true; if (!automatic) state.Enabled = automaticAfterSuccess; SaveState();
+            state.Success(id, DateTimeOffset.UtcNow); state.Mods = capture.Mods; state.Plugins = plugins; state.AllInstalledMods = true; if (!automatic) state.Enabled = automaticAfterSuccess; SaveState();
             _repair.RecordSources(serverKey, capture.Files.Concat(capture.MetadataFiles).Where(f => !f.Mod.StartsWith('@')).Select(f => new Snowcloak.Core.FileRepair.RepairSource(f.Hash, f.Size, root, f.Mod + "/" + f.Path)));
             Progress.Phase(SnapshotPhase.Complete);
             Status = renew ? "Backup verified." : "Backup complete.";
@@ -259,7 +306,65 @@ public sealed class SnapshotService : BackgroundService
         if (string.IsNullOrEmpty(token)) { request.Dispose(); throw new UnauthorizedAccessException("Authentication unavailable."); }
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token); return request;
     }
-    public Task<T> ReadAsync<T>(string path) => RequestAsync<T>(HttpMethod.Get, path, null, false, CancellationToken.None);
+    public Task<T> ReadAsync<T>(string path, CancellationToken ct = default) => RequestAsync<T>(HttpMethod.Get, path, null, false, ct);
+    public async IAsyncEnumerable<BackupDocumentDto> ReadDocumentsAsync(Guid id, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        for (int offset = 0; ;)
+        {
+            List<BackupDocumentDto> documents; bool legacy = false;
+            try { documents = (await ReadAsync<BackupPageDto>($"backups/{id}/document-page?offset={offset}", ct).ConfigureAwait(false)).Documents; }
+            catch (HttpRequestException ex) when (offset == 0 && ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            { documents = await ReadAsync<List<BackupDocumentDto>>($"backups/{id}/documents", ct).ConfigureAwait(false); legacy = true; }
+            if (documents.Count == 0) yield break;
+            foreach (var document in documents) { ct.ThrowIfCancellationRequested(); yield return document; }
+            if (legacy) yield break;
+            offset += documents.Count;
+        }
+    }
+    private async Task<int> UploadDocumentsAsync(Guid id, IReadOnlyList<BackupDocumentDto> documents, Func<CancellationToken, Task> before,
+        Action<BackupDocumentDto> uploaded, CancellationToken ct)
+    {
+        var batch = new List<BackupDocumentDto>(); int bytes = 0, requests = 0; bool batching = true;
+        async Task UploadOneAsync(BackupDocumentDto document)
+        {
+            var data = Encoding.UTF8.GetBytes(document.Json); var chunks = data.Chunk(512 * 1024).ToArray();
+            for (int part = 0; part < chunks.Length; part++)
+            {
+                await before(ct).ConfigureAwait(false);
+                await RequestAsync<object>(HttpMethod.Put, $"backups/{id}/document", new BackupDocumentPartDto
+                { Plugin = document.Plugin, Path = document.Path, Version = document.Version, Part = part, TotalParts = chunks.Length, Data = chunks[part] }, false, ct).ConfigureAwait(false);
+                requests++;
+            }
+            uploaded(document);
+        }
+        async Task FlushAsync()
+        {
+            if (batch.Count == 0) return;
+            if (batching)
+            {
+                await before(ct).ConfigureAwait(false);
+                try
+                {
+                    await RequestAsync<object>(HttpMethod.Put, $"backups/{id}/documents", batch, false, ct).ConfigureAwait(false);
+                    requests++; foreach (var document in batch) uploaded(document);
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed)
+                { batching = false; }
+            }
+            if (!batching) foreach (var document in batch) await UploadOneAsync(document).ConfigureAwait(false);
+            batch.Clear(); bytes = 0;
+        }
+        foreach (var document in documents)
+        {
+            ct.ThrowIfCancellationRequested();
+            var size = JsonSerializer.SerializeToUtf8Bytes(document).Length;
+            if (size > 128 * 1024)
+            { await FlushAsync().ConfigureAwait(false); await UploadOneAsync(document).ConfigureAwait(false); continue; }
+            if (batch.Count == 64 || bytes + size > 512 * 1024) await FlushAsync().ConfigureAwait(false);
+            batch.Add(document); bytes += size;
+        }
+        await FlushAsync().ConfigureAwait(false); return requests;
+    }
     public Task<List<BackupObjectDto>> CheckObjectsAsync(Guid id, string[] hashes, CancellationToken ct) => RequestAsync<List<BackupObjectDto>>(HttpMethod.Post, $"files/backups/{id}/objects", hashes, true, ct);
     public async Task<HttpResponseMessage> DownloadObjectAsync(Guid id, string hash, string fallbackUrl, CancellationToken ct)
     {
@@ -308,9 +413,9 @@ public sealed class SnapshotService : BackgroundService
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
         {
-            if (!_api.IsConnected) continue;
+            if (!_api.IsConnected || _scheduleUnreadable) continue;
             var state = Current;
-            if (state.Due(DateTimeOffset.UtcNow, _started, _penumbra.APIAvailable)) await RunAsync(state.Plugins, true, true, stoppingToken).ConfigureAwait(false);
+            if (state.Due(DateTimeOffset.UtcNow, _started, _penumbra.APIAvailable)) await RunAsync(InstalledPlugins(), true, true, stoppingToken).ConfigureAwait(false);
         }
     }
     public override void Dispose() { Cancel(); _http.Dispose(); base.Dispose(); }
