@@ -1,4 +1,5 @@
 using Snowcloak.Services.ModNullification;
+using Snowcloak.Core.Appearance;
 
 namespace Snowcloak.PlayerData.Moodles;
 

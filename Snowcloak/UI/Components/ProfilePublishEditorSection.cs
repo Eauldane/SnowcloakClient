@@ -2,7 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility.Raii;
 using Snowcloak.API.Data.Enum;
-using Snowcloak.API.Dto.User;
 using Snowcloak.Core.Profiles;
 
 namespace Snowcloak.UI.Components;
@@ -11,8 +10,7 @@ public sealed class ProfilePublishEditorSection
 {
     public void DrawChecklist(ProfileEditSession session)
     {
-        var document = session.ToDocument();
-        var checks = GetCompletenessChecks(document);
+        var checks = GetCompletenessChecks(session);
         var complete = checks.Count(check => check.Complete);
         var completion = checks.Length == 0 ? 0f : complete / (float)checks.Length;
 
@@ -75,16 +73,16 @@ public sealed class ProfilePublishEditorSection
         ImGui.EndCombo();
     }
 
-    private static ProfileChecklistItem[] GetCompletenessChecks(CharacterProfileDocumentDto document)
+    private static ProfileChecklistItem[] GetCompletenessChecks(ProfileEditSession session)
         =>
         [
-            new("Character name", !string.IsNullOrWhiteSpace(document.CharacterName), ""),
-            new("Pronouns", !string.IsNullOrWhiteSpace(document.Pronouns), ""),
-            new("Tagline or at-a-glance detail", !string.IsNullOrWhiteSpace(document.Tagline) || document.AtAGlance.Count > 0, ""),
-            new("RP status or approachability", !string.IsNullOrWhiteSpace(document.RpStatus) || !string.IsNullOrWhiteSpace(document.Approachability), ""),
-            new("At least one RP hook", document.Hooks.Count > 0, ""),
-            new("At least one tag", document.Tags.Count > 0, ""),
-            new("Portrait", !string.IsNullOrWhiteSpace(document.ProfilePictureHash), ""),
+            new("Character name", !string.IsNullOrWhiteSpace(session.CharacterName), ""),
+            new("Pronouns", !string.IsNullOrWhiteSpace(session.Pronouns), ""),
+            new("Tagline or at-a-glance detail", !string.IsNullOrWhiteSpace(session.Tagline) || !string.IsNullOrWhiteSpace(session.AtAGlanceText), ""),
+            new("RP status or approachability", !string.IsNullOrWhiteSpace(session.RpStatus) || !string.IsNullOrWhiteSpace(session.Approachability), ""),
+            new("At least one RP hook", session.Hooks.Any(hook => !string.IsNullOrWhiteSpace(hook.Title) || !string.IsNullOrWhiteSpace(hook.Description)), ""),
+            new("At least one tag", session.Tags.Count > 0, ""),
+            new("Portrait", !string.IsNullOrWhiteSpace(session.ProfileImageHash), ""),
         ];
 
     private readonly record struct ProfileChecklistItem(string Label, bool Complete, string Hint);

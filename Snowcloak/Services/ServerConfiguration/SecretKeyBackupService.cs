@@ -54,11 +54,14 @@ public sealed class SecretKeyBackupService
         ArgumentNullException.ThrowIfNull(selectedServer);
 
         var imported = LoadBackup(path);
+        int serverIndex = Array.FindIndex(_serverRegistry.GetServerApiUrls(), uri => uri == selectedServer.ServerUri);
+        if (serverIndex < 0 || !ReferenceEquals(_serverRegistry.GetServerByIndex(serverIndex), selectedServer))
+            throw new InvalidDataException("The selected service changed. Select the destination again before importing.");
         if (!useSelectedService && !string.IsNullOrWhiteSpace(imported.ServiceUri)
-            && !string.Equals(imported.ServiceUri.TrimEnd('/'), selectedServer.ServerUri.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+            && !ServiceAddress.Equivalent(imported.ServiceUri, selectedServer.ServerUri))
             throw new InvalidDataException("Backup service differs from the selected service.");
+        ServiceAddress.Normalize(selectedServer.ServerUri);
         var merge = MergeBackupIntoServer(imported, selectedServer);
-        int serverIndex = Array.IndexOf(_serverRegistry.GetServerApiUrls(), selectedServer.ServerUri);
         return CreateImportResult(selectedServer, serverIndex, merge,
             currentCharacterAssigned: serverIndex >= 0 && _serverRegistry.HasCurrentCharacterAssignment(serverIndex));
     }
@@ -72,6 +75,7 @@ public sealed class SecretKeyBackupService
         var targetServer = targetServerIndex < 0 ? new ServerStorage
         { ServerUri = imported.ServiceUri, ServerName = string.IsNullOrWhiteSpace(imported.ServiceName) ? imported.ServiceUri : imported.ServiceName }
             : _serverRegistry.GetServerByIndex(targetServerIndex);
+        ServiceAddress.Normalize(targetServer.ServerUri);
         var originalKeys = targetServer.SecretKeys;
         var originalAssignments = targetServer.Authentications;
         var originalPause = targetServer.FullPause;
@@ -110,18 +114,27 @@ public sealed class SecretKeyBackupService
     {
         ArgumentNullException.ThrowIfNull(imported);
 
-        if (imported.ServerIndex < 0 || imported.KeyChoices.All(choice => choice.KeyIndex != keyIndex))
+        var serverIndex = Array.FindIndex(_serverRegistry.GetServerApiUrls(), uri => ServiceAddress.Equivalent(uri, imported.ServiceUri));
+        if (serverIndex < 0 || imported.KeyChoices.All(choice => choice.KeyIndex != keyIndex))
         {
             throw new InvalidOperationException("The selected backup key is not available for assignment.");
         }
 
-        _serverRegistry.AddCurrentCharacterToServer(imported.ServerIndex, keyIndex, save: true);
-        if (!_serverRegistry.HasCurrentCharacterAssignment(imported.ServerIndex))
+        var server = _serverRegistry.GetServerByIndex(serverIndex);
+        if (!ReferenceEquals(server, _serverRegistry.CurrentServer)
+            || !imported.ImportedKeys.TryGetValue(keyIndex, out var expectedKey)
+            || !server.SecretKeys.TryGetValue(keyIndex, out var selectedKey)
+            || !string.Equals(expectedKey, selectedKey.Key.Trim(), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The imported service or key changed. Select the service and import the backup again.");
+        var assignmentCount = server.Authentications.Count;
+        _serverRegistry.AddCurrentCharacterToServer(serverIndex, keyIndex, save: true);
+        if (!_serverRegistry.HasCurrentCharacterAssignment(serverIndex))
         {
             throw new InvalidOperationException("The current character could not be assigned to the selected backup key.");
         }
 
-        return imported.WithCurrentCharacterAssignment();
+        return imported.WithCurrentCharacterAssignment(serverIndex, server.Authentications.Count,
+            server.Authentications.Count - assignmentCount);
     }
 
     private int ResolveServerIndex(SecretKeyBackupFile imported)
@@ -133,7 +146,7 @@ public sealed class SecretKeyBackupService
 
         var serverApiUrls = _serverRegistry.GetServerApiUrls();
         int existingIndex = Array.FindIndex(serverApiUrls,
-            uri => string.Equals(uri, imported.ServiceUri, StringComparison.OrdinalIgnoreCase));
+            uri => ServiceAddress.Equivalent(uri, imported.ServiceUri));
         if (existingIndex >= 0)
         {
             return existingIndex;
@@ -150,7 +163,7 @@ public sealed class SecretKeyBackupService
         var keyIndices = new Dictionary<int, int>();
         var keyChoices = new List<SecretKeyBackupKeyChoice>();
         int addedSecretKeys = 0;
-        int nextKeyIndex = selectedServer.SecretKeys.Count == 0 ? 0 : selectedServer.SecretKeys.Keys.Max() + 1;
+        int nextKeyIndex = 0;
 
         foreach (var importedKey in imported.SecretKeys.OrderBy(kvp => kvp.Key))
         {
@@ -232,6 +245,7 @@ public sealed class SecretKeyBackupService
         int addedUserNotes = MergeMissing(notes.UidServerComments, imported.Notes.UidServerComments);
         MergeMissing(notes.GidServerComments, imported.Notes.GidServerComments);
         MergeMissing(notes.UidLastSeenNames, imported.Notes.UidLastSeenNames);
+        MergeMissing(notes.UidBlockReasons, imported.Notes.UidBlockReasons);
         try
         {
             target.SecretKeys = selectedServer.SecretKeys; target.Authentications = selectedServer.Authentications;
@@ -276,7 +290,9 @@ public sealed class SecretKeyBackupService
             merge.AddedUserNoteCount,
             currentCharacterAssigned,
             autoAssignedCurrentCharacter,
-            merge.ImportedKeyChoices);
+            merge.ImportedKeyChoices,
+            selectedServer.ServerUri,
+            merge.ImportedKeyChoices.ToDictionary(choice => choice.KeyIndex, choice => selectedServer.SecretKeys[choice.KeyIndex].Key.Trim()));
     }
 
     private static SecretKeyBackupFile LoadBackup(string path)
@@ -296,10 +312,8 @@ public sealed class SecretKeyBackupService
         imported.CharacterAssignments ??= [];
         imported.Notes ??= new ServerNotesStorage();
 
-        if (!string.IsNullOrWhiteSpace(imported.ServiceUri)
-            && (!Uri.TryCreate(imported.ServiceUri, UriKind.Absolute, out var service)
-                || service.Scheme is not ("ws" or "wss" or "http" or "https") || !string.IsNullOrEmpty(service.UserInfo)))
-            throw new InvalidDataException("Backup service address is invalid.");
+        if (!string.IsNullOrWhiteSpace(imported.ServiceUri))
+            imported.ServiceUri = ServiceAddress.Normalize(imported.ServiceUri);
         if (imported.SecretKeys.Any(k => k.Key < 0 || k.Value == null || k.Value.Key == null
             || k.Value.Key.Trim().Length != 64 || !k.Value.Key.Trim().All(char.IsAsciiHexDigit)))
             throw new InvalidDataException("Backup contains an invalid secret key.");
@@ -359,7 +373,8 @@ public sealed class SecretKeyBackupService
         {
             GidServerComments = gidComments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal),
             UidServerComments = uidComments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal),
-            UidLastSeenNames = uidNames.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal)
+            UidLastSeenNames = uidNames.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal),
+            UidBlockReasons = (notes.UidBlockReasons ?? new()).ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal)
         };
     }
 
@@ -400,7 +415,8 @@ public sealed class SecretKeyBackupImportResult
 {
     public SecretKeyBackupImportResult(string serviceName, int serverIndex, int secretKeyCount, int characterAssignmentCount,
         int addedSecretKeyCount, int addedCharacterAssignmentCount, int addedUserNoteCount, bool currentCharacterAssigned,
-        bool autoAssignedCurrentCharacter, IReadOnlyList<SecretKeyBackupKeyChoice> keyChoices)
+        bool autoAssignedCurrentCharacter, IReadOnlyList<SecretKeyBackupKeyChoice> keyChoices, string serviceUri,
+        IReadOnlyDictionary<int, string> importedKeys)
     {
         ServiceName = serviceName;
         ServerIndex = serverIndex;
@@ -412,9 +428,13 @@ public sealed class SecretKeyBackupImportResult
         CurrentCharacterAssigned = currentCharacterAssigned;
         AutoAssignedCurrentCharacter = autoAssignedCurrentCharacter;
         KeyChoices = keyChoices;
+        ServiceUri = serviceUri;
+        ImportedKeys = importedKeys;
     }
 
     public string ServiceName { get; }
+    public string ServiceUri { get; }
+    internal IReadOnlyDictionary<int, string> ImportedKeys { get; }
     public int ServerIndex { get; }
     public int SecretKeyCount { get; }
     public int CharacterAssignmentCount { get; }
@@ -425,19 +445,21 @@ public sealed class SecretKeyBackupImportResult
     public bool AutoAssignedCurrentCharacter { get; }
     public IReadOnlyList<SecretKeyBackupKeyChoice> KeyChoices { get; }
 
-    public SecretKeyBackupImportResult WithCurrentCharacterAssignment()
+    public SecretKeyBackupImportResult WithCurrentCharacterAssignment(int serverIndex, int assignmentCount, int addedAssignments)
     {
         return new SecretKeyBackupImportResult(
             ServiceName,
-            ServerIndex,
+            serverIndex,
             SecretKeyCount,
-            CharacterAssignmentCount + 1,
+            assignmentCount,
             AddedSecretKeyCount,
-            AddedCharacterAssignmentCount + 1,
+            AddedCharacterAssignmentCount + addedAssignments,
             AddedUserNoteCount,
             currentCharacterAssigned: true,
             autoAssignedCurrentCharacter: false,
-            KeyChoices);
+            KeyChoices,
+            ServiceUri,
+            ImportedKeys);
     }
 }
 

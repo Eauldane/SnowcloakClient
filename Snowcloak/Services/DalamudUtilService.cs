@@ -28,6 +28,7 @@ public sealed partial class DalamudUtilService : IHostedService, IMediatorSubscr
     private readonly PlayerInteractionService _playerInteraction;
     private readonly Dalamud.Game.ClientLanguage _dataLanguage = Dalamud.Game.ClientLanguage.English;
     private IReadOnlyDictionary<ushort, string>? _worldNameCache;
+    private IReadOnlyDictionary<ushort, ElezenWorldData>? _worldDetailsCache;
     private List<(ushort Id, string Name, string Region)>? _worldCatalogCache;
 
     public DalamudUtilService(
@@ -82,15 +83,24 @@ public sealed partial class DalamudUtilService : IHostedService, IMediatorSubscr
     public bool IsInCombatOrPerforming => _gameStateTracker.IsInCombatOrPerforming;
     public bool HasModifiedGameFiles => _gameData.HasModifiedGameDataFiles;
     public uint ClassJobId => _objectTableCache.ClassJobId;
-    public IReadOnlyDictionary<ushort, string> WorldData => WorldDetails.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Name);
+    public IReadOnlyDictionary<ushort, string> WorldData
+    {
+        get
+        {
+            if (_worldNameCache is { Count: > 0 })
+                return _worldNameCache;
+
+            _worldNameCache = WorldDetails.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.Name);
+            return _worldNameCache;
+        }
+    }
     
     public string? GetWorldName(uint? worldId)
     {
         if (worldId is not uint id || id == 0 || id > ushort.MaxValue)
             return null;
 
-        _worldNameCache ??= WorldData;
-        return _worldNameCache.TryGetValue((ushort)id, out var name) && !string.IsNullOrEmpty(name) ? name : null;
+        return WorldData.TryGetValue((ushort)id, out var name) && !string.IsNullOrEmpty(name) ? name : null;
     }
 
     public string? GetWorldRegion(uint? worldId)
@@ -136,15 +146,25 @@ public sealed partial class DalamudUtilService : IHostedService, IMediatorSubscr
             return _worldCatalogCache;
         }
     }
-    public IReadOnlyDictionary<ushort, ElezenWorldData> WorldDetails => ElezenData.Worlds.GetAll(_dataLanguage)
-        .Where(kvp => kvp.Value.DataCenterId != 0
-            // Hide the Cloudtest servers (region id 7, shown as "Region 7") from every world/region picker.
-            && kvp.Value.RegionId != 7
-            && !string.Equals(kvp.Value.RegionName, "Region 7", StringComparison.OrdinalIgnoreCase)
-            && (kvp.Value.IsPublic || (kvp.Value.Name.Length > 0 && char.IsUpper(kvp.Value.Name[0]))))
-        .ToDictionary(
-            kvp => (ushort)kvp.Key,
-            kvp => kvp.Value);
+    public IReadOnlyDictionary<ushort, ElezenWorldData> WorldDetails
+    {
+        get
+        {
+            if (_worldDetailsCache is { Count: > 0 })
+                return _worldDetailsCache;
+
+            _worldDetailsCache = ElezenData.Worlds.GetAll(_dataLanguage)
+                .Where(kvp => kvp.Value.DataCenterId != 0
+                    // Hide the Cloudtest servers (region id 7, shown as "Region 7") from every world/region picker.
+                    && kvp.Value.RegionId != 7
+                    && !string.Equals(kvp.Value.RegionName, "Region 7", StringComparison.OrdinalIgnoreCase)
+                    && (kvp.Value.IsPublic || (kvp.Value.Name.Length > 0 && char.IsUpper(kvp.Value.Name[0]))))
+                .ToDictionary(
+                    kvp => (ushort)kvp.Key,
+                    kvp => kvp.Value);
+            return _worldDetailsCache;
+        }
+    }
     public IReadOnlyDictionary<int, Lumina.Excel.Sheets.UIColor> UiColors => ElezenData.UiColors.GetAll(_dataLanguage);
     public IReadOnlyDictionary<uint, string> TerritoryData => ElezenData.Territories.GetNames(_dataLanguage);
     public IReadOnlyDictionary<byte, string> TribeNames => ElezenData.Tribes.GetNames(_dataLanguage);

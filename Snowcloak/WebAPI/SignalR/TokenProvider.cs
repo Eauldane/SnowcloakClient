@@ -85,6 +85,13 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         return GetToken(static bundle => bundle.HubToken, cancellationToken);
     }
 
+    public async Task InvalidateCurrentTokens(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var identifier = await GetIdentifier().ConfigureAwait(false);
+        if (identifier != null) Remove(identifier);
+    }
+
     public Task<string?> GetFilesToken(CancellationToken cancellationToken = default)
     {
         return GetToken(static bundle => bundle.FilesToken, cancellationToken);
@@ -136,9 +143,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
     {
         try
         {
-            var tokenUri = SnowAuth.AuthContentIdFullPath(new Uri(identifier.ApiUrl
-                .Replace("wss://", "https://", StringComparison.OrdinalIgnoreCase)
-                .Replace("ws://", "http://", StringComparison.OrdinalIgnoreCase)));
+            var tokenUri = SnowAuth.AuthContentIdFullPath(ServiceAddress.ToHttpUri(identifier.ApiUrl));
             var aliases = _serverManager.GetPendingIdentityAliases(identifier.ApiUrl, identifier.ContentId, identifier.SecretKey);
             _migrationChoices.TryGetValue(identifier, out var choice);
             var request = new CharacterIdentityLoginDto

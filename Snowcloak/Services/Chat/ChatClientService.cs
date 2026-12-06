@@ -865,31 +865,6 @@ public sealed class ChatClientService : DisposableMediatorSubscriberBase, IHoste
         }
     }
 
-    private async Task RestoreLegacyHistoriesAsync(CancellationToken cancellationToken)
-    {
-        var snapshot = Store.Snapshot;
-        var activeConversation = snapshot.ActiveConversation;
-        var candidates = snapshot.Conversations
-            .Where(conversation => conversation.Key.Kind is ConversationKind.Direct or ConversationKind.Syncshell
-                                   && !conversation.HistoryLoaded)
-            .OrderBy(conversation => conversation.Key == activeConversation ? 0 : 1)
-            .ThenBy(conversation => conversation.Key.Kind switch
-            {
-                ConversationKind.Direct when conversation.Entries.Count > 0 => 0,
-                ConversationKind.Direct => 1,
-                ConversationKind.Syncshell when conversation.Entries.Count > 0 => 2,
-                ConversationKind.Syncshell => 3,
-                _ => 4,
-            })
-            .Select(conversation => conversation.Key)
-            .ToArray();
-        await ChatHistoryRestoreQueue.RunAsync(candidates, key => key, () => Store.ActiveConversation,
-            async (key, token) =>
-            {
-                if (_apiController.ChatPairStateReady) await EnsureHistoryAsync(key, token).ConfigureAwait(false);
-            }, cancellationToken).ConfigureAwait(false);
-    }
-
     private async Task<bool> EnsureHistoryAsync(ConversationKey key, CancellationToken cancellationToken)
     {
         try

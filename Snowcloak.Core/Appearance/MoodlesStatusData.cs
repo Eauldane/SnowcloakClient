@@ -1,6 +1,8 @@
 using MemoryPack;
+using System.Buffers.Binary;
+using CommonSync.Contracts;
 
-namespace Snowcloak.PlayerData.Moodles;
+namespace Snowcloak.Core.Appearance;
 
 [MemoryPackable]
 public partial class MoodlesStatusData
@@ -64,10 +66,25 @@ public enum MoodlesChainTrigger
 
 public static class MoodlesDataParser
 {
+    private static readonly CodecLimits StatusLimits = new();
     private static readonly MemoryPackSerializerOptions SerializerOptions = new()
     {
         StringEncoding = StringEncoding.Utf16,
     };
+
+    internal static List<MoodlesStatusData> ReadStatusList(string base64)
+    {
+        if (base64.Length == 0) return [];
+        var bytes = Convert.FromBase64String(base64);
+        if (bytes.Length < sizeof(int) || bytes.Length > StatusLimits.MaxDocumentBytes
+            || (uint)BinaryPrimitives.ReadInt32LittleEndian(bytes) > StatusLimits.MaxListItems)
+            throw new InvalidDataException("The Moodles status list exceeds the supported bounds.");
+        List<MoodlesStatusData>? statuses = null;
+        var consumed = MemoryPackSerializer.Deserialize(bytes, ref statuses, SerializerOptions);
+        if (statuses == null || consumed != bytes.Length)
+            throw new InvalidDataException("The Moodles status list is incomplete or contains trailing data.");
+        return statuses;
+    }
 
     public static bool TryParse(string? base64, out IReadOnlyList<MoodlesStatusData> statuses)
     {

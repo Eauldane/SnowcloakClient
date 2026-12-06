@@ -1,17 +1,11 @@
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using Snowcloak.API.Dto.Venue;
-using System.Text.Json;
 
 namespace Snowcloak.WebAPI;
 
 public partial class ApiController
 {
-    private static readonly JsonSerializerOptions VenueLogJsonOptions = new()
-    {
-        WriteIndented = true
-    };
-
     public async Task<VenueInfoResponseDto> VenueGetInfoForPlot(VenueInfoRequestDto request)
     {
         CheckConnection();
@@ -41,7 +35,7 @@ public partial class ApiController
         CheckConnection();
         var response = await _snowHub!.InvokeAsync<VenueRegistryListOwnedResponseDto>(nameof(VenueRegistryListOwned), request)
             .ConfigureAwait(false);
-        Logger.LogInformation("VenueRegistryListOwned response: {Response}", JsonSerializer.Serialize(response, VenueLogJsonOptions));
+        Logger.LogDebug("Loaded {Count} managed venues", response.Registries.Count);
         return response;
     }
 

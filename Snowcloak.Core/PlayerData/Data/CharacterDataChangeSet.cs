@@ -11,13 +11,13 @@ public sealed class CharacterDataChangeSet : IEnumerable<KeyValuePair<ObjectKind
     [
         PlayerChanges.ModFiles,
         PlayerChanges.ModManip,
-        PlayerChanges.Glamourer,
-        PlayerChanges.Customize,
-        PlayerChanges.Heels,
-        PlayerChanges.Honorific,
+        PlayerChanges.Appearance,
         PlayerChanges.ForcedRedraw,
+        PlayerChanges.Morphs,
+        PlayerChanges.Positionals,
+        PlayerChanges.Title,
         PlayerChanges.Moodles,
-        PlayerChanges.PetNames,
+        PlayerChanges.Pet,
     ];
 
     private readonly Dictionary<ObjectKind, HashSet<PlayerChanges>> _changes = [];

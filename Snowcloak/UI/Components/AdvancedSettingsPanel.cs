@@ -50,7 +50,8 @@ public sealed class AdvancedSettingsPanel
 
     public void Draw(CharacterData? lastCreatedCharacterData)
     {
-        _fontService.BigText("Advanced");
+        _fontService.SettingsHeading("Behaviour");
+
 
         var logEvents = _configService.Current.LogEvents;
         if (ImGui.Checkbox("Log Event Viewer data to disk", ref logEvents))
@@ -77,8 +78,7 @@ public sealed class AdvancedSettingsPanel
         }
         ElezenImgui.DrawHelpText("Prevents applying character data if Snowcloak detects you're in combat. May help avoid hitches.");
 
-        ImGui.Separator();
-        _fontService.BigText("Debug");
+        _fontService.SettingsHeading("Debug");
         var enableDebugFeatures = _configService.Current.EnableDebugFeatures;
         if (ImGui.Checkbox("Enable debug features", ref enableDebugFeatures))
         {

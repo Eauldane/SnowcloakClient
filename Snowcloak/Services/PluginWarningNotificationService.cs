@@ -1,4 +1,4 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Comparer;
 using Snowcloak.Interop.Ipc;
 using Snowcloak.Configuration;
@@ -30,55 +30,35 @@ public class PluginWarningNotificationService : IMediatorSubscriber
     
     public void NotifyForMissingPlugins(UserData user, string playerName, IReadOnlyCollection<PlayerChanges> changes)
     {
-        if (!_cachedOptionalPluginWarnings.TryGetValue(user, out var warning))
-        {
-            _cachedOptionalPluginWarnings[user] = warning = new()
-            {
-                ShownCustomizePlusWarning = _snowcloakConfigService.Current.DisableOptionalPluginWarnings,
-                ShownHeelsWarning = _snowcloakConfigService.Current.DisableOptionalPluginWarnings,
-                ShownHonorificWarning = _snowcloakConfigService.Current.DisableOptionalPluginWarnings,
-                ShowPetNicknamesWarning = _snowcloakConfigService.Current.DisableOptionalPluginWarnings,
-                ShownMoodlesWarning = _snowcloakConfigService.Current.DisableOptionalPluginWarnings
-            };
-        }
+        var warning = _cachedOptionalPluginWarnings.GetOrAdd(user, static _ => new());
 
         List<string> unavailablePluginsForData = [];
-        if (changes.Contains(PlayerChanges.Heels) && !warning.ShownHeelsWarning
-            && TryAddUnavailablePlugin(unavailablePluginsForData, "SimpleHeels", _ipcManager.GetStatus(IpcManager.HeelsIpcName)))
-        {
-            warning.ShownHeelsWarning = true;
-        }
-        if (changes.Contains(PlayerChanges.Customize) && !warning.ShownCustomizePlusWarning
-            && TryAddUnavailablePlugin(unavailablePluginsForData, "Customize+", _ipcManager.GetStatus(IpcManager.CustomizePlusIpcName)))
-        {
-            warning.ShownCustomizePlusWarning = true;
-        }
+        var warnPositionals = changes.Contains(PlayerChanges.Positionals) && !warning.ShownHeelsWarning
+            && TryAddUnavailablePlugin(unavailablePluginsForData, "Positionals", _ipcManager.GetStatus(IpcManager.HeelsIpcName));
+        var warnMorphs = changes.Contains(PlayerChanges.Morphs) && !warning.ShownCustomizePlusWarning
+            && TryAddUnavailablePlugin(unavailablePluginsForData, "Morphs", _ipcManager.GetStatus(IpcManager.CustomizePlusIpcName));
 
-        if (changes.Contains(PlayerChanges.Honorific) && !warning.ShownHonorificWarning
-            && TryAddUnavailablePlugin(unavailablePluginsForData, "Honorific", _ipcManager.GetStatus(IpcManager.HonorificIpcName)))
-        {
-            warning.ShownHonorificWarning = true;
-        }
+        var warnTitle = changes.Contains(PlayerChanges.Title) && !warning.ShownHonorificWarning
+            && TryAddUnavailablePlugin(unavailablePluginsForData, "Title", _ipcManager.GetStatus(IpcManager.HonorificIpcName));
 
-        if (changes.Contains(PlayerChanges.PetNames) && !warning.ShowPetNicknamesWarning
-            && TryAddUnavailablePlugin(unavailablePluginsForData, "PetNicknames", _ipcManager.GetStatus(IpcManager.PetNamesIpcName)))
-        {
-            warning.ShowPetNicknamesWarning = true;
-        }
+        var warnPet = changes.Contains(PlayerChanges.Pet) && !warning.ShowPetNicknamesWarning
+            && TryAddUnavailablePlugin(unavailablePluginsForData, "Pet", _ipcManager.GetStatus(IpcManager.PetNamesIpcName));
 
-        if (changes.Contains(PlayerChanges.Moodles) && !warning.ShownMoodlesWarning
-            && TryAddUnavailablePlugin(unavailablePluginsForData, "Moodles", _ipcManager.GetStatus(IpcManager.MoodlesIpcName)))
-        {
-            warning.ShownMoodlesWarning = true;
-        }
+        var warnMoodles = changes.Contains(PlayerChanges.Moodles) && !warning.ShownMoodlesWarning
+            && TryAddUnavailablePlugin(unavailablePluginsForData, "Status displays", _ipcManager.GetStatus(IpcManager.MoodlesIpcName));
 
-        if (unavailablePluginsForData.Count > 0)
+        if (unavailablePluginsForData.Count > 0 && !_snowcloakConfigService.Current.DisableOptionalPluginWarnings)
         {
             var title = "Unavailable optional plugins for {0}";
             var content = "Received data for {0} that needs optional plugins. Install, enable, or update {1} to experience their character fully.";
             Mediator.Publish(new NotificationMessage(string.Format(CultureInfo.InvariantCulture, title, playerName),
                 string.Format(CultureInfo.InvariantCulture, content, playerName, string.Join(", ", unavailablePluginsForData)),
                 NotificationType.Warning, TimeSpan.FromSeconds(10)));
+            warning.ShownHeelsWarning |= warnPositionals;
+            warning.ShownCustomizePlusWarning |= warnMorphs;
+            warning.ShownHonorificWarning |= warnTitle;
+            warning.ShowPetNicknamesWarning |= warnPet;
+            warning.ShownMoodlesWarning |= warnMoodles;
         }
     }
 

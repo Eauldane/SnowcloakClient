@@ -1,3 +1,4 @@
+using Snowcloak.API.Events;
 using Microsoft.Extensions.Logging;
 using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
@@ -127,6 +128,20 @@ public sealed class RoleplayClientService : DisposableMediatorSubscriberBase
         get { lock (_sync) return [.. _pendingPings]; }
     }
 
+    internal async Task<RoleplayReminderSnapshot> FetchRemindersAsync(bool events, bool availability, bool hooks)
+    {
+        if (!_apiController.IsConnected) return new([], null, new());
+        var publicTask = events ? _apiController.RpEventDirectoryList(new RpEventDirectoryQueryDto { StartsAfterUtc = DateTime.UtcNow })
+            : Task.FromResult(new RpEventDirectoryListResponseDto());
+        var joinedTask = events ? LoadJoinedEventsAsync() : Task.FromResult(new List<RpEventDirectoryEntryDto>());
+        var availabilityTask = availability ? _apiController.RpAvailabilityGetOwn() : Task.FromResult<RpAvailabilityCardDto?>(null);
+        var hooksTask = hooks ? _apiController.RpCurrentHooksGetOwn() : Task.FromResult(new RpCurrentHooksDto());
+        await Task.WhenAll(publicTask, joinedTask, availabilityTask, hooksTask).ConfigureAwait(false);
+        return new(FilterEvents(await publicTask.ConfigureAwait(false)).Entries
+            .Concat((await joinedTask.ConfigureAwait(false)).Where(entry => AllowsAdult(entry.Event.ContentRating))).ToList(),
+            await availabilityTask.ConfigureAwait(false), await hooksTask.ConfigureAwait(false));
+    }
+
     public async Task RefreshAsync()
     {
         if (!_apiController.IsConnected)
@@ -144,72 +159,83 @@ public sealed class RoleplayClientService : DisposableMediatorSubscriberBase
         IsBusy = true;
         Status = string.Empty;
         Changed?.Invoke();
+        var failures = new List<string>();
+        async Task RefreshSectionAsync<T>(string section, Func<Task<T>> load, Action<T> apply)
+        {
+            try
+            {
+                var result = await load().ConfigureAwait(false);
+                lock (_sync)
+                {
+                    if (generation == Volatile.Read(ref _generation))
+                        apply(result);
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_sync)
+                {
+                    if (generation == Volatile.Read(ref _generation))
+                        failures.Add(section + ": " + ex.Message);
+                }
+            }
+        }
         try
         {
-            var consentTask = _apiController.RpProfileDirectoryGetConsent();
-            var availabilityTask = _apiController.RpAvailabilityGetOwn();
-            var hooksTask = _apiController.RpCurrentHooksGetOwn();
-            var peopleTask = _apiController.RpProfileDirectoryList(_lastPeopleQuery);
-            var roomsTask = _apiController.RpRoomDirectoryList(new RoomDirectoryQueryDto());
-            var publicEventsTask = _apiController.RpEventDirectoryList(new RpEventDirectoryQueryDto
-            {
-                StartsAfterUtc = DateTime.UtcNow,
-            });
-            var joinedEventsTask = LoadJoinedEventsAsync();
-            var venuesTask = _apiController.VenueRegistryList(new VenueRegistryListRequestDto(0, 50)
-            {
-                IncludeAds = true,
-                IncludeUnlisted = false,
-            });
-            var plansTask = _apiController.RpRoomScenePlanList(new RoomScenePlanQueryDto { ForMe = true, Take = 100 });
-            await Task.WhenAll(consentTask, availabilityTask, hooksTask, peopleTask, roomsTask, publicEventsTask, joinedEventsTask, venuesTask, plansTask).ConfigureAwait(false);
-            var consent = await consentTask.ConfigureAwait(false);
-            var availability = await availabilityTask.ConfigureAwait(false);
-            var hooks = await hooksTask.ConfigureAwait(false);
-            var people = await peopleTask.ConfigureAwait(false);
-            var rooms = await roomsTask.ConfigureAwait(false);
-            var publicEvents = await publicEventsTask.ConfigureAwait(false);
-            var joinedEvents = await joinedEventsTask.ConfigureAwait(false);
-            var venues = await venuesTask.ConfigureAwait(false);
-            var plans = await plansTask.ConfigureAwait(false);
-            if (generation != Volatile.Read(ref _generation))
-                return;
-
-            lock (_sync)
-            {
-                Consent = consent;
-                if (_localAvailability?.ExpiresAtUtc > DateTimeOffset.UtcNow)
-                    _ownAvailability = _localAvailability;
-                else
+            await Task.WhenAll(
+                RefreshSectionAsync("Directory consent", _apiController.RpProfileDirectoryGetConsent, consent => Consent = consent),
+                RefreshSectionAsync("Availability", _apiController.RpAvailabilityGetOwn, availability =>
                 {
-                    _localAvailability = null;
-                    _ownAvailability = availability;
-                }
-                _currentHooks = hooks;
-                if (peopleGeneration == Volatile.Read(ref _peopleGeneration))
+                    if (_localAvailability?.ExpiresAtUtc > DateTimeOffset.UtcNow)
+                        _ownAvailability = _localAvailability;
+                    else
+                    {
+                        _localAvailability = null;
+                        _ownAvailability = availability;
+                    }
+                }),
+                RefreshSectionAsync("Current hooks", _apiController.RpCurrentHooksGetOwn, hooks => _currentHooks = hooks),
+                RefreshSectionAsync("People", () => _apiController.RpProfileDirectoryList(_lastPeopleQuery), people =>
                 {
+                    if (peopleGeneration != Volatile.Read(ref _peopleGeneration))
+                        return;
                     People = FilterPeople(people);
                     VisibleCards = People.Entries
                         .Where(entry => entry.Availability != null && !string.IsNullOrWhiteSpace(entry.Profile.Ident))
                         .ToDictionary(entry => entry.Profile.Ident, entry => entry.Availability!, StringComparer.Ordinal);
-                }
-                if (roomGeneration == Volatile.Read(ref _roomGeneration))
-                    Rooms = FilterRooms(rooms);
-                if (eventGeneration == Volatile.Read(ref _eventGeneration))
-                    PublicEvents = FilterEvents(publicEvents);
-                JoinedEvents = joinedEvents.Where(entry => AllowsAdult(entry.Event.ContentRating)).ToList();
-                VisibleVenueEvents = venues.Registries
+                }),
+                RefreshSectionAsync("Rooms", () => _apiController.RpRoomDirectoryList(new RoomDirectoryQueryDto()), rooms =>
+                {
+                    if (roomGeneration == Volatile.Read(ref _roomGeneration))
+                        Rooms = FilterRooms(rooms);
+                }),
+                RefreshSectionAsync("Public events", () => _apiController.RpEventDirectoryList(new RpEventDirectoryQueryDto
+                {
+                    StartsAfterUtc = DateTime.UtcNow,
+                }), events =>
+                {
+                    if (eventGeneration == Volatile.Read(ref _eventGeneration))
+                        PublicEvents = FilterEvents(events);
+                }),
+                RefreshSectionAsync("Joined events", LoadJoinedEventsAsync,
+                    events => JoinedEvents = events.Where(entry => AllowsAdult(entry.Event.ContentRating)).ToList()),
+                RefreshSectionAsync("Venue events", () => _apiController.VenueRegistryList(new VenueRegistryListRequestDto(0, 50)
+                {
+                    IncludeAds = true,
+                    IncludeUnlisted = false,
+                }), venues => VisibleVenueEvents = venues.Registries
                     .SelectMany(venue => venue.Advertisements
                         .Where(ad => ad.IsActive && ad.StartsAt.HasValue && ad.EndsAt.GetValueOrDefault(ad.StartsAt.Value.AddHours(3)) >= DateTime.UtcNow)
                         .Select(ad => new RoleplayVenueEvent(venue, ad)))
                     .OrderBy(item => item.Advertisement.StartsAt)
-                    .ToList();
-                ScenePlans = plans;
+                    .ToList()),
+                RefreshSectionAsync("Scene plans", () => _apiController.RpRoomScenePlanList(new RoomScenePlanQueryDto { ForMe = true, Take = 100 }),
+                    plans => ScenePlans = plans)).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (generation == Volatile.Read(ref _generation))
+                    Status = string.Join(Environment.NewLine, failures);
             }
-        }
-        catch (Exception ex)
-        {
-            Status = ex.Message;
         }
         finally
         {
@@ -333,19 +359,30 @@ public sealed class RoleplayClientService : DisposableMediatorSubscriberBase
     public async Task SaveScenePlanAsync(RoomScenePlanUpsertDto dto)
     {
         await _apiController.RpRoomScenePlanSave(dto).ConfigureAwait(false);
-        await RefreshPlansAsync().ConfigureAwait(false);
+        await RefreshPlansAfterMutationAsync("Scene plan saved").ConfigureAwait(false);
     }
 
     public async Task RsvpScenePlanAsync(string planId, int status)
     {
         await _apiController.RpRoomScenePlanRsvp(new RoomScenePlanRsvpDto { Id = planId, Status = status }).ConfigureAwait(false);
-        await RefreshPlansAsync().ConfigureAwait(false);
+        await RefreshPlansAfterMutationAsync("RSVP updated").ConfigureAwait(false);
     }
 
     public async Task RemoveScenePlanAsync(string planId)
     {
         await _apiController.RpRoomScenePlanRemove(new RoomScenePlanRemoveDto { Id = planId }).ConfigureAwait(false);
-        await RefreshPlansAsync().ConfigureAwait(false);
+        await RefreshPlansAfterMutationAsync("Scene plan removed").ConfigureAwait(false);
+    }
+
+    private async Task RefreshPlansAfterMutationAsync(string subject)
+    {
+        try { await RefreshPlansAsync().ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Scene plan change committed but its list refresh failed");
+            try { Mediator.Publish(new NotificationMessage(subject, "The change was saved, but refresh failed - please try it manually.", NotificationType.Warning)); }
+            catch (Exception notificationError) { Logger.LogDebug(notificationError, "Scene plan refresh warning could not be displayed"); }
+        }
     }
 
     public Task SendPingAsync(UserData target, string subject, string? message = null)
@@ -378,7 +415,7 @@ public sealed class RoleplayClientService : DisposableMediatorSubscriberBase
         var tasks = _pairManager.Groups.Values.Select(async group =>
         {
             var community = await _apiController.GroupGetCommunity(new GroupDto(group.Group)).ConfigureAwait(false);
-            return community.Events.SelectMany(shellEvent => ExpandEvent(shellEvent, fromUtc, toUtc).Take(1)
+            return community.Events.SelectMany(shellEvent => GroupEventSchedule.Expand(shellEvent, fromUtc, toUtc).Take(1)
                 .Select(occurrence => new RpEventDirectoryEntryDto
                 {
                     Group = group.Group,
@@ -530,81 +567,6 @@ public sealed class RoleplayClientService : DisposableMediatorSubscriberBase
             _configService.ConfigChanged -= OnConfigChanged;
         base.Dispose(disposing);
     }
-
-    private static IEnumerable<GroupEventDto> ExpandEvent(GroupEventDto source, DateTime fromUtc, DateTime toUtc, int limit = 512)
-    {
-        var start = DateTime.SpecifyKind(source.StartsAtUtc, DateTimeKind.Utc);
-        var duration = source.EndsAtUtc.HasValue
-            ? DateTime.SpecifyKind(source.EndsAtUtc.Value, DateTimeKind.Utc) - start
-            : (TimeSpan?)null;
-        var recurrence = source.Recurrence;
-        if (recurrence == null)
-        {
-            if (start <= toUtc && (duration.HasValue ? start + duration.Value >= fromUtc : start >= fromUtc))
-                yield return source with { StartsAtUtc = start, EndsAtUtc = duration.HasValue ? start + duration.Value : null };
-            yield break;
-        }
-
-        var generated = 0;
-        var emitted = 0;
-        var maximum = Math.Clamp(recurrence.OccurrenceCount ?? limit, 1, limit);
-        var until = recurrence.UntilUtc.HasValue
-            ? DateTime.SpecifyKind(recurrence.UntilUtc.Value, DateTimeKind.Utc)
-            : DateTime.MaxValue;
-        foreach (var occurrence in EnumerateEventStarts(start, recurrence, until, maximum))
-        {
-            generated++;
-            if (occurrence > toUtc || generated > maximum)
-                yield break;
-            if (duration.HasValue ? occurrence + duration.Value >= fromUtc : occurrence >= fromUtc)
-            {
-                yield return source with
-                {
-                    StartsAtUtc = occurrence,
-                    EndsAtUtc = duration.HasValue ? occurrence + duration.Value : null,
-                };
-                emitted++;
-                if (emitted >= limit)
-                    yield break;
-            }
-        }
-    }
-
-    private static IEnumerable<DateTime> EnumerateEventStarts(DateTime start, GroupEventRecurrenceDto recurrence, DateTime until, int limit)
-    {
-        var interval = Math.Max(1, recurrence.Interval);
-        if (recurrence.Frequency == RpEventRecurrenceFrequency.Weekly && recurrence.DaysOfWeekMask != 0)
-        {
-            var day = start.Date;
-            var startWeek = StartOfWeek(start.Date);
-            var yielded = 0;
-            while (day <= until && yielded < limit)
-            {
-                var week = (int)((StartOfWeek(day) - startWeek).TotalDays / 7);
-                var bit = 1 << (int)day.DayOfWeek;
-                if (week >= 0 && week % interval == 0 && (recurrence.DaysOfWeekMask & bit) != 0)
-                {
-                    yielded++;
-                    yield return DateTime.SpecifyKind(day + start.TimeOfDay, DateTimeKind.Utc);
-                }
-                day = day.AddDays(1);
-            }
-            yield break;
-        }
-
-        var current = start;
-        for (var index = 0; index < limit && current <= until; index++)
-        {
-            yield return current;
-            current = recurrence.Frequency switch
-            {
-                RpEventRecurrenceFrequency.Daily => current.AddDays(interval),
-                RpEventRecurrenceFrequency.Weekly => current.AddDays(7 * interval),
-                RpEventRecurrenceFrequency.Monthly => current.AddMonths(interval),
-                _ => DateTime.MaxValue,
-            };
-        }
-    }
-
-    private static DateTime StartOfWeek(DateTime value) => value.AddDays(-(int)value.DayOfWeek);
 }
+
+internal sealed record RoleplayReminderSnapshot(IReadOnlyList<RpEventDirectoryEntryDto> Events, RpAvailabilityCardDto? Availability, RpCurrentHooksDto Hooks);

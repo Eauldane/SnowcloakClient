@@ -160,7 +160,7 @@ public sealed class StandaloneProfileUi : WindowMediatorSubscriberBase
         using (ImRaii.Disabled(!canAct || !_userSafetyStore.IsAvailable || _userSafetyStore.IsBusy))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.UserSlash, "Block all contact with this user") && reportedUser != null)
-                _userSafetyStore.Block(reportedUser.UID);
+                _userSafetyStore.Block(reportedUser.UID, profile.Ident);
         }
         ElezenImgui.AttachTooltip("Blocks direct contact and discovery. Shared syncshell appearance remains visible.");
     }
@@ -207,7 +207,7 @@ public sealed class StandaloneProfileUi : WindowMediatorSubscriberBase
 
     private void QueueLocalMoodlesRefresh(string ident, bool force)
     {
-        if (string.IsNullOrWhiteSpace(ident) || !_ipcManager.Moodles.APIAvailable || !CanShowMoodles())
+        if (string.IsNullOrWhiteSpace(ident) || !_ipcManager.Domains.OptionalAvailable(Snowcloak.API.CommonSync.SyncDomain.StatusDisplays) || !CanShowMoodles())
         {
             SetLocalMoodlesData(string.Empty);
             return;
@@ -237,7 +237,7 @@ public sealed class StandaloneProfileUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            SetLocalMoodlesData(await _ipcManager.Moodles.GetStatusAsync(player.Address).ConfigureAwait(false) ?? string.Empty);
+            SetLocalMoodlesData(await _ipcManager.Domains.CaptureStatusDisplaysAsync(player.Address).ConfigureAwait(false));
         }
         catch (Exception ex)
         {

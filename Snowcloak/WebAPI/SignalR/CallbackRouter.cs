@@ -33,7 +33,7 @@ internal static class CallbackRouter
     public static void RegisterSession<T>(HubConnection hub, string method, ApiController api, Func<T, Task> handler)
         where T : ISequencedSessionEvent
     {
-        hub.On<T>(method, payload => api.RouteSessionEvent(payload, handler));
+        hub.On<T>(method, payload => api.IsCurrentCallbackTransport(hub) ? api.RouteSessionEvent(payload, handler) : Task.CompletedTask);
     }
 }
 

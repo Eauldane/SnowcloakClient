@@ -1,4 +1,4 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.API.Dto.User;
 using Snowcloak.API.Protocol;
@@ -101,13 +101,13 @@ public partial class ApiController
 
     public async Task CharacterProfileDelete()
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _snowHub!.InvokeAsync(nameof(CharacterProfileDelete)).ConfigureAwait(false);
     }
 
     public async Task CharacterProfileReport(CharacterProfileReportDto dto)
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _snowHub!.InvokeAsync(nameof(CharacterProfileReport), dto).ConfigureAwait(false);
     }
 
@@ -160,14 +160,21 @@ public partial class ApiController
 
     public async Task UserSetPairPermissions(UserPermissionsDto userPermissions)
     {
-        await _snowHub!.SendAsync(nameof(UserSetPairPermissions), userPermissions).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(UserSetPairPermissions), userPermissions).ConfigureAwait(false);
     }
 
     public async Task<bool> UserSetVanityId(UserVanityIdDto dto)
     {
-        if (!IsConnected) return false;
-        var updated = await _snowHub!.InvokeAsync<bool>(nameof(UserSetVanityId), dto).ConfigureAwait(false);
+        var hub = _snowHub;
+        var token = _connectionLifecycle.ConnectionToken;
+        if (!IsConnected || hub == null || token.IsCancellationRequested) return false;
+        var uid = UID;
+        var connectionId = hub.ConnectionId;
+        var updated = await hub.InvokeAsync<bool>(nameof(UserSetVanityId), dto, token).ConfigureAwait(false);
         var connectionDto = _connectionContext.Dto;
+        if (!IsConnected || token.IsCancellationRequested || !ReferenceEquals(hub, _snowHub)
+            || !string.Equals(connectionId, hub.ConnectionId, StringComparison.Ordinal)
+            || !string.Equals(uid, UID, StringComparison.Ordinal)) return false;
         if (!updated || connectionDto == null)
         {
             return updated;
@@ -176,9 +183,9 @@ public partial class ApiController
         var currentUser = connectionDto.User;
         var updatedUser = currentUser with
         {
-            Alias = dto.VanityId,
-            HexString = dto.HexString ?? currentUser.HexString,
-            GlowHexString = dto.GlowHexString ?? currentUser.GlowHexString
+            Alias = string.IsNullOrWhiteSpace(dto.VanityId) ? null : dto.VanityId.Trim(),
+            HexString = dto.HexString == null ? currentUser.HexString : NormalizeVanityColour(dto.HexString),
+            GlowHexString = dto.GlowHexString == null ? currentUser.GlowHexString : NormalizeVanityColour(dto.GlowHexString)
         };
 
         var aliasChanged = !string.Equals(currentUser.Alias, updatedUser.Alias, StringComparison.Ordinal);
@@ -198,6 +205,9 @@ public partial class ApiController
 
         return updated;
     }
+
+    private static string? NormalizeVanityColour(string value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim().TrimStart('#').ToUpperInvariant();
 
     public async Task UserSetPairingOptIn(PairingOptInDto dto)
     {
@@ -241,14 +251,20 @@ public partial class ApiController
 
     public async Task UserSendPairRequest(PairingRequestTargetDto dto)
     {
-        if (!IsConnected) return;
+        CheckConnection();
         await _snowHub!.InvokeAsync(nameof(UserSendPairRequest), dto).ConfigureAwait(false);
     }
 
     public async Task UserRespondToPairRequest(PairingRequestDecisionDto dto)
+        => await UserDecidePairRequest(dto).ConfigureAwait(false);
+
+    public async Task<PairingDecisionResult> UserDecidePairRequest(PairingRequestDecisionDto dto)
     {
-        if (!IsConnected) return;
-        await _snowHub!.InvokeAsync(nameof(UserRespondToPairRequest), dto).ConfigureAwait(false);
+        if (!IsConnected) return PairingDecisionResult.Undelivered;
+        var result = await _snowHub!.InvokeAsync<PairingDecisionResult>(nameof(UserDecidePairRequest), dto).ConfigureAwait(false);
+        if (result == PairingDecisionResult.Accepted)
+            await ReconcileConnectionState().ConfigureAwait(false);
+        return result;
     }
 
     private async Task<bool> PushCharacterDataInternal(CharacterData character, List<UserData> visibleCharacters, CancellationToken cancellationToken)

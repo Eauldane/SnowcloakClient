@@ -194,7 +194,8 @@ public class DatabaseService : IAsyncDisposable
                     deletedSemiTransients = deleteSemiTransients.ExecuteNonQuery();
                 }
 
-                ExecuteNonQuery(connection, workingTransaction, "DELETE FROM file_hash_uid;");
+                ExecuteNonQuery(connection, workingTransaction, @"DELETE FROM file_hash_uid
+WHERE NOT EXISTS (SELECT 1 FROM file_hash_seen_buckets b WHERE b.file_hash = file_hash_uid.file_hash);");
 
                 using (var rebuildCommand = connection.CreateCommand())
                 {
@@ -203,7 +204,13 @@ public class DatabaseService : IAsyncDisposable
                         @"INSERT INTO file_hash_uid (file_hash, first_seen_at, last_seen_at, seen_count)
 SELECT file_hash, MIN(bucket_date || 'T00:00:00Z'), MAX(bucket_date || 'T00:00:00Z'), SUM(count)
 FROM file_hash_seen_buckets
-GROUP BY file_hash;";
+GROUP BY file_hash
+ON CONFLICT(file_hash) DO UPDATE SET
+    first_seen_at = CASE WHEN substr(file_hash_uid.first_seen_at, 1, 10) = substr(excluded.first_seen_at, 1, 10)
+        THEN file_hash_uid.first_seen_at ELSE excluded.first_seen_at END,
+    last_seen_at = CASE WHEN substr(file_hash_uid.last_seen_at, 1, 10) = substr(excluded.last_seen_at, 1, 10)
+        THEN file_hash_uid.last_seen_at ELSE excluded.last_seen_at END,
+    seen_count = excluded.seen_count;";
                     rebuildCommand.ExecuteNonQuery();
                 }
 

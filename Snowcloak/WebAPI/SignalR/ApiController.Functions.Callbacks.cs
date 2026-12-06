@@ -1,4 +1,4 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.API.Dto;
 using Snowcloak.API.Dto.CharaData;
@@ -224,7 +224,7 @@ public partial class ApiController
     public Task Client_UserAddClientPair(UserPairDto dto)
     {
         Logger.LogDebug("Client_UserAddClientPair: {dto}", dto);
-        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, InboundWorkKind.State, 1024, () =>
+        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, 1024, () =>
         {
             _pairManager.SuppressNextNotePopupForUid(dto.User.UID);
             _pairManager.AddUserPair(dto, addToLastAddedUser: true);
@@ -281,7 +281,7 @@ public partial class ApiController
     public Task Client_UserRemoveClientPair(UserDto dto)
     {
         Logger.LogDebug("Client_UserRemoveClientPair: {dto}", dto);
-        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, InboundWorkKind.State, 512, () =>
+        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, 512, () =>
         {
             _pairManager.RemoveUserPair(dto);
             Mediator.Publish(new ChatMembershipChangedMessage());
@@ -292,21 +292,21 @@ public partial class ApiController
     public Task Client_UserSendOffline(UserDto dto)
     {
         Logger.LogDebug("Client_UserSendOffline: {dto}", dto);
-        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Presence, InboundWorkKind.State, 256,
+        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Presence, 256,
             () => { _pairManager.MarkPairOffline(dto.User); return Task.CompletedTask; });
     }
 
     public Task Client_UserSendOnline(OnlineUserIdentDto dto)
     {
         Logger.LogDebug("Client_UserSendOnline: {dto}", dto);
-        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Presence, InboundWorkKind.State, 512,
+        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Presence, 512,
             () => { _pairManager.MarkPairOnline(dto); return Task.CompletedTask; });
     }
 
     public Task Client_UserUpdateOtherPairPermissions(UserPermissionsDto dto)
     {
         Logger.LogDebug("Client_UserUpdateOtherPairPermissions: {dto}", dto);
-        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, InboundWorkKind.State, 512, () =>
+        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, 512, () =>
         {
             if (_pairManager.UpdatePairPermissions(dto))
             {
@@ -352,7 +352,7 @@ public partial class ApiController
     public Task Client_UserUpdateSelfPairPermissions(UserPermissionsDto dto)
     {
         Logger.LogDebug("Client_UserUpdateSelfPairPermissions: {dto}", dto);
-        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, InboundWorkKind.State, 512,
+        return _inboundDispatcher.EnqueueAsync(dto.User.UID, InboundWorkDomain.Permission, 512,
             () => { _pairManager.UpdateSelfPairPermissions(dto); return Task.CompletedTask; });
     }
 
@@ -380,13 +380,13 @@ public partial class ApiController
     public Task Client_GposeLobbyPushPoseData(UserData userData, PoseData poseData)
     {
         Logger.LogDebug("Client_GposeLobbyPushPoseData: {dto}", userData);
-        ExecuteSafely(() => Mediator.Publish(new GPoseLobbyReceivePoseData(userData, poseData)));
+        ExecuteSafely(() => Mediator.Publish(new GPoseLobbyReceivePoseData(userData, Snowcloak.API.CommonSync.GposeState.Normalize(poseData))));
         return Task.CompletedTask;
     }
 
     public Task Client_GposeLobbyPushWorldData(UserData userData, WorldData worldData)
     {
-        ExecuteSafely(() => Mediator.Publish(new GPoseLobbyReceiveWorldData(userData, worldData)));
+        ExecuteSafely(() => Mediator.Publish(new GPoseLobbyReceiveWorldData(userData, Snowcloak.API.CommonSync.GposeState.ToWorld(Snowcloak.API.CommonSync.GposeState.Decode<CommonSync.Contracts.WorldTransformBody>(Snowcloak.API.CommonSync.GposeState.Normalize(worldData).CommonSyncDocument!, Snowcloak.API.CommonSync.SyncDomain.GposeWorld)))));
         return Task.CompletedTask;
     }
 

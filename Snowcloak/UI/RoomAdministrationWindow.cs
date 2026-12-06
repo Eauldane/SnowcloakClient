@@ -301,7 +301,7 @@ public sealed class RoomAdministrationWindow : WindowMediatorSubscriberBase
             }
 
             _directoryBannerHash = reply.Hash;
-            _directoryStatus = $"Banner uploaded. Image storage: {FormatImageQuota(reply.AccountUsageBytes, reply.AccountQuotaBytes)}. Save discovery settings to publish it.";
+            _directoryStatus = $"Banner uploaded. Image storage: {ImageQuotaFormatter.Format(reply.AccountUsageBytes, reply.AccountQuotaBytes)}. Save discovery settings to publish it.";
         }
         catch (ImageUploadException ex)
         {
@@ -355,7 +355,7 @@ public sealed class RoomAdministrationWindow : WindowMediatorSubscriberBase
         ImGui.InputTextWithHint("##scene-warnings", "Content warnings, comma-separated", ref _sceneWarnings, 800);
         ImGui.SetNextItemWidth(-1f);
         ImGui.InputTextWithHint("##scene-tone", "Expected tone", ref _sceneTone, 200);
-        using (ImRaii.Disabled(_sceneOperation.IsRunning))
+        using (ImRaii.Disabled(_sceneOperation.IsRunning || _finishSceneOperation.IsRunning))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, "Save scene metadata"))
             {
@@ -381,7 +381,7 @@ public sealed class RoomAdministrationWindow : WindowMediatorSubscriberBase
             ImGuiHelpers.ScaledDummy(6f);
             ImGui.TextColored(SnowcloakColours.CompactTextMuted,
                 "Finishing preserves this scene for its participants and clears the live room transcript.");
-            using (ImRaii.Disabled(_finishSceneOperation.IsRunning))
+            using (ImRaii.Disabled(_finishSceneOperation.IsRunning || _sceneOperation.IsRunning))
             {
                 ImGui.Checkbox("Include OOC and standard chat in the default archive view", ref _includeOutOfCharacter);
                 if (ImGui.Button("Finish and archive scene"))
@@ -627,15 +627,6 @@ public sealed class RoomAdministrationWindow : WindowMediatorSubscriberBase
         => value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
-    private static string FormatImageQuota(long usageBytes, long quotaBytes)
-    {
-        var usage = (usageBytes / 1024d / 1024d).ToString("0.#", CultureInfo.InvariantCulture);
-        if (quotaBytes <= 0)
-            return $"{usage} MiB used";
-        var quota = (quotaBytes / 1024d / 1024d).ToString("0.#", CultureInfo.InvariantCulture);
-        return $"{usage} of {quota} MiB";
-    }
-
     private static string BuildTitle(ChatClientService chatService, string roomId)
     {
         ArgumentNullException.ThrowIfNull(chatService);
@@ -862,6 +853,8 @@ public sealed class RoomAdministrationWindow : WindowMediatorSubscriberBase
             "Unable to update public discovery.", "Public discovery updated.");
         ConsumeRoleplayOperation(_sceneOperation, ref _sceneStatus, ref _sceneStatusIsError,
             "Unable to update scene metadata.", "Scene metadata updated.");
+        ConsumeRoleplayOperation(_finishSceneOperation, ref _sceneStatus, ref _sceneStatusIsError,
+            "Unable to finish and archive this scene.", "Scene archived.");
         ConsumeRoleplayOperation(_turnOperation, ref _turnStatus, ref _turnStatusIsError,
             "Unable to update the turn order.", "Turn order updated.");
         ConsumeRoleplayOperation(_narratorOperation, ref _narratorStatus, ref _narratorStatusIsError,

@@ -58,16 +58,21 @@ public sealed class FileCompactor
     public long GetFileSizeOnDisk(FileInfo fileInfo, bool? isNTFS = null)
     {
         ArgumentNullException.ThrowIfNull(fileInfo);
+        fileInfo.Refresh();
+        var logicalSize = fileInfo.Length;
 
         bool ntfs = isNTFS ?? string.Equals(new DriveInfo(fileInfo.Directory!.Root.FullName).DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
 
-        if (_dalamudUtilService.IsWine || !ntfs) return fileInfo.Length;
+        if (_dalamudUtilService.IsWine || !ntfs) return logicalSize;
 
         var clusterSize = GetClusterSize(fileInfo);
-        if (clusterSize == -1) return fileInfo.Length;
+        if (clusterSize == -1) return logicalSize;
         var losize = GetCompressedFileSizeW(fileInfo.FullName, out uint hosize);
-        var size = (long)hosize << 32 | losize;
-        return ((size + clusterSize - 1) / clusterSize) * clusterSize;
+        var error = Marshal.GetLastPInvokeError();
+        if (losize == uint.MaxValue && error != 0)
+            throw new System.ComponentModel.Win32Exception(error);
+        var size = checked((long)(((ulong)hosize << 32) | losize));
+        return checked(((size + clusterSize - 1) / clusterSize) * clusterSize);
     }
 
     public static async Task WriteAllBytesAsync(string filePath, byte[] decompressedFile, CancellationToken token)
@@ -98,7 +103,7 @@ public sealed class FileCompactor
         IntPtr lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetCompressedFileSizeW([In, MarshalAs(UnmanagedType.LPWStr)] string lpFileName,
                                               [Out, MarshalAs(UnmanagedType.U4)] out uint lpFileSizeHigh);
 

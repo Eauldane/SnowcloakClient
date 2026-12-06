@@ -32,7 +32,6 @@ internal static class HostedServiceRegistration
         collection.AddHostedService(p => p.GetRequiredService<GameStateTracker>());
         collection.AddHostedService(p => p.GetRequiredService<DalamudUtilService>());
         collection.AddHostedService(p => p.GetRequiredService<PairContextMenuBuilder>());
-        collection.AddHostedService(p => p.GetRequiredService<SyncTroubleshootingService>());
         collection.AddHostedService(p => p.GetRequiredService<PerformanceCollectorService>());
         collection.AddHostedService(p => p.GetRequiredService<InboundWorkDispatcher>());
         collection.AddHostedService(p => p.GetRequiredService<DtrEntry>());

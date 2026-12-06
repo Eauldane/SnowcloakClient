@@ -33,6 +33,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
     private readonly HashSet<ObjectKind> _debouncedObjectCache = [];
     private readonly SingleFlightCts _debounceFlight = new();
     private readonly FileUploadManager _fileTransferManager;
+    private readonly IpcManager _ipcManager;
     private readonly HashSet<PairHandler> _newVisiblePlayers = [];
     private readonly PairManager _pairManager;
     private readonly PublicIpcProvider _publicIpcProvider;
@@ -43,6 +44,8 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
     private readonly CancellationTokenSource _runtimeCts = new();
     private readonly SnapshotBuilder _snapshotBuilder;
     private readonly Lock _visibilityLock = new();
+    private bool _creationRunning;
+    private DateTime _nextBuildAttempt;
     private bool _haltCharaDataCreation;
     private bool _isZoning;
     private ApiCharacterData? _lastSentData;
@@ -58,6 +61,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         SnapshotBuilder snapshotBuilder,
         DalamudUtilService dalamudUtil,
         IFrameScheduler frameScheduler,
+        IpcManager ipcManager,
         ApiController apiController,
         PairManager pairManager,
         FileUploadManager fileTransferManager,
@@ -69,6 +73,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         _apiController = apiController;
         _pairManager = pairManager;
         _fileTransferManager = fileTransferManager;
+        _ipcManager = ipcManager;
         _publicIpcProvider = publicIpcProvider;
         _backgroundTasks = new BackgroundTaskTracker(logger);
         _publicationQueue = new CharacterDataPublicationQueue(() => _apiController.IsConnected,
@@ -77,7 +82,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
 
         Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => _isZoning = true);
         Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => _isZoning = false);
-        Mediator.Subscribe<HaltCharaDataCreation>(this, msg => _haltCharaDataCreation = !msg.Resume);
+        Mediator.Subscribe<HaltCharaDataCreation>(this, msg => Volatile.Write(ref _haltCharaDataCreation, !msg.Resume));
         Mediator.Subscribe<EnvironmentRestoreCompletedMessage>(this, _ =>
         {
             foreach (var objectKind in _playerRelatedObjects.Keys) QueueObjectBuild(objectKind, "environment restore reconciliation");
@@ -88,6 +93,9 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         Mediator.Subscribe<CustomizePlusMessage>(this, OnCustomizePlusChanged);
         Mediator.Subscribe<HeelsOffsetMessage>(this, _ => OnHeelsOffsetChanged());
         Mediator.Subscribe<GlamourerChangedMessage>(this, OnGlamourerChanged);
+        Mediator.Subscribe<CommonSyncProviderSelectionChangedMessage>(this, _ => { foreach (var kind in _playerRelatedObjects.Keys.ToArray()) AddCacheToCreate(kind); });
+        Mediator.Subscribe<CommonSyncChangedMessage>(this, msg => OnGlamourerChanged(new GlamourerChangedMessage(msg.Address)));
+        Mediator.Subscribe<NativeResourceFilesChangedMessage>(this, msg => QueueObjectBuild(msg.Kind, "native resource file change"));
         Mediator.Subscribe<HonorificMessage>(this, OnHonorificChanged);
         Mediator.Subscribe<MoodlesMessage>(this, OnMoodlesChanged);
         Mediator.Subscribe<PetNamesMessage>(this, OnPetNamesChanged);
@@ -162,6 +170,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
 
     private void OnClearCacheForObject(ClearCacheForObjectMessage msg)
     {
+        Mediator.Publish(new NativeResourceSourcesMessage(msg.ObjectToCreateFor.ObjectKind, []));
         if (msg.ObjectToCreateFor.ObjectKind == ObjectKind.Pet)
         {
             Logger.LogTrace("Received clear cache for {obj}, ignoring", msg.ObjectToCreateFor);
@@ -354,7 +363,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
 
     private void ProcessCacheCreation()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _isZoning || _haltCharaDataCreation)
+        if (Volatile.Read(ref _disposed) != 0 || _isZoning || Volatile.Read(ref _haltCharaDataCreation) || !_ipcManager.Initialized)
         {
             return;
         }
@@ -371,11 +380,12 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         List<ObjectKind> objectKindsToCreate;
         try
         {
-            if (_cachesToCreate.Count == 0)
+            if (_creationRunning || DateTime.UtcNow < _nextBuildAttempt || _cachesToCreate.Count == 0)
             {
                 return;
             }
 
+            _creationRunning = true;
             objectKindsToCreate = _cachesToCreate.ToList();
             _cachesToCreate.Clear();
         }
@@ -397,10 +407,11 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
 
     private async Task CreateCharacterData(List<ObjectKind> objectKindsToCreate, CancellationToken creationToken)
     {
-        using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter(creationToken);
-        creationToken = restoreAdmission.Token;
+        var completed = false;
         try
         {
+            using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter(creationToken);
+            creationToken = restoreAdmission.Token;
             Logger.LogDebug("Creating Caches for {objectKinds}", string.Join(", ", objectKindsToCreate));
 
             Dictionary<ObjectKind, CharacterDataFragment?> createdData = [];
@@ -415,6 +426,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
                 createdData[objectKind] = await _snapshotBuilder.BuildCharacterData(handler, creationToken).ConfigureAwait(false);
             }
 
+            creationToken.ThrowIfCancellationRequested();
             foreach (var kvp in createdData)
             {
                 _playerData.SetFragment(kvp.Key, kvp.Value);
@@ -430,6 +442,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
             var sourcePathsByHash = GetSourcePathsByHash(_playerData);
             OnCharacterDataBuilt(apiData, sourcePathsByHash);
             Mediator.Publish(new CharacterDataCreatedMessage(apiData));
+            completed = true;
         }
         catch (OperationCanceledException)
         {
@@ -441,6 +454,17 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         }
         finally
         {
+            await _cacheCreateLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                _creationRunning = false;
+                if (!completed && !_runtimeCts.IsCancellationRequested)
+                {
+                    _cachesToCreate.UnionWith(objectKindsToCreate);
+                    _nextBuildAttempt = DateTime.UtcNow.AddSeconds(1);
+                }
+            }
+            finally { _cacheCreateLock.Release(); }
             Logger.LogDebug("Cache Creation complete");
         }
     }

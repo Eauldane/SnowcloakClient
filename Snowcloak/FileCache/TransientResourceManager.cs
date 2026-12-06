@@ -24,7 +24,8 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
     private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly Lock _cacheAdditionLock = new();
     private readonly Dictionary<nint, ObjectKind> _cachedFrameAddresses = [];
-    private readonly HashSet<string> _cachedHandledPaths = new(StringComparer.Ordinal);
+    private readonly HashSet<(ObjectKind Kind, string Path)> _cachedHandledPaths = [];
+    private readonly Dictionary<ObjectKind, nint> _pendingTransientOwners = [];
     private readonly DalamudUtilService _dalamudUtil;
     private readonly string[] _handledFileTypes = ["tmb", "pap", "avfx", "atex", "sklb", "eid", "phyb", "scd", "skp", "shpk"];
     private readonly string[] _handledRecordingFileTypes = ["tex", "mdl", "mtrl"];
@@ -435,10 +436,14 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         var gameObjectAddress = msg.GameObject;
         var filePath = msg.FilePath;
 
-        // ignore files already processed this frame
+        ObjectKind objectKind;
+        lock (_frameAddressesLock)
+        {
+            if (gameObjectAddress == nint.Zero || !_cachedFrameAddresses.TryGetValue(gameObjectAddress, out objectKind)) return;
+        }
         lock (_cacheAdditionLock)
         {
-            if (!_cachedHandledPaths.Add(gamePath)) return;
+            if (!_cachedHandledPaths.Add((objectKind, gamePath))) return;
         }
         Interlocked.Increment(ref _resourceCallbackUniqueCount);
 
@@ -463,27 +468,10 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         {
             lock (_cacheAdditionLock)
             {
-                _cachedHandledPaths.Add(gamePath);
+                _cachedHandledPaths.Add((objectKind, gamePath));
             }
             return;
         }
-
-        // ignore files not belonging to anything player related
-        ObjectKind objectKind;
-        lock (_frameAddressesLock)
-        {
-            if (!_cachedFrameAddresses.TryGetValue(gameObjectAddress, out objectKind))
-            {
-                return;
-            }
-        }
-
-        if (gameObjectAddress == nint.Zero)
-        {
-            return;
-        }
-
-        // ^ all of the code above is just to sanitize the data
 
         if (!TransientResources.TryGetValue(objectKind, out HashSet<string>? transientResources))
         {
@@ -499,7 +487,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         bool alreadyTransient = false;
 
         bool transientContains = transientResources.Contains(replacedGamePath);
-        bool semiTransientContains = SemiTransientResources.SelectMany(k => k.Value).Any(f => string.Equals(f, gamePath, StringComparison.OrdinalIgnoreCase));
+        bool semiTransientContains = SemiTransientResources.TryGetValue(objectKind, out var semiTransient) && semiTransient.Contains(gamePath);
         if (transientContains || semiTransientContains)
         {
             if (!IsTransientRecording)
@@ -528,6 +516,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
 
     private void SendTransients(nint gameObject, ObjectKind objectKind)
     {
+        lock (_cacheAdditionLock) _pendingTransientOwners[objectKind] = gameObject;
         var generation = Interlocked.Increment(ref _sendTransientGeneration);
         var replacedGeneration = Interlocked.Exchange(ref _sendTransientPendingGeneration, generation);
         var replacementStarted = Stopwatch.GetTimestamp();
@@ -561,13 +550,18 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
                     try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
-                        foreach (var kvp in TransientResources)
+                        KeyValuePair<ObjectKind, nint>[] pending;
+                        lock (_cacheAdditionLock)
                         {
-                            if (TransientResources.TryGetValue(objectKind, out var values) && values.Any())
-                            {
-                                Logger.LogTrace("Sending Transients for {kind}", objectKind);
-                                Mediator.Publish(new TransientResourceChangedMessage(gameObject));
-                            }
+                            token.ThrowIfCancellationRequested();
+                            pending = _pendingTransientOwners.ToArray();
+                            _pendingTransientOwners.Clear();
+                        }
+                        foreach (var owner in pending)
+                        {
+                            bool current;
+                            lock (_frameAddressesLock) current = _cachedFrameAddresses.TryGetValue(owner.Value, out var kind) && kind == owner.Key;
+                            if (current) Mediator.Publish(new TransientResourceChangedMessage(owner.Value));
                         }
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)

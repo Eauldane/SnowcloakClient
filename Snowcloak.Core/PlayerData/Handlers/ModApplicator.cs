@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging;
 using Snowcloak.Interop.Ipc;
 using Snowcloak.PlayerData.Data;
+using Snowcloak.Core.Appearance;
+using Snowcloak.API.CommonSync;
 using CharacterData = Snowcloak.API.Data.CharacterData;
 using ObjectKind = Snowcloak.API.Data.Enum.ObjectKind;
 
@@ -8,6 +10,10 @@ namespace Snowcloak.PlayerData.Handlers;
 
 public sealed partial class ModApplicator
 {
+    private readonly ICommonSyncDomains? _domains;
+    private bool _commonSync;
+    private string _owner = string.Empty;
+    private Dictionary<string, string> _paths = [];
     private readonly IPenumbraApply _penumbra;
     private readonly IGlamourerIpc _glamourer;
     private readonly ICustomizePlusIpc _customize;
@@ -18,8 +24,9 @@ public sealed partial class ModApplicator
     private readonly IApplyGameState _gameState;
 
     public ModApplicator(IPenumbraApply penumbra, IGlamourerIpc glamourer, ICustomizePlusIpc customize,
-        IHeelsIpc heels, IHonorificIpc honorific, IMoodlesIpc moodles, IPetNamesIpc petNames, IApplyGameState gameState)
+        IHeelsIpc heels, IHonorificIpc honorific, IMoodlesIpc moodles, IPetNamesIpc petNames, IApplyGameState gameState, ICommonSyncDomains? domains = null)
     {
+        _domains = domains;
         _penumbra = penumbra;
         _glamourer = glamourer;
         _customize = customize;
@@ -31,21 +38,25 @@ public sealed partial class ModApplicator
     }
 
     public async Task<bool> ApplyModsAsync(ILogger logger, IApplyTarget target, IGameObjectHandle handle, string collectionOwnerUid,
-        Func<Task<ushort?>> resolveObjectIndex, Guid applicationId, bool updateModdedPaths, bool updateManip,
-        Dictionary<string, string> moddedPaths, string manipulationData, CancellationToken token)
+        Func<Task<(ushort Index, nint Address, ulong GameObjectId)?>> resolveObjectIdentity, Guid applicationId, bool updateModdedPaths, bool updateManip,
+        Dictionary<string, string> moddedPaths, string manipulationData, CancellationToken token, CharacterData? data = null)
     {
-        if (target.PenumbraCollection == Guid.Empty)
+        _commonSync = data?.CommonSyncVersion >= 1 && _domains != null;
+        _owner = collectionOwnerUid;
+        if (_commonSync)
         {
-            var index = await resolveObjectIndex().ConfigureAwait(false);
-            if (index == null)
-            {
-                LogAbortingNoObjectIndex(logger);
-                return false;
-            }
-
-            target.PenumbraCollection = await _penumbra.CreateTemporaryCollectionAsync(logger, collectionOwnerUid).ConfigureAwait(false);
-            await _penumbra.AssignTemporaryCollectionAsync(logger, target.PenumbraCollection, index.Value).ConfigureAwait(false);
+            if (updateModdedPaths) _paths = moddedPaths;
+            return true;
         }
+        var identity = await resolveObjectIdentity().ConfigureAwait(false);
+        if (identity == null || identity.Value.Address == nint.Zero)
+        {
+            LogAbortingNoObjectIndex(logger);
+            return false;
+        }
+        if (target.PenumbraCollection == Guid.Empty)
+            target.PenumbraCollection = await _penumbra.CreateTemporaryCollectionAsync(logger, collectionOwnerUid).ConfigureAwait(false);
+        await _penumbra.AssignTemporaryCollectionAsync(logger, target.PenumbraCollection, identity.Value).ConfigureAwait(false);
 
         await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
@@ -64,11 +75,11 @@ public sealed partial class ModApplicator
     }
 
     public static bool IsPlayerScopedOptionalChange(PlayerChanges change)
-        => change is PlayerChanges.Customize
-            or PlayerChanges.Heels
-            or PlayerChanges.Honorific
+        => change is PlayerChanges.Morphs
+            or PlayerChanges.Positionals
+            or PlayerChanges.Title
             or PlayerChanges.Moodles
-            or PlayerChanges.PetNames;
+            or PlayerChanges.Pet;
 
     public async Task ApplyKindAsync(ILogger logger, IGameObjectHandle handle, ObjectKind kind, IReadOnlyCollection<PlayerChanges> changes,
         CharacterData charaData, PairAppliedState appliedState, Guid applicationId, CancellationToken token)
@@ -82,12 +93,34 @@ public sealed partial class ModApplicator
         await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
 
+        if (_commonSync && changes.Any(change => change is PlayerChanges.ModFiles or PlayerChanges.ModManip or PlayerChanges.ForcedRedraw))
+        {
+            charaData.ResourceData.TryGetValue(kind, out var resource);
+            await _domains!.ApplyResourceAsync(logger, _owner, handle, kind, resource, _paths, applicationId, token).ConfigureAwait(false);
+        }
         foreach (var change in CharacterDataChangeSet.GetOrderedChanges(changes))
         {
             LogProcessingChange(logger, change, kind);
+            if (change == PlayerChanges.Moodles && _domains != null)
+            {
+                charaData.StatusDisplaysData.TryGetValue(kind, out var statuses);
+                if (statuses == null && charaData.CommonSyncVersion < 3)
+                    statuses = AppearanceManifestCodec.OptionalDocument(SyncDomain.StatusDisplays, kind, StatusDisplaysSourceCodec.DecodeLegacy(charaData.MoodlesData));
+                await _domains.ApplyOptionalAsync(logger, _owner, handle, kind, SyncDomain.StatusDisplays, statuses, applicationId, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                continue;
+            }
+            if (_commonSync && charaData.CommonSyncVersion >= 2 && change is PlayerChanges.Morphs or PlayerChanges.Positionals or PlayerChanges.Title or PlayerChanges.Pet)
+            {
+                var domain = change switch { PlayerChanges.Morphs => Snowcloak.API.CommonSync.SyncDomain.Morphs, PlayerChanges.Positionals => Snowcloak.API.CommonSync.SyncDomain.Positionals, PlayerChanges.Title => Snowcloak.API.CommonSync.SyncDomain.Title, _ => Snowcloak.API.CommonSync.SyncDomain.Pet };
+                var documents = change switch { PlayerChanges.Morphs => charaData.MorphsData, PlayerChanges.Positionals => charaData.PositionalsData, PlayerChanges.Title => charaData.TitleData, _ => charaData.PetData };
+                documents.TryGetValue(kind, out var document);
+                await _domains!.ApplyOptionalAsync(logger, _owner, handle, kind, domain, document, applicationId, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested(); continue;
+            }
             switch (change)
             {
-                case PlayerChanges.Customize:
+                case PlayerChanges.Morphs:
                     if (charaData.CustomizePlusData.TryGetValue(kind, out var customizePlusData))
                     {
                         appliedState.CustomizeIds[kind] = await _customize.SetBodyScaleAsync(handle.Address, customizePlusData).ConfigureAwait(false);
@@ -99,16 +132,21 @@ public sealed partial class ModApplicator
                     }
                     break;
 
-                case PlayerChanges.Heels:
+                case PlayerChanges.Positionals:
                     await _heels.SetOffsetForPlayerAsync(handle.Address, charaData.HeelsData).ConfigureAwait(false);
                     break;
 
-                case PlayerChanges.Honorific:
+                case PlayerChanges.Title:
                     await _honorific.SetTitleAsync(handle.Address, charaData.HonorificData).ConfigureAwait(false);
                     break;
 
-                case PlayerChanges.Glamourer:
-                    if (charaData.GlamourerData.TryGetValue(kind, out var glamourerData))
+                case PlayerChanges.Appearance:
+                    if (_commonSync)
+                    {
+                        charaData.AppearanceData.TryGetValue(kind, out var appearance);
+                        await _domains!.ApplyAppearanceAsync(logger, _owner, handle, kind, appearance, applicationId, token).ConfigureAwait(false);
+                    }
+                    else if (charaData.GlamourerData.TryGetValue(kind, out var glamourerData))
                     {
                         await _glamourer.ApplyAllAsync(logger, handle, glamourerData, applicationId, token).ConfigureAwait(false);
                     }
@@ -118,7 +156,7 @@ public sealed partial class ModApplicator
                     await _moodles.SetStatusAsync(handle.Address, charaData.MoodlesData).ConfigureAwait(false);
                     break;
 
-                case PlayerChanges.PetNames:
+                case PlayerChanges.Pet:
                     await _petNames.SetPlayerData(handle.Address, charaData.PetNamesData).ConfigureAwait(false);
                     break;
 
@@ -126,7 +164,8 @@ public sealed partial class ModApplicator
                     // Glamourer only redraws for changes that its own state diff considers redraw-worthy.
                     // A successful IPC invocation therefore cannot satisfy Snowcloak's independent redraw
                     // obligation for newly installed Penumbra file redirects such as skeleton replacements.
-                    await _penumbra.RedrawAsync(logger, handle, applicationId, token).ConfigureAwait(false);
+                    if (_commonSync) await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, token).ConfigureAwait(false);
+                    else await _penumbra.RedrawAsync(logger, handle, applicationId, token).ConfigureAwait(false);
                     break;
 
                 default:

@@ -97,7 +97,8 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
 
             if (allFiles.Exists(file => !file.IsComputed || recalculate))
             {
-                var remaining = allFiles.Where(file => !file.IsComputed || recalculate).ToList();
+                var remaining = allFiles.Where(file => !file.IsComputed || recalculate)
+                    .DistinctBy(file => file.Hash, StringComparer.OrdinalIgnoreCase).ToList();
                 TotalFiles = remaining.Count;
                 CurrentFile = 1;
                 LogComputingRemainingFiles(_logger, remaining.Count);
@@ -114,7 +115,6 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
                         CurrentFile++;
                     }
 
-                    _fileCacheManager.WriteOutFullIndex();
                 }
                 catch (OperationCanceledException ex) when (cancelToken.IsCancellationRequested)
                 {
@@ -276,6 +276,7 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
                 entry.Size = normalSize;
                 entry.CompressedSize = compressedSize.Length;
             }
+            _fileCacheManager.SaveFileCacheEntries(entries);
 
             return file.WithSizes(normalSize, compressedSize.Length);
         }

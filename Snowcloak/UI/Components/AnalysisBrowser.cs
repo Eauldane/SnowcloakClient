@@ -42,12 +42,10 @@ internal sealed class AnalysisBrowser
     private string _selectedHash = string.Empty;
     private ObjectKind _selectedObjectTab;
     private string _fileFilter = string.Empty;
-    private DateTime? _lastAnalysisTime;
 
     public void MarkDirty()
     {
         _hasUpdate = true;
-        _lastAnalysisTime = DateTime.Now;
     }
 
     public void Reset(Action? onSelectionReset = null)
@@ -662,7 +660,7 @@ internal sealed class AnalysisBrowser
             Colour.Vector4ToColour(new Vector4(SnowcloakColours.CompactBorderSubtle.X, SnowcloakColours.CompactBorderSubtle.Y, SnowcloakColours.CompactBorderSubtle.Z, 0.40f)), 1f * scale);
         ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
 
-        var lastAnalysis = _lastAnalysisTime.HasValue ? _lastAnalysisTime.Value.ToString("g", CultureInfo.InvariantCulture) : "Never";
+        var lastAnalysis = _cachedAnalysis?.AnalyzedAt?.ToLocalTime().ToString("g", CultureInfo.InvariantCulture) ?? "Never";
         ImGui.AlignTextToFramePadding();
         using (ImRaii.PushColor(ImGuiCol.Text, SnowcloakColours.CompactTextMuted))
             ImGui.TextUnformatted("Last analysis: " + lastAnalysis);

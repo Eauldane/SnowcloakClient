@@ -1,9 +1,10 @@
-﻿using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Configuration;
 using Snowcloak.Utils;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Diagnostics;
 using System.Text;
 
 namespace Snowcloak.Services;
@@ -13,10 +14,11 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
     private const string _counterSplit = "=>";
     private readonly ILogger<PerformanceCollectorService> _logger;
     private readonly SnowcloakConfigService _snowcloakConfigService;
-    public ConcurrentDictionary<string, RollingList<(TimeOnly, long)>> PerformanceCounters { get; } = new(StringComparer.Ordinal);
-    private ConcurrentDictionary<string, RollingList<(TimeOnly, long)>> AllocationCounters { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, RollingList<(DateTime, long)>> PerformanceCounters { get; } = new(StringComparer.Ordinal);
+    private ConcurrentDictionary<string, RollingList<(DateTime, long)>> AllocationCounters { get; } = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _periodicLogPruneTaskCts = new();
     private Task? _periodicLogPruneTask;
+    private readonly Lock _counterLock = new();
 
     internal bool IsEnabled => _snowcloakConfigService.Current.LogPerformance;
 
@@ -35,24 +37,19 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
 
         string cn = sender.GetType().Name + _counterSplit + counterName.BuildMessage();
 
-        if (!PerformanceCounters.TryGetValue(cn, out var list))
-        {
-            list = PerformanceCounters[cn] = new(maxEntries);
-        }
-
-        var dt = DateTime.UtcNow.Ticks;
+        var started = Stopwatch.GetTimestamp();
         try
         {
             return func.Invoke();
         }
         finally
         {
-            var elapsed = DateTime.UtcNow.Ticks - dt;
+            var elapsed = Stopwatch.GetElapsedTime(started).Ticks;
 #if DEBUG
             if (TimeSpan.FromTicks(elapsed) > TimeSpan.FromMilliseconds(10))
                 _logger.LogWarning(">10ms spike on {counterName}: {time}", cn, TimeSpan.FromTicks(elapsed));
 #endif
-            list.Add((TimeOnly.FromDateTime(DateTime.Now), elapsed));
+            AddSample(PerformanceCounters, cn, elapsed, maxEntries);
         }
     }
 
@@ -65,24 +62,19 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
 
         var cn = sender.GetType().Name + _counterSplit + counterName.BuildMessage();
 
-        if (!PerformanceCounters.TryGetValue(cn, out var list))
-        {
-            list = PerformanceCounters[cn] = new(maxEntries);
-        }
-
-        var dt = DateTime.UtcNow.Ticks;
+        var started = Stopwatch.GetTimestamp();
         try
         {
             act.Invoke();
         }
         finally
         {
-            var elapsed = DateTime.UtcNow.Ticks - dt;
+            var elapsed = Stopwatch.GetElapsedTime(started).Ticks;
 #if DEBUG
             if (TimeSpan.FromTicks(elapsed) > TimeSpan.FromMilliseconds(10))
                 _logger.LogWarning(">10ms spike on {counterName}: {time}", cn, TimeSpan.FromTicks(elapsed));
 #endif
-            list.Add(new(TimeOnly.FromDateTime(DateTime.Now), elapsed));
+            AddSample(PerformanceCounters, cn, elapsed, maxEntries);
         }
     }
 
@@ -98,12 +90,7 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
             return;
         }
 
-        if (!AllocationCounters.TryGetValue(counterName, out var list))
-        {
-            list = AllocationCounters[counterName] = new(maxEntries);
-        }
-
-        list.Add((TimeOnly.FromDateTime(DateTime.Now), allocatedBytes));
+        AddSample(AllocationCounters, counterName, allocatedBytes, maxEntries);
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -143,8 +130,9 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
             LogPerformanceCountersDisabled(_logger);
         }
 
-        var snapshots = CreateSnapshots(limitBySeconds).ToList();
-        var allocationSnapshots = CreateAllocationSnapshots(limitBySeconds).ToList();
+        var cutoff = limitBySeconds > 0 ? DateTime.UtcNow.AddSeconds(-limitBySeconds) : DateTime.MinValue;
+        var snapshots = CreateSnapshots(cutoff).ToList();
+        var allocationSnapshots = CreateAllocationSnapshots(cutoff).ToList();
         if (snapshots.Count == 0 && allocationSnapshots.Count == 0)
         {
             LogNoPerformanceCountersRecorded(_logger);
@@ -207,21 +195,14 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
 
     private void RecordCounter(string counterName, long elapsedTicks, int maxEntries = 10000)
     {
-        if (!PerformanceCounters.TryGetValue(counterName, out var list))
-        {
-            list = PerformanceCounters[counterName] = new(maxEntries);
-        }
-
-        list.Add((TimeOnly.FromDateTime(DateTime.Now), elapsedTicks));
+        AddSample(PerformanceCounters, counterName, elapsedTicks, maxEntries);
     }
 
-    private IEnumerable<PerformanceCounterSnapshot> CreateSnapshots(int limitBySeconds)
+    private IEnumerable<PerformanceCounterSnapshot> CreateSnapshots(DateTime cutoffUtc)
     {
         foreach (var entry in PerformanceCounters.OrderBy(counter => counter.Key, StringComparer.OrdinalIgnoreCase))
         {
-            var values = limitBySeconds > 0
-                ? entry.Value.Where(value => value.Item1.AddMinutes(limitBySeconds / 60.0d) >= TimeOnly.FromDateTime(DateTime.Now)).ToList()
-                : [.. entry.Value];
+            var values = entry.Value.Where(value => value.Item1 >= cutoffUtc).ToList();
             if (values.Count == 0)
             {
                 continue;
@@ -234,18 +215,16 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
                 TimeSpan.FromTicks((long)values.Average(value => value.Item2)).TotalMilliseconds,
                 TimeSpan.FromTicks(Percentile(values.Select(value => value.Item2), 0.95)).TotalMilliseconds,
                 TimeSpan.FromTicks(Percentile(values.Select(value => value.Item2), 0.99)).TotalMilliseconds,
-                values[^1].Item1.ToString("HH:mm:ss.ffff", CultureInfo.InvariantCulture),
+                values[^1].Item1.ToLocalTime().ToString("HH:mm:ss.ffff", CultureInfo.InvariantCulture),
                 values.Count);
         }
     }
 
-    private IEnumerable<AllocationCounterSnapshot> CreateAllocationSnapshots(int limitBySeconds)
+    private IEnumerable<AllocationCounterSnapshot> CreateAllocationSnapshots(DateTime cutoffUtc)
     {
         foreach (var entry in AllocationCounters.OrderBy(counter => counter.Key, StringComparer.OrdinalIgnoreCase))
         {
-            var values = limitBySeconds > 0
-                ? entry.Value.Where(value => value.Item1.AddMinutes(limitBySeconds / 60.0d) >= TimeOnly.FromDateTime(DateTime.Now)).ToList()
-                : [.. entry.Value];
+            var values = entry.Value.Where(value => value.Item1 >= cutoffUtc).ToList();
             if (values.Count == 0)
             {
                 continue;
@@ -258,7 +237,7 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
                 values.Average(value => value.Item2),
                 Percentile(values.Select(value => value.Item2), 0.95),
                 Percentile(values.Select(value => value.Item2), 0.99),
-                values[^1].Item1.ToString("HH:mm:ss.ffff", CultureInfo.InvariantCulture),
+                values[^1].Item1.ToLocalTime().ToString("HH:mm:ss.ffff", CultureInfo.InvariantCulture),
                 values.Count);
         }
     }
@@ -275,31 +254,41 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
         return ordered[index];
     }
 
+    private void AddSample(ConcurrentDictionary<string, RollingList<(DateTime, long)>> counters, string name, long value, int maxEntries)
+    {
+        lock (_counterLock)
+        {
+            if (!counters.TryGetValue(name, out var list))
+                counters[name] = list = new(maxEntries);
+            list.Add((DateTime.UtcNow, value));
+        }
+    }
+
     private async Task PeriodicLogPrune()
     {
         while (!_periodicLogPruneTaskCts.Token.IsCancellationRequested)
         {
             await Task.Delay(TimeSpan.FromMinutes(10), _periodicLogPruneTaskCts.Token).ConfigureAwait(false);
+            PruneCounters(DateTime.UtcNow.AddMinutes(-10));
+        }
+    }
 
-            foreach (var entries in PerformanceCounters.ToList())
-            {
-                try
-                {
-                    var last = entries.Value.ToList()[^1];
-                    if (last.Item1.AddMinutes(10) < TimeOnly.FromDateTime(DateTime.Now) && !PerformanceCounters.TryRemove(entries.Key, out _))
-                    {
-                        LogCouldNotRemovePerformanceCounter(_logger, entries.Key);
-                    }
-                }
-                catch (InvalidOperationException e)
-                {
-                    LogErrorRemovingPerformanceCounter(_logger, e, entries.Key);
-                }
-                catch (ArgumentOutOfRangeException e)
-                {
-                    LogErrorRemovingPerformanceCounter(_logger, e, entries.Key);
-                }
-            }
+    private void PruneCounters(DateTime cutoffUtc)
+    {
+        lock (_counterLock)
+        {
+            PruneCounters(PerformanceCounters, cutoffUtc);
+            PruneCounters(AllocationCounters, cutoffUtc);
+        }
+    }
+
+    private void PruneCounters(ConcurrentDictionary<string, RollingList<(DateTime, long)>> counters, DateTime cutoffUtc)
+    {
+        foreach (var entry in counters)
+        {
+            var list = entry.Value;
+            if ((list.Count == 0 || list[list.Count - 1].Item1 < cutoffUtc) && !counters.TryRemove(entry.Key, out _))
+                LogCouldNotRemovePerformanceCounter(_logger, entry.Key);
         }
     }
 
@@ -325,9 +314,6 @@ public sealed partial class PerformanceCollectorService : IHostedService, IDispo
 
     [LoggerMessage(EventId = 0, Level = LogLevel.Debug, Message = "Could not remove performance counter {Counter}")]
     private static partial void LogCouldNotRemovePerformanceCounter(ILogger logger, string counter);
-
-    [LoggerMessage(EventId = 1, Level = LogLevel.Warning, Message = "Error removing performance counter {Counter}")]
-    private static partial void LogErrorRemovingPerformanceCounter(ILogger logger, Exception exception, string counter);
 
     [LoggerMessage(EventId = 2, Level = LogLevel.Information, Message = "Starting PerformanceCollectorService")]
     private static partial void LogStartingPerformanceCollectorService(ILogger logger);

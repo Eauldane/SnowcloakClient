@@ -3,6 +3,8 @@ using Snowcloak.API.Dto.CharaData;
 using ElezenTools.Core.Async;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Services.CharaData.Models;
+using Snowcloak.Services.ServerConfiguration;
+using System.Collections.ObjectModel;
 using Snowcloak.Utils;
 using Snowcloak.WebAPI;
 using System.Globalization;
@@ -15,11 +17,52 @@ public sealed class OwnCharaDataStore : IDisposable
     private readonly ApiController _apiController;
     private readonly CharaDataFileHandler _fileHandler;
     private readonly MetaInfoCache _metaInfoCache;
-    private readonly Dictionary<string, CharaDataFullExtendedDto> _ownCharaData = [];
-    private readonly Dictionary<string, CharaDataExtendedUpdateDto> _updateDtos = [];
-    private readonly SingleFlightCts _createCts = new();
+    private readonly ServerRegistry _servers;
+    private readonly Dictionary<(string Server, string Owner), DraftState> _draftsByScope = [];
+    private DraftState? _activeState;
+    private long _scopeEpoch;
+    private static readonly IDictionary<string, CharaDataFullExtendedDto> EmptyData = new ReadOnlyDictionary<string, CharaDataFullExtendedDto>(new Dictionary<string, CharaDataFullExtendedDto>());
+    private Dictionary<string, CharaDataFullExtendedDto> _ownCharaData => RequireState().Entries;
+    private Dictionary<string, CharaDataExtendedUpdateDto> _updateDtos => RequireState().Edits;
+
+    private sealed class DraftState((string Server, string Owner) key)
+    {
+        public (string Server, string Owner) Key { get; } = key;
+        public Dictionary<string, CharaDataFullExtendedDto> Entries { get; } = [];
+        public Dictionary<string, CharaDataExtendedUpdateDto> Edits { get; } = [];
+        public HashSet<string> Missing { get; } = new(StringComparer.Ordinal);
+        public bool Initialized { get; set; }
+        public Cooldown CreationCooldown { get; } = new();
+        public int CreationInFlight;
+    }
+
+    private readonly record struct RequestScope(DraftState State, long Epoch, ApiController.CharaDataConnection Connection);
+
+    private DraftState? CurrentState => _activeState is { } state && Matches(state.Key) ? state : null;
+    private bool Matches((string Server, string Owner) key) => _apiController.IsConnected
+        && string.Equals(_apiController.UID, key.Owner, StringComparison.Ordinal)
+        && ServiceMatches(_servers.CurrentApiUrl, key.Server)
+        && ServiceMatches(_apiController.ConnectedServiceUri, key.Server);
+    private static bool ServiceMatches(string? service, string normalized) => service != null
+        && (service.AsSpan().TrimEnd('/').Equals(normalized.AsSpan(), StringComparison.Ordinal)
+            || ServiceAddress.Equivalent(service, normalized));
+    private DraftState RequireState() => CurrentState ?? throw new InvalidOperationException("Character data is not connected to its owner.");
+    private RequestScope CaptureScope()
+    {
+        var epoch = Volatile.Read(ref _scopeEpoch);
+        var state = RequireState();
+        var connection = _apiController.BindCharaDataConnection(state.Key.Server, state.Key.Owner);
+        if (epoch != Volatile.Read(ref _scopeEpoch)) throw new OperationCanceledException("Character-data owner changed.");
+        return new(state, epoch, connection);
+    }
+    private bool IsCurrent(RequestScope request) => request.Epoch == Volatile.Read(ref _scopeEpoch)
+        && ReferenceEquals(request.State, CurrentState) && request.Connection.IsCurrent;
+    private void EnsureCurrent(RequestScope request)
+    {
+        if (!IsCurrent(request)) throw new OperationCanceledException("Character-data owner changed.");
+    }
     private readonly SingleFlightCts _uploadCts = new();
-    private Task? _charaDataCreateTimeoutTask;
+    private long _refreshGeneration;
 
 #if !DEBUG
     private static readonly TimeSpan CooldownDuration = TimeSpan.FromMinutes(1);
@@ -28,16 +71,23 @@ public sealed class OwnCharaDataStore : IDisposable
 #endif
 
     public OwnCharaDataStore(ILogger<OwnCharaDataStore> logger, ApiController apiController,
-        CharaDataFileHandler fileHandler, MetaInfoCache metaInfoCache)
+        CharaDataFileHandler fileHandler, MetaInfoCache metaInfoCache, ServerRegistry servers)
     {
         _logger = logger;
         _apiController = apiController;
         _fileHandler = fileHandler;
         _metaInfoCache = metaInfoCache;
+        _servers = servers;
     }
 
-    public IDictionary<string, CharaDataFullExtendedDto> OwnCharaData => _ownCharaData;
-    public bool Initialized { get; private set; }
+    public IDictionary<string, CharaDataFullExtendedDto> OwnCharaData => CurrentState?.Entries ?? EmptyData;
+    public bool Initialized => CurrentState?.Initialized ?? false;
+    public bool IsConnected => CurrentState != null;
+    public int ServerEntryCount => CurrentState is { } state ? state.Entries.Count - state.Missing.Count : 0;
+    public bool CreationOnCooldown => CurrentState?.CreationCooldown.IsActive == true;
+    public bool CanCreateEntry => CurrentState is { Initialized: true } state && !DataCreation.IsRunning
+        && Volatile.Read(ref state.CreationInFlight) == 0 && !state.CreationCooldown.IsActive
+        && state.Entries.Count - state.Missing.Count < MaxCreatableCharaData;
     public int MaxCreatableCharaData { get; set; }
     public AsyncOp<List<CharaDataFullExtendedDto>> Download { get; } = new();
     public Cooldown Cooldown { get; } = new();
@@ -46,80 +96,145 @@ public sealed class OwnCharaDataStore : IDisposable
     public AsyncOp<(string Output, bool Success)> Upload { get; } = new();
     public ValueProgress<string>? UploadProgress { get; private set; }
 
-    public void Reset()
+    public Task<bool> Connect(CancellationToken token)
     {
-        _ownCharaData.Clear();
-        _updateDtos.Clear();
-        Initialized = false;
+        var key = (Server: ServiceAddress.Normalize(_apiController.ConnectedServiceUri ?? _servers.CurrentApiUrl), Owner: _apiController.UID);
+        return Service.RunOnFrameworkAsync(() =>
+        {
+            if (token.IsCancellationRequested || !Matches(key)) return false;
+            Disconnect();
+            if (!_draftsByScope.TryGetValue(key, out var state))
+                _draftsByScope[key] = state = new DraftState(key);
+            state.Initialized = false;
+            _activeState = state;
+            return true;
+        });
     }
 
-    public CharaDataExtendedUpdateDto? GetUpdateDto(string id) => _updateDtos.TryGetValue(id, out var dto) ? dto : null;
+    public void Disconnect()
+    {
+        _activeState = null;
+        Interlocked.Increment(ref _scopeEpoch);
+        Interlocked.Increment(ref _refreshGeneration);
+        CancelOperations();
+        Download.Reset();
+        DataCreation.Reset();
+        CharaUpdate.Reset();
+        Upload.Reset();
+        Cooldown.Clear();
+        UploadProgress = null;
+    }
+
+    public CharaDataExtendedUpdateDto? GetUpdateDto(string id) => CurrentState?.Edits.GetValueOrDefault(id);
 
     public void CancelUpload() => _uploadCts.Cancel();
 
+    public bool IsMissingDraft(string id) => CurrentState?.Missing.Contains(id) == true;
+
+    public void DiscardMissingDraft(string id)
+    {
+        var state = CurrentState;
+        if (state?.Missing.Remove(id) != true) return;
+        state.Entries.Remove(id);
+        state.Edits.Remove(id);
+    }
+
     public async Task GetAllData(CancellationToken cancelToken)
     {
-        var result = await Download.Run(async () =>
+        if (cancelToken.IsCancellationRequested) return;
+        var request = CaptureScope();
+        var generation = Interlocked.Increment(ref _refreshGeneration);
+        List<CharaDataFullExtendedDto> result;
+        try
         {
-            var data = await _apiController.CharaDataGetOwn().ConfigureAwait(false);
-            return data.OrderBy(u => u.CreatedDate).Select(k => new CharaDataFullExtendedDto(k)).ToList();
-        }).ConfigureAwait(false);
-
-        Initialized = true;
-
-        foreach (var key in _ownCharaData.Keys.ToList())
-        {
-            _metaInfoCache.Remove(key);
+            result = await Download.Run(async () =>
+            {
+                EnsureCurrent(request);
+                var data = await request.Connection.GetOwn().ConfigureAwait(false);
+                return data.OrderBy(u => u.CreatedDate).Select(k => new CharaDataFullExtendedDto(k)).ToList();
+            }).ConfigureAwait(false);
         }
-        _ownCharaData.Clear();
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not refresh own character data");
+            return;
+        }
+
+        await Service.RunOnFrameworkAsync(() =>
+        {
+            if (!IsCurrent(request) || generation != Volatile.Read(ref _refreshGeneration) || cancelToken.IsCancellationRequested) return;
+            request.State.Initialized = true;
+            request.State.Missing.Clear();
+            foreach (var existing in request.State.Entries.Values.ToList())
+            {
+                _metaInfoCache.Remove(existing.FullId);
+                if (result.Exists(item => string.Equals(item.Id, existing.Id, StringComparison.Ordinal))) continue;
+                if (request.State.Edits.TryGetValue(existing.Id, out var draft) && draft.HasChanges)
+                    request.State.Missing.Add(existing.Id);
+                else
+                {
+                    request.State.Entries.Remove(existing.Id);
+                    request.State.Edits.Remove(existing.Id);
+                }
+            }
+            foreach (var item in result)
+            {
+                request.State.Entries[item.Id] = item;
+                if (!request.State.Edits.TryGetValue(item.Id, out var draft) || !draft.HasChanges)
+                    request.State.Edits[item.Id] = new(item);
+            }
+            if (result.Count != 0) Cooldown.Trigger(CooldownDuration);
+            _metaInfoCache.Distribute();
+        }).ConfigureAwait(false);
 
         foreach (var item in result)
         {
-            await AddOrUpdateDto(item).ConfigureAwait(false);
-        }
-
-        foreach (var id in _updateDtos.Keys.Where(r => !result.Exists(res => string.Equals(res.Id, r, StringComparison.Ordinal))).ToList())
-        {
-            _updateDtos.Remove(id);
-        }
-
-        if (result.Count != 0)
-        {
-            Cooldown.Trigger(CooldownDuration);
+            if (!IsCurrent(request) || generation != Volatile.Read(ref _refreshGeneration) || cancelToken.IsCancellationRequested) return;
+            await _metaInfoCache.CacheOwn(item, () => IsCurrent(request) && generation == Volatile.Read(ref _refreshGeneration) && !cancelToken.IsCancellationRequested).ConfigureAwait(false);
         }
     }
 
     public void CreateCharaDataEntry(CancellationToken cancelToken)
     {
+        if (cancelToken.IsCancellationRequested || !CanCreateEntry) return;
+        var request = CaptureScope();
+        if (Interlocked.CompareExchange(ref request.State.CreationInFlight, 1, 0) != 0) return;
         _ = DataCreation.Run(async () =>
         {
-            var result = await _apiController.CharaDataCreate().ConfigureAwait(false);
-            _charaDataCreateTimeoutTask = Task.Run(async () =>
+            try
             {
-                using var scope = _createCts.Begin();
-                using var ct = CancellationTokenSource.CreateLinkedTokenSource(scope.Token, cancelToken);
-                await Task.Delay(TimeSpan.FromSeconds(10), ct.Token).ConfigureAwait(false);
-                DataCreation.Reset();
-            });
-
-            if (result == null)
-                return ("Failed to create character data, see log for more information", false);
-
-            await AddOrUpdateDto(result).ConfigureAwait(false);
-
-            return ("Created Character Data", true);
+                EnsureCurrent(request);
+                var result = await request.Connection.Create().ConfigureAwait(false);
+                EnsureCurrent(request);
+                if (result == null)
+                    return ("Failed to create character data, see log for more information", false);
+                await AddOrUpdateDto(result, request).ConfigureAwait(false);
+                await Service.RunOnFrameworkAsync(() =>
+                {
+                    EnsureCurrent(request);
+                    request.State.CreationCooldown.Trigger(TimeSpan.FromSeconds(10));
+                }).ConfigureAwait(false);
+                return ("Created Character Data", true);
+            }
+            finally { Interlocked.Exchange(ref request.State.CreationInFlight, 0); }
         });
     }
 
     public async Task DeleteCharaData(CharaDataFullExtendedDto dto)
     {
-        var ret = await _apiController.CharaDataDelete(dto.Id).ConfigureAwait(false);
-        if (ret)
+        var request = CaptureScope();
+        if (!request.State.Entries.TryGetValue(dto.Id, out var existing) || !ReferenceEquals(existing, dto)) return;
+        var accepted = await request.Connection.Delete(dto.Id).ConfigureAwait(false);
+        await Service.RunOnFrameworkAsync(() =>
         {
-            _ownCharaData.Remove(dto.Id);
+            if (!accepted || !IsCurrent(request)) return;
+            Interlocked.Increment(ref _refreshGeneration);
+            request.State.Entries.Remove(dto.Id);
+            request.State.Edits.Remove(dto.Id);
+            request.State.Missing.Remove(dto.Id);
             _metaInfoCache.Remove(dto.FullId);
-        }
-        _metaInfoCache.Distribute();
+            _metaInfoCache.Distribute();
+        }).ConfigureAwait(false);
     }
 
     public void SetAppearanceData(string dtoId)
@@ -130,26 +245,33 @@ public sealed class OwnCharaDataStore : IDisposable
         var hasUpdateDto = _updateDtos.TryGetValue(dtoId, out var updateDto);
         if (!hasUpdateDto || updateDto == null) return;
 
-        _ = Task.Run(async () => await _fileHandler.UpdateCharaDataAsync(updateDto).ConfigureAwait(false));
+        var request = CaptureScope();
+        _ = Task.Run(async () =>
+        {
+            if (IsCurrent(request))
+                await _fileHandler.UpdateCharaDataAsync(updateDto, () => IsCurrent(request)).ConfigureAwait(false);
+        });
     }
 
     public void UploadAllCharaData()
     {
+        var request = CaptureScope();
+        var drafts = request.State.Edits.Values.Where(u => u.HasChanges && !request.State.Missing.Contains(u.Id)).ToArray();
         _ = Task.Run(async () =>
         {
-            foreach (var updateDto in _updateDtos.Values.Where(u => u.HasChanges))
+            foreach (var draft in drafts)
             {
-                await CharaUpdate.Run(() => CharaUpdateAsync(updateDto)).ConfigureAwait(false);
+                if (!IsCurrent(request)) return;
+                await CharaUpdate.Run(() => CharaUpdateAsync(draft, request)).ConfigureAwait(false);
             }
         });
     }
 
     public void UploadCharaData(string id)
     {
-        var hasUpdateDto = _updateDtos.TryGetValue(id, out var updateDto);
-        if (!hasUpdateDto || updateDto == null) return;
-
-        _ = CharaUpdate.Run(() => CharaUpdateAsync(updateDto));
+        var request = CaptureScope();
+        if (request.State.Missing.Contains(id) || !request.State.Edits.TryGetValue(id, out var draft)) return;
+        _ = CharaUpdate.Run(() => CharaUpdateAsync(draft, request));
     }
 
     public void UploadMissingFiles(string id)
@@ -157,7 +279,8 @@ public sealed class OwnCharaDataStore : IDisposable
         var hasDto = _ownCharaData.TryGetValue(id, out var dto);
         if (!hasDto || dto == null) return;
 
-        _ = Upload.Run(() => RestoreThenUpload(dto));
+        var request = CaptureScope();
+        _ = Upload.Run(() => RestoreThenUpload(dto, request));
     }
 
     public async Task<(string Result, bool Success)> UploadFiles(List<GamePathEntry> missingFileList, Func<Task>? postUpload = null)
@@ -190,17 +313,15 @@ public sealed class OwnCharaDataStore : IDisposable
         }
     }
 
-    private async Task<(string Output, bool Success)> RestoreThenUpload(CharaDataFullExtendedDto dto)
+    private async Task<(string Output, bool Success)> RestoreThenUpload(CharaDataFullExtendedDto dto, RequestScope request)
     {
-        var newDto = await _apiController.CharaDataAttemptRestore(dto.Id).ConfigureAwait(false);
-        if (newDto == null)
-        {
-            _ownCharaData.Remove(dto.Id);
-            _metaInfoCache.Remove(dto.FullId);
-            return ("No such DTO found", false);
-        }
+        EnsureCurrent(request);
+        var newDto = await request.Connection.Restore(dto.Id).ConfigureAwait(false);
+        EnsureCurrent(request);
+        if (newDto == null) return ("Could not restore character data. Retry to check it again.", false);
 
-        await AddOrUpdateDto(newDto).ConfigureAwait(false);
+        await AddOrUpdateDto(newDto, request).ConfigureAwait(false);
+        EnsureCurrent(request);
         _ = _ownCharaData.TryGetValue(dto.Id, out var extendedDto);
 
         if (!extendedDto!.HasMissingFiles)
@@ -211,7 +332,8 @@ public sealed class OwnCharaDataStore : IDisposable
         var missingFileList = extendedDto!.MissingFiles.ToList();
         var result = await UploadFiles(missingFileList, async () =>
         {
-            var newFilePaths = dto.FileGamePaths;
+            EnsureCurrent(request);
+            var newFilePaths = dto.FileGamePaths.ToList();
             foreach (var missing in missingFileList)
             {
                 newFilePaths.Add(missing);
@@ -220,58 +342,80 @@ public sealed class OwnCharaDataStore : IDisposable
             {
                 FileGamePaths = newFilePaths
             };
-            var res = await _apiController.CharaDataUpdate(updateDto).ConfigureAwait(false);
-            await AddOrUpdateDto(res).ConfigureAwait(false);
+            var res = await request.Connection.Update(updateDto).ConfigureAwait(false);
+            await AddOrUpdateDto(res, request).ConfigureAwait(false);
         }).ConfigureAwait(false);
 
         return result;
     }
 
-    private async Task CharaUpdateAsync(CharaDataExtendedUpdateDto updateDto)
+    private async Task CharaUpdateAsync(CharaDataExtendedUpdateDto editor, RequestScope request)
     {
-        _logger.LogDebug("Uploading Chara Data to Server");
-        var baseUpdateDto = updateDto.BaseDto;
-        if (baseUpdateDto.FileGamePaths != null)
+        var submission = await Service.RunOnFrameworkAsync(() =>
         {
-            var result = await Upload.Run(() => UploadFiles(baseUpdateDto.FileGamePaths)).ConfigureAwait(false);
-            if (!result.Success)
+            EnsureCurrent(request);
+            if (!request.State.Edits.TryGetValue(editor.Id, out var current) || !ReferenceEquals(editor, current)
+                || request.State.Missing.Contains(editor.Id)) throw new OperationCanceledException("Character-data draft changed.");
+            return (Patch: editor.BaseDto, Draft: editor.CaptureDraft());
+        }).ConfigureAwait(false);
+        if (submission.Patch.FileGamePaths != null)
+        {
+            var uploaded = await Upload.Run(() =>
             {
-                return;
-            }
+                EnsureCurrent(request);
+                return UploadFiles(submission.Patch.FileGamePaths);
+            }).ConfigureAwait(false);
+            if (!uploaded.Success) throw new InvalidOperationException(uploaded.Output);
         }
-
-        _logger.LogDebug("Pushing update dto to server: {data}", baseUpdateDto);
-
-        var res = await _apiController.CharaDataUpdate(baseUpdateDto).ConfigureAwait(false);
-        await AddOrUpdateDto(res).ConfigureAwait(false);
+        EnsureCurrent(request);
+        var saved = await request.Connection.Update(submission.Patch).ConfigureAwait(false);
+        EnsureCurrent(request);
+        if (saved == null || !string.Equals(saved.Id, editor.Id, StringComparison.Ordinal))
+            throw new InvalidOperationException("Character-data save was not confirmed.");
+        await AddOrUpdateDto(saved, request, editor, submission.Draft).ConfigureAwait(false);
     }
 
-    private async Task AddOrUpdateDto(CharaDataFullDto? dto)
+    private async Task AddOrUpdateDto(CharaDataFullDto? dto, RequestScope request,
+        CharaDataExtendedUpdateDto? submittedEditor = null, CharaDataUpdateDto? submittedDraft = null)
     {
         if (dto == null) return;
-
-        _ownCharaData[dto.Id] = new(dto);
-        _updateDtos[dto.Id] = new(new(dto.Id), _ownCharaData[dto.Id]);
-
-        await _metaInfoCache.CacheOwn(_ownCharaData[dto.Id]).ConfigureAwait(false);
+        CharaDataFullExtendedDto? accepted = null;
+        await Service.RunOnFrameworkAsync(() =>
+        {
+            if (!IsCurrent(request)) return;
+            if (submittedEditor != null && (request.State.Missing.Contains(dto.Id)
+                || !request.State.Edits.TryGetValue(dto.Id, out var existingEditor) || !ReferenceEquals(existingEditor, submittedEditor))) return;
+            if (!string.Equals(dto.Uploader.UID, request.State.Key.Owner, StringComparison.Ordinal))
+                throw new InvalidDataException("Character data belongs to another owner.");
+            Interlocked.Increment(ref _refreshGeneration);
+            request.State.Missing.Remove(dto.Id);
+            accepted = new(dto);
+            request.State.Entries[dto.Id] = accepted;
+            if (submittedEditor != null && submittedDraft != null
+                && request.State.Edits.TryGetValue(dto.Id, out var current) && ReferenceEquals(current, submittedEditor))
+                submittedEditor.Acknowledge(dto, submittedDraft);
+            else if (!request.State.Edits.TryGetValue(dto.Id, out var draft) || !draft.HasChanges)
+                request.State.Edits[dto.Id] = new(dto);
+        }).ConfigureAwait(false);
+        if (accepted != null)
+            await _metaInfoCache.CacheOwn(accepted, () => IsCurrent(request)).ConfigureAwait(false);
     }
 
     public void CancelOperations()
     {
-        _createCts.Cancel();
         _uploadCts.Cancel();
     }
 
     public IEnumerable<Task> GetKnownTasks()
     {
-        Task?[] tasks = [Download.Task, DataCreation.Task, CharaUpdate.Task, Upload.Task, _charaDataCreateTimeoutTask];
+        Task?[] tasks = [Download.Task, DataCreation.Task, CharaUpdate.Task, Upload.Task];
         return tasks.Where(task => task is { IsCompleted: false }).Cast<Task>();
     }
 
     public void Dispose()
     {
-        CancelOperations();
-        _createCts.Dispose();
+        Disconnect();
+        _draftsByScope.Clear();
         _uploadCts.Dispose();
     }
 }

@@ -30,7 +30,7 @@ public sealed partial class DirectFileDownloadTransport : IFileDownloadTransport
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (_negativeCache.TryGet(request.Hash, out var cached))
+        if (_negativeCache.TryGet(request.ServiceScope, request.Hash, out var cached))
         {
             throw new FileDownloadUnavailableException(cached);
         }
@@ -38,7 +38,7 @@ public sealed partial class DirectFileDownloadTransport : IFileDownloadTransport
         if (request.Purpose == FileDownloadPurpose.OptionalPrefetch
             && !_orchestrator.TryReserveOptionalPrefetch(request.ExpectedBytes))
         {
-            throw new FileDownloadUnavailableException(_negativeCache.Record(request.Hash,
+            throw new FileDownloadUnavailableException(_negativeCache.Record(request.ServiceScope, request.Hash,
                 FileDownloadNegativeReason.PrefetchBudgetExceeded, TimeSpan.FromMinutes(5),
                 "Optional file prefetch is paused because its byte budget has been reached."));
         }
@@ -53,13 +53,13 @@ public sealed partial class DirectFileDownloadTransport : IFileDownloadTransport
             }
             catch (HttpRequestException ex)
             {
-                throw new FileDownloadUnavailableException(_negativeCache.Record(request.Hash,
+                throw new FileDownloadUnavailableException(_negativeCache.Record(request.ServiceScope, request.Hash,
                     FileDownloadNegativeReason.TemporarilyUnavailable, TransientLifetime,
                     "The file service could not be reached. Snowcloak will retry shortly."), ex);
             }
             catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
             {
-                throw new FileDownloadUnavailableException(_negativeCache.Record(request.Hash,
+                throw new FileDownloadUnavailableException(_negativeCache.Record(request.ServiceScope, request.Hash,
                     FileDownloadNegativeReason.TemporarilyUnavailable, TransientLifetime,
                     "The file service did not respond in time. Snowcloak will retry shortly."), ex);
             }
@@ -75,7 +75,7 @@ public sealed partial class DirectFileDownloadTransport : IFileDownloadTransport
         if (response.StatusCode == HttpStatusCode.Forbidden)
         {
             response.Dispose();
-            throw new FileDownloadUnavailableException(_negativeCache.Record(request.Hash,
+            throw new FileDownloadUnavailableException(_negativeCache.Record(request.ServiceScope, request.Hash,
                 FileDownloadNegativeReason.Forbidden, TimeSpan.FromMinutes(5),
                 "The requested file is blocked from transfer."));
         }
@@ -83,7 +83,7 @@ public sealed partial class DirectFileDownloadTransport : IFileDownloadTransport
         if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
         {
             response.Dispose();
-            throw new FileDownloadUnavailableException(_negativeCache.Record(request.Hash,
+            throw new FileDownloadUnavailableException(_negativeCache.Record(request.ServiceScope, request.Hash,
                 FileDownloadNegativeReason.Missing, MissingLifetime,
                 "The requested file is not available on the server. Snowcloak will check again later."));
         }
@@ -93,13 +93,13 @@ public sealed partial class DirectFileDownloadTransport : IFileDownloadTransport
         {
             var retryAfter = GetRetryAfter(response, TransientLifetime);
             response.Dispose();
-            throw new FileDownloadUnavailableException(_negativeCache.Record(request.Hash,
+            throw new FileDownloadUnavailableException(_negativeCache.Record(request.ServiceScope, request.Hash,
                 FileDownloadNegativeReason.TemporarilyUnavailable, retryAfter,
                 $"The file service is temporarily unavailable. Snowcloak will retry after {FormatDelay(retryAfter)}."));
         }
 
         response.EnsureSuccessStatusCode();
-        _negativeCache.Clear(request.Hash);
+        _negativeCache.Clear(request.ServiceScope, request.Hash);
         onPhase?.Invoke(DownloadStatus.Downloading);
         var reportedTotal = TryGetReportedDownloadSize(response, out var totalBytes) ? totalBytes : (long?)null;
         var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);

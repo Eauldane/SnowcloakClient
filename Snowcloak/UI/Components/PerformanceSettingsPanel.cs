@@ -47,6 +47,11 @@ public sealed class PerformanceSettingsPanel
     private int _selectedEntry = -1;
     private string _uidToAddForIgnoreBlacklist = string.Empty;
     private int _selectedEntryBlacklist = -1;
+    private long _nextStatisticsRefreshTick;
+    private StatisticsSummary _statistics;
+
+    private readonly record struct StatisticsSummary(int VisiblePlayers, long VisibleVram, long VisibleTriangles,
+        int CachedFiles, long RawBytes, int KnownTransferFiles, long TransferBytes, long TransferSavings);
 
     public PerformanceSettingsPanel(
         BlockListStore blockListStore,
@@ -121,9 +126,8 @@ public sealed class PerformanceSettingsPanel
     private void DrawPerformanceGeneral(ref bool recalculatePerformance)
     {
         ElezenImgui.WrappedText("These settings control how Snowcloak manages data application, and allows you to prevent overly-heavy modsets from loading.");
-        ImGui.Separator();
 
-        _fontService.BigText("Global Configuration");
+        _fontService.SettingsHeading("Global Configuration");
 
         var allowSyncInPvP = _configService.Current.AllowSyncInPvP;
         if (ImGui.Checkbox("Allow syncing during PvP", ref allowSyncInPvP))
@@ -203,7 +207,7 @@ public sealed class PerformanceSettingsPanel
 
     private void DrawPerformanceCrowdControl(ref bool recalculatePerformance)
     {
-        _fontService.BigText("Crowd Control");
+        _fontService.SettingsHeading("Crowd Control");
         var crowdPrioritySnapshot = _playerPerformanceService.GetCrowdPrioritySnapshot();
         ImGui.TextUnformatted("Visible syncshell members in range:");
         ImGui.SameLine();
@@ -273,7 +277,7 @@ public sealed class PerformanceSettingsPanel
 
     private void DrawPerformanceAutoBlock(ref bool recalculatePerformance)
     {
-        _fontService.BigText("Global Auto-Block Thresholds");
+        _fontService.SettingsHeading("Global Auto-Block Thresholds");
         var autoPause = _playerPerformanceConfigService.Current.AutoPausePlayersExceedingThresholds;
         if (ImGui.Checkbox("Automatically block players exceeding thresholds", ref autoPause))
         {
@@ -333,7 +337,7 @@ public sealed class PerformanceSettingsPanel
 
     private void DrawModNullificationSettings()
     {
-        _fontService.BigText("Mod Nullification [EXPERIMENTAL]");
+        _fontService.SettingsHeading("Mod Nullification [EXPERIMENTAL]");
         ElezenImgui.WrappedText("These options allow you to selectively nullify certain potentially annoying aspects without outright pausing a user.");
 
         var settingsChanged = false;
@@ -423,32 +427,40 @@ public sealed class PerformanceSettingsPanel
     private void DrawPerformanceStatistics()
     {
         var snapshot = _usageStatisticsService.GetSnapshot();
-        var visiblePairs = _pairManager.GetOnlineUserPairs().Where(pair => pair.IsVisible).ToList();
-        var currentVisibleVram = visiblePairs.Sum(GetDisplayVramBytes);
-        var currentVisibleTriangles = visiblePairs.Sum(GetDisplayTriangleCount);
-        var cacheEntries = _fileCacheManager.GetAllFileCaches().Where(entry => entry.IsCacheEntry).ToList();
-        var cacheRawBytes = cacheEntries.Sum(entry => PositiveMetric(entry.Size));
-        var cacheCompressedBytes = cacheEntries.Sum(entry => PositiveMetric(entry.CompressedSize));
-        var compressionSavings = Math.Max(0, cacheRawBytes - cacheCompressedBytes);
+        var now = Environment.TickCount64;
+        if (now >= _nextStatisticsRefreshTick)
+        {
+            var visiblePairs = _pairManager.GetOnlineUserPairs().Where(pair => pair.IsVisible).ToList();
+            var cacheEntries = _fileCacheManager.GetAllFileCaches().Where(entry => entry.IsCacheEntry).ToList();
+            var knownTransfers = cacheEntries.Where(entry => entry.Size is >= 0 && entry.CompressedSize is >= 0).ToList();
+            var transferBytes = knownTransfers.Sum(entry => entry.CompressedSize!.Value);
+            _statistics = new StatisticsSummary(visiblePairs.Count, visiblePairs.Sum(GetDisplayVramBytes),
+                visiblePairs.Sum(GetDisplayTriangleCount), cacheEntries.Count,
+                cacheEntries.Sum(entry => PositiveMetric(entry.Size)), knownTransfers.Count, transferBytes,
+                Math.Max(0, knownTransfers.Sum(entry => entry.Size!.Value) - transferBytes));
+            _nextStatisticsRefreshTick = now + 1000;
+        }
 
-        _fontService.BigText("Usage Statistics");
+        _fontService.SettingsHeading("Usage Statistics");
         DrawUsageStatisticsTable(snapshot);
 
         ImGui.Spacing();
-        _fontService.BigText("Current Load");
+        _fontService.SettingsHeading("Current Load");
         if (ImGui.BeginTable("CurrentPerformanceStatistics", 2, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV))
         {
             ImGui.TableSetupColumn("Metric", ImGuiTableColumnFlags.WidthStretch, 0.45f);
             ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch, 0.55f);
             ImGui.TableHeadersRow();
 
-            DrawStatisticRow("Visible synced players", visiblePairs.Count.ToString(CultureInfo.InvariantCulture));
-            DrawStatisticRow("Visible VRAM", FormatGiB(currentVisibleVram));
-            DrawStatisticRow("Visible triangles", SyncshellBudgetService.FormatTriangles(currentVisibleTriangles));
-            DrawStatisticRow("Cached files", cacheEntries.Count.ToString(CultureInfo.InvariantCulture));
-            DrawStatisticRow("Cache disk usage", FormatGiB(cacheRawBytes));
-            DrawStatisticRow("Stored compressed size", FormatGiB(cacheCompressedBytes));
-            DrawStatisticRow("Compression saving", FormatGiB(compressionSavings));
+            DrawStatisticRow("Visible synced players", _statistics.VisiblePlayers.ToString(CultureInfo.InvariantCulture));
+            DrawStatisticRow("Visible VRAM", FormatGiB(_statistics.VisibleVram));
+            DrawStatisticRow("Visible triangles", SyncshellBudgetService.FormatTriangles(_statistics.VisibleTriangles));
+            DrawStatisticRow("Cached files", _statistics.CachedFiles.ToString(CultureInfo.InvariantCulture));
+            DrawStatisticRow("Cached raw data", FormatGiB(_statistics.RawBytes));
+            var diskBytes = _cacheMonitor.FileCacheSize;
+            DrawStatisticRow("Cache disk usage", diskBytes < 0 ? "Calculating..." : FormatGiB(diskBytes));
+            DrawStatisticRow($"Known transfer size ({_statistics.KnownTransferFiles}/{_statistics.CachedFiles} files)", FormatGiB(_statistics.TransferBytes));
+            DrawStatisticRow("Transfer compression saving", FormatGiB(_statistics.TransferSavings));
 
             ImGui.EndTable();
         }
@@ -545,7 +557,7 @@ public sealed class PerformanceSettingsPanel
 
     private void DrawWhitelist(ref bool recalculatePerformance, ref string? recalculatePerformanceUID)
     {
-        _fontService.BigText("Whitelisted UIDs");
+        _fontService.SettingsHeading("Whitelisted UIDs");
         var ignoreDirectPairs = _playerPerformanceConfigService.Current.IgnoreDirectPairs;
         if (ImGui.Checkbox("Whitelist all individual pairs", ref ignoreDirectPairs))
         {
@@ -627,7 +639,7 @@ public sealed class PerformanceSettingsPanel
 
     private void DrawBlacklist(ref bool recalculatePerformance, ref string? recalculatePerformanceUID)
     {
-        _fontService.BigText("Blacklisted UIDs");
+        _fontService.SettingsHeading("Blacklisted UIDs");
         ElezenImgui.WrappedText("The entries in the list below will never have their characters displayed.");
 
         ImGui.SetNextItemWidth(200 * ImGuiHelpers.GlobalScale);

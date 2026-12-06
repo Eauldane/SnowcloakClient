@@ -41,6 +41,7 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
         [TemporaryAppearanceSourceKind.Alliance] = new(),
     };
     private TemporaryAppearanceDescriptor? _descriptor;
+    private long _renewDescriptorAtUnixMs;
     private int _networkInFlight;
     private int _snapshotRefreshPending;
     private ulong _viewRevision;
@@ -146,6 +147,7 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
     private void ResetForConnection(TemporaryAppearanceDescriptor? descriptor)
     {
         _descriptor = descriptor;
+        Interlocked.Exchange(ref _renewDescriptorAtUnixMs, NextDescriptorRenewal());
         _viewRevision = 0;
         _peerConsentSequence = 0;
         Interlocked.Exchange(ref _snapshotRefreshPending, 0);
@@ -168,6 +170,9 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
         {
             var descriptor = _descriptor;
             var automaticallySuspended = IsAutomaticallySuspended;
+            if (descriptor != null) ExpireLocalLeases();
+            var renewalDue = descriptor != null && _api.SupportsTemporaryAppearance
+                && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= Volatile.Read(ref _renewDescriptorAtUnixMs);
             if (!_config.Current.EnableTemporaryPartyAllianceAppearance || descriptor == null
                 || !_api.SupportsTemporaryAppearance || automaticallySuspended)
             {
@@ -178,9 +183,14 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
                         : "DisableTemporaryAppearance";
                     SuspendAllSources(TemporaryAppearanceOperation.Disable, operationName);
                 }
+                if (renewalDue) QueueNetworkOperation(RenewDescriptorAsync, nameof(RenewDescriptorAsync));
                 return;
             }
-            ExpireLocalLeases();
+            if (renewalDue)
+            {
+                QueueNetworkOperation(RenewDescriptorAsync, nameof(RenewDescriptorAsync));
+                return;
+            }
             if (!_rosterReader.TryCapture(out var capture))
             {
                 SuspendAllSources(TemporaryAppearanceOperation.Reset, "ResetTemporaryAppearance");
@@ -206,6 +216,32 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to capture the temporary party/alliance roster");
+        }
+    }
+
+    private static long NextDescriptorRenewal()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var midnight = new DateTimeOffset(now.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
+        return (now.AddHours(1) < midnight ? now.AddHours(1) : midnight).ToUnixTimeMilliseconds();
+    }
+
+    private async Task RenewDescriptorAsync()
+    {
+        var previous = _descriptor;
+        try
+        {
+            var renewed = await _api.TemporaryAppearanceRenew().ConfigureAwait(false);
+            if (!ReferenceEquals(previous, _descriptor)) return;
+            _descriptor = renewed;
+            Interlocked.Exchange(ref _renewDescriptorAtUnixMs, NextDescriptorRenewal());
+            if (previous != null && !previous.ServerEpoch.AsSpan().SequenceEqual(renewed.ServerEpoch))
+                foreach (var state in _sources.Values) { state.AcceptedRoster = string.Empty; state.RefreshAtUtc = DateTimeOffset.MinValue; }
+        }
+        catch
+        {
+            if (ReferenceEquals(previous, _descriptor)) Interlocked.Exchange(ref _renewDescriptorAtUnixMs, DateTimeOffset.UtcNow.Add(MinimumRetryDelay).ToUnixTimeMilliseconds());
+            throw;
         }
     }
 

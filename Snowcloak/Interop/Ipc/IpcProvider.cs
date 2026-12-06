@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using Microsoft.Extensions.Hosting;
@@ -72,9 +72,16 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
 
     private async Task<bool> LoadMcdfAsync(string path, IGameObject target)
     {
-        await ApplyFileAsync(path, target).ConfigureAwait(false);
-
-        return true;
+        try
+        {
+            await ApplyFileAsync(path, target).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "MCDF application failed");
+            return false;
+        }
     }
 
     private bool LoadMcdf(string path, IGameObject target)
@@ -86,9 +93,8 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
 
     private async Task ApplyFileAsync(string path, IGameObject target)
     {
-        _charaDataManager.LoadMcdf(path);
-        await (_charaDataManager.LoadedMcdfHeader ?? Task.CompletedTask).ConfigureAwait(false);
-        _charaDataManager.McdfApplyToTarget(target.Name.TextValue);
+        var selected = await ElezenTools.Services.Service.RunOnFrameworkAsync(() => (Name: target.Name.TextValue, target.Address)).ConfigureAwait(false);
+        await _charaDataManager.ApplyMcdfFileAsync(path, selected.Name, selected.Address).ConfigureAwait(false);
     }
 
     private List<nint> GetHandledAddresses()

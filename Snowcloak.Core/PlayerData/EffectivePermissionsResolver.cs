@@ -6,7 +6,7 @@ public static class EffectivePermissionsResolver
 {
     public static EffectivePermissions Resolve(DirectPermissions? direct, IReadOnlyCollection<GroupPermissionView> groups)
     {
-        bool hasDirect = direct.HasValue;
+        bool hasDirect = direct.HasValue && direct.Value.Other.IsPaired();
         var d = direct.GetValueOrDefault();
 
         bool paused = IsPausedCore(hasDirect, d, groups);

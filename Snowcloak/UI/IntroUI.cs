@@ -90,11 +90,7 @@ public partial class IntroUi : WindowMediatorSubscriberBase, IStaticWindow
         SizeCondition = ImGuiCond.FirstUseEver;
 
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = false);
-        Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) =>
-        {
-            _configService.Current.UseCompactor = !dalamudUtilService.IsWine;
-            IsOpen = true;
-        });
+        Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = true);
     }
 
     protected override void DrawInternal()
@@ -198,6 +194,8 @@ public partial class IntroUi : WindowMediatorSubscriberBase, IStaticWindow
 
     private async Task<AccountFlowResult> CreateAccountWithPassword(string username, string password)
     {
+        var server = _serverConfigurationManager.CurrentServer;
+        var serviceUri = server.ServerUri;
         Mediator.Publish(new NotificationMessage("Account creation started",
             "Registering a character key with the selected service...", NotificationType.Info, TimeSpan.FromSeconds(5)));
         _logger.LogInformation("Starting password account creation on {server}", _serverConfigurationManager.CurrentApiUrl);
@@ -211,10 +209,12 @@ public partial class IntroUi : WindowMediatorSubscriberBase, IStaticWindow
                 {
                     _secretKey = string.Empty;
                     _standaloneKeyFlow.Reset();
-                    var partial = "Your key was created, saved, and assigned to this character, but the password account was not created. Snowcloak will connect using the standalone key. Add account credentials later from Settings > Service Settings.";
+                    var partial = result.ErrorMessage + " The standalone key was saved. Finish account setup from its service settings.";
                     Mediator.Publish(new NotificationMessage("Standalone key created", partial, NotificationType.Warning, TimeSpan.FromSeconds(10)));
-                    _ = _apiController.CreateConnections();
-                    return new AccountFlowResult(true, partial);
+                    if (result.StandaloneKeyAssigned && ReferenceEquals(server, _serverConfigurationManager.CurrentServer)
+                        && server.ServerUri == serviceUri)
+                        _ = _apiController.CreateConnections();
+                    return new AccountFlowResult(result.StandaloneKeyAssigned, partial);
                 }
 
                 var failure = result.ErrorMessage.IsNullOrEmpty() ? "Account setup failed. Please try again later." : result.ErrorMessage;

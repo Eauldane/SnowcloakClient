@@ -111,45 +111,7 @@ public partial class CompactUi
             using var sidebarSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, SidebarItemSpacingY * ImGuiHelpers.GlobalScale));
             ImGuiHelpers.ScaledDummy(SidebarTopGap);
 
-            // Buttons with state change
-            DrawSidebarButton(Menu.IndividualPairs, FontAwesomeIcon.User, "Direct Pairs");
-            DrawSidebarButton(Menu.Syncshells, FontAwesomeIcon.PeopleGroup, "Syncshells");
-            DrawSidebarAction(FontAwesomeIcon.Comments, GetChatSidebarLabel(),
-                () => Mediator.Publish(new UiToggleMessage(typeof(ChatWindow))));
-            if (_configService.Current.ShowCompactUiPerformanceTab)
-            {
-                DrawSidebarButton(Menu.Performance, FontAwesomeIcon.ChartBar, "Performance");
-            }
-            DrawSidebarSeparator();
-            if (_apiController.ServerState is ServerState.Connected)
-            {
-                DrawSidebarButton(Menu.Frostbrand, FontAwesomeIcon.Snowflake, GetFrostbrandSidebarLabel());
-            }
-            DrawSidebarAction(FontAwesomeIcon.CommentDots, GetRoleplaySidebarLabel(),
-                () => Mediator.Publish(new UiToggleMessage(typeof(RoleplayWindow))));
-            DrawSidebarSeparator();
-            //buttons without state change
-            DrawSidebarAction(FontAwesomeIcon.ChartBar, "Character Analysis",
-                () => Mediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi))));
-            //Abbrivated because Character Data Hub is too long and loogs ugly in the lables
-            DrawSidebarAction(FontAwesomeIcon.UserFriends, "Character Hub",
-                () => Mediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi))));
-            DrawSidebarAction(FontAwesomeIcon.Upload, "Backups",
-                () => Mediator.Publish(new UiToggleMessage(typeof(EnvironmentBackupUi))));
-            DrawSidebarAction(FontAwesomeIcon.MapMarkedAlt, "Venues",
-                () => Mediator.Publish(new UiToggleMessage(typeof(VenueAdsWindow))));
-            DrawSidebarAction(FontAwesomeIcon.Cog, "Settings",
-                () => Mediator.Publish(new UiToggleMessage(typeof(SettingsUi))));
-            DrawSidebarSeparator();
-
-            if (_apiController.ServerState is ServerState.Connected)
-            {
-                DrawSidebarAction(FontAwesomeIcon.UserCircle, "Edit Profile",
-                    () => Mediator.Publish(new UiToggleMessage(typeof(EditProfileUi))));
-            }
-
-            DrawSidebarAction(FontAwesomeIcon.Book, "User Guide",
-                () => Util.OpenLink("https://docs.snowcloak-sync.com"));
+            DrawSidebarNavigation(collapsed: false);
 
             float bottomElementsHeight = 108f * ImGuiHelpers.GlobalScale
                 + CollapseToggleRowHeight * ImGuiHelpers.GlobalScale + ImGui.GetStyle().ItemSpacing.Y;
@@ -173,42 +135,7 @@ public partial class CompactUi
         using var sidebarSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(0f, SidebarItemSpacingY * ImGuiHelpers.GlobalScale));
         ImGuiHelpers.ScaledDummy(SidebarTopGap);
 
-        DrawCollapsedSidebarButton(Menu.IndividualPairs, FontAwesomeIcon.User, "Direct Pairs");
-        DrawCollapsedSidebarButton(Menu.Syncshells, FontAwesomeIcon.PeopleGroup, "Syncshells");
-        DrawCollapsedSidebarAction(FontAwesomeIcon.Comments, GetChatSidebarLabel(),
-            () => Mediator.Publish(new UiToggleMessage(typeof(ChatWindow))));
-        if (_configService.Current.ShowCompactUiPerformanceTab)
-        {
-            DrawCollapsedSidebarButton(Menu.Performance, FontAwesomeIcon.ChartBar, "Performance");
-        }
-        DrawCollapsedSidebarSeparator();
-        if (_apiController.ServerState is ServerState.Connected)
-        {
-            DrawCollapsedSidebarButton(Menu.Frostbrand, FontAwesomeIcon.Snowflake, GetFrostbrandSidebarLabel());
-        }
-        DrawCollapsedSidebarAction(FontAwesomeIcon.CommentDots, GetRoleplaySidebarLabel(),
-            () => Mediator.Publish(new UiToggleMessage(typeof(RoleplayWindow))));
-        DrawCollapsedSidebarSeparator();
-        DrawCollapsedSidebarAction(FontAwesomeIcon.ChartBar, "Character Analysis",
-            () => Mediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi))));
-        DrawCollapsedSidebarAction(FontAwesomeIcon.UserFriends, "Character Hub",
-            () => Mediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi))));
-        DrawCollapsedSidebarAction(FontAwesomeIcon.Upload, "Backups",
-            () => Mediator.Publish(new UiToggleMessage(typeof(EnvironmentBackupUi))));
-        DrawCollapsedSidebarAction(FontAwesomeIcon.MapMarkedAlt, "Venues",
-            () => Mediator.Publish(new UiToggleMessage(typeof(VenueAdsWindow))));
-        DrawCollapsedSidebarAction(FontAwesomeIcon.Cog, "Settings",
-            () => Mediator.Publish(new UiToggleMessage(typeof(SettingsUi))));
-        DrawCollapsedSidebarSeparator();
-
-        if (_apiController.ServerState is ServerState.Connected)
-        {
-            DrawCollapsedSidebarAction(FontAwesomeIcon.UserCircle, "Edit Profile",
-                () => Mediator.Publish(new UiToggleMessage(typeof(EditProfileUi))));
-        }
-
-        DrawCollapsedSidebarAction(FontAwesomeIcon.Book, "User Guide",
-            () => Util.OpenLink("https://docs.snowcloak-sync.com"));
+        DrawSidebarNavigation(collapsed: true);
 
         var availableSpace = ImGui.GetContentRegionAvail().Y;
         var toggleHeight = CollapseToggleRowHeight * ImGuiHelpers.GlobalScale;
@@ -218,6 +145,66 @@ public partial class CompactUi
         }
 
         DrawSidebarCollapseToggle(collapsed: true);
+    }
+
+    private void DrawSidebarNavigation(bool collapsed)
+    {
+        void Button(Menu menu, FontAwesomeIcon icon, string label)
+        {
+            if (collapsed) DrawCollapsedSidebarButton(menu, icon, label);
+            else DrawSidebarButton(menu, icon, label);
+        }
+
+        void ActionButton(FontAwesomeIcon icon, string label, Action onClick)
+        {
+            if (collapsed) DrawCollapsedSidebarAction(icon, label, onClick);
+            else DrawSidebarAction(icon, label, onClick);
+        }
+
+        void Separator()
+        {
+            if (collapsed) DrawCollapsedSidebarSeparator();
+            else DrawSidebarSeparator();
+        }
+
+        Button(Menu.IndividualPairs, FontAwesomeIcon.User, "Direct Pairs");
+        Button(Menu.Syncshells, FontAwesomeIcon.PeopleGroup, "Syncshells");
+        ActionButton(FontAwesomeIcon.Comments, GetChatSidebarLabel(),
+            () => Mediator.Publish(new UiToggleMessage(typeof(ChatWindow))));
+        if (_configService.Current.ShowCompactUiPerformanceTab)
+        {
+            Button(Menu.Performance, FontAwesomeIcon.ChartBar, "Performance");
+        }
+        Separator();
+        if (_apiController.ServerState is ServerState.Connected)
+        {
+            Button(Menu.Frostbrand, FontAwesomeIcon.Snowflake, GetFrostbrandSidebarLabel());
+        }
+        ActionButton(FontAwesomeIcon.CommentDots, GetRoleplaySidebarLabel(),
+            () => Mediator.Publish(new UiToggleMessage(typeof(RoleplayWindow))));
+        Separator();
+        ActionButton(FontAwesomeIcon.ChartBar, "Character Analysis",
+            () => Mediator.Publish(new UiToggleMessage(typeof(DataAnalysisUi))));
+        ActionButton(FontAwesomeIcon.UserFriends, "Character Hub",
+            () => Mediator.Publish(new UiToggleMessage(typeof(CharaDataHubUi))));
+        ActionButton(FontAwesomeIcon.Upload, "Backups",
+            () => Mediator.Publish(new UiToggleMessage(typeof(EnvironmentBackupUi))));
+        ActionButton(FontAwesomeIcon.MapMarkedAlt, "Venues",
+            () => Mediator.Publish(new UiToggleMessage(typeof(VenueAdsWindow))));
+        ActionButton(FontAwesomeIcon.Cog, "Settings",
+            () => Mediator.Publish(new UiToggleMessage(typeof(SettingsUi))));
+        ActionButton(FontAwesomeIcon.History, "What's New",
+            () => Mediator.Publish(new OpenReleaseNotesMessage()));
+        Separator();
+
+        if (_apiController.ServerState is ServerState.Connected)
+        {
+            ActionButton(FontAwesomeIcon.UserCircle, "Edit Profile",
+                () => Mediator.Publish(new UiToggleMessage(typeof(EditProfileUi))));
+        }
+
+        ActionButton(FontAwesomeIcon.Book, "User Guide",
+            () => Util.OpenLink("https://docs.snowcloak-sync.com"));
     }
 
     private string GetRoleplaySidebarLabel()

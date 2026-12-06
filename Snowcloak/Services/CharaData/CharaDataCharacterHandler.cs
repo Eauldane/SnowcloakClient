@@ -1,4 +1,5 @@
-﻿using Snowcloak.API.Data.Enum;
+using Snowcloak.API.Data.Enum;
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Core.Scheduling;
 using Snowcloak.Game.Scheduling;
@@ -18,9 +19,11 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly IpcManager _ipcManager;
     private readonly IFrameTickHandle _tick;
-    private readonly HashSet<HandledCharaDataEntry> _handledCharaData = [];
+    private readonly HashSet<HandledCharaDataEntry> _handledCharaData = new(ReferenceEqualityComparer.Instance);
+    private readonly Lock _handledLock = new();
+    private readonly ConcurrentDictionary<string, byte> _queuedReverts = new(StringComparer.Ordinal);
 
-    public IEnumerable<HandledCharaDataEntry> HandledCharaData => _handledCharaData;
+    public IEnumerable<HandledCharaDataEntry> HandledCharaData { get { lock (_handledLock) return _handledCharaData.ToArray(); } }
 
     public CharaDataCharacterHandler(ILogger<CharaDataCharacterHandler> logger, SnowMediator mediator,
         GameObjectHandlerFactory gameObjectHandlerFactory, DalamudUtilService dalamudUtilService,
@@ -32,9 +35,9 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
         _ipcManager = ipcManager;
         mediator.Subscribe<GposeEndMessage>(this, (_) =>
         {
-            foreach (var chara in _handledCharaData)
+            foreach (var chara in HandledCharaData)
             {
-                RevertHandledChara(chara);
+                QueueRevert(chara);
             }
         });
 
@@ -46,13 +49,12 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     {
         if (!_dalamudUtilService.IsInGpose) return;
 
-        foreach (var entry in _handledCharaData.ToList())
+        foreach (var entry in HandledCharaData)
         {
             var chara = _dalamudUtilService.GetGposeCharacterFromObjectTableByName(entry.Name, onlyGposeCharacters: true);
             if (chara is null)
             {
-                RevertChara(entry.Name, entry.CustomizePlus).GetAwaiter().GetResult();
-                _handledCharaData.Remove(entry);
+                QueueRevert(entry);
             }
         }
     }
@@ -61,51 +63,59 @@ public sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBase
     {
         _tick.Dispose();
         base.Dispose(disposing);
-        foreach (var chara in _handledCharaData)
+        foreach (var chara in HandledCharaData)
         {
-            RevertHandledChara(chara);
+            QueueRevert(chara);
         }
+    }
+
+    private void QueueRevert(HandledCharaDataEntry entry)
+    {
+        if (!_queuedReverts.TryAdd(entry.Name, 0)) return;
+        async Task Revert()
+        {
+            try { await RevertHandledChara(entry).ConfigureAwait(false); }
+            catch (Exception error) { Logger.LogWarning(error, "Saved appearance cleanup is incomplete"); }
+            finally { _queuedReverts.TryRemove(entry.Name, out _); }
+        }
+        _ = Revert();
     }
 
     public async Task RevertChara(string name, Guid? cPlusId)
     {
-        Guid applicationId = Guid.NewGuid();
-        await _ipcManager.Glamourer.RevertByNameAsync(Logger, name, applicationId).ConfigureAwait(false);
+        await _ipcManager.Domains.ReleaseAsync("saved:" + name).ConfigureAwait(false);
+        var actor = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(name, true).ConfigureAwait(false);
+        if (actor != null) await _ipcManager.Domains.ReleaseGposeActorAsync(actor.Address).ConfigureAwait(false);
         if (cPlusId != null)
         {
             await _ipcManager.CustomizePlus.RevertByIdAsync(cPlusId).ConfigureAwait(false);
         }
-        using var handler = await _gameObjectHandlerFactory.Create(ObjectKind.Player,
-            () => _dalamudUtilService.GetGposeCharacterFromObjectTableByName(name, _dalamudUtilService.IsInGpose)?.Address ?? IntPtr.Zero, false)
-            .ConfigureAwait(false);
-        if (handler.Address != nint.Zero)
-            await _ipcManager.Penumbra.RedrawAsync(Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
     }
 
     public async Task<bool> RevertHandledChara(string name)
     {
-        var handled = _handledCharaData.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal));
+        var handled = HandledCharaData.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal));
         if (handled == null) return false;
-        _handledCharaData.Remove(handled);
-        await Service.RunOnFrameworkAsync(() => RevertChara(handled.Name, handled.CustomizePlus)).ConfigureAwait(false);
+        await RevertChara(handled.Name, handled.CustomizePlus).ConfigureAwait(false);
+        lock (_handledLock) _handledCharaData.Remove(handled);
         return true;
     }
 
-    public Task RevertHandledChara(HandledCharaDataEntry? handled)
+    public async Task RevertHandledChara(HandledCharaDataEntry? handled)
     {
-        if (handled == null) return Task.CompletedTask;
-        _handledCharaData.Remove(handled);
-        return Service.RunOnFrameworkAsync(() => RevertChara(handled.Name, handled.CustomizePlus));
+        if (handled == null) return;
+        await RevertChara(handled.Name, handled.CustomizePlus).ConfigureAwait(false);
+        lock (_handledLock) _handledCharaData.Remove(handled);
     }
 
     internal void AddHandledChara(HandledCharaDataEntry handledCharaDataEntry)
     {
-        _handledCharaData.Add(handledCharaDataEntry);
+        lock (_handledLock) _handledCharaData.Add(handledCharaDataEntry);
     }
 
     public void UpdateHandledData(Dictionary<string, CharaDataMetaInfoExtendedDto?> newData)
     {
-        foreach (var handledData in _handledCharaData)
+        foreach (var handledData in HandledCharaData)
         {
             if (newData.TryGetValue(handledData.MetaInfo.FullId, out var metaInfo) && metaInfo != null)
             {

@@ -271,7 +271,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             var hashes = selected.Where(c => c.File != null).Select(c => c.File!.Hash).Distinct().ToArray();
             if (hashes.Length > 0)
             {
-                _journal.RepairOperationId ??= Guid.NewGuid(); _journal.RepairHashes = hashes; _journal.Save(JournalPath);
+                _journal.RepairOperationId = _repair.CreateOrResumeOperation(_journal.RepairOperationId); _journal.RepairHashes = hashes; _journal.Save(JournalPath);
                 await _repair.ProtectAsync(new() { OperationId = _journal.RepairOperationId.Value, Context = Snowcloak.API.Dto.FileRepair.FileRepairContext.Backup, ContextId = Snapshot.ToString(), Hashes = hashes }, ct).ConfigureAwait(false);
             }
             var local = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -478,7 +478,11 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         try
         {
             if (_journal.RepairOperationId is { } repair && _journal.RepairHashes.Length > 0)
-                await _repair.ProtectAsync(new() { OperationId = repair, Context = Snowcloak.API.Dto.FileRepair.FileRepairContext.Backup, ContextId = Snapshot.ToString(), Hashes = _journal.RepairHashes }, _operation.Token).ConfigureAwait(false);
+            {
+                _journal.RepairOperationId = _repair.CreateOrResumeOperation(repair);
+                _journal.Save(JournalPath);
+                await _repair.ProtectAsync(new() { OperationId = _journal.RepairOperationId.Value, Context = Snowcloak.API.Dto.FileRepair.FileRepairContext.Backup, ContextId = Snapshot.ToString(), Hashes = _journal.RepairHashes }, _operation.Token).ConfigureAwait(false);
+            }
             Progress.Phase(SnapshotPhase.Unload);
             await _lifecycle.ChangeAsync(_journal.LoadedPlugins, false, _operation.Token).ConfigureAwait(false);
             await CopyStagedAsync(_operation.Token).ConfigureAwait(false);

@@ -1,3 +1,5 @@
+using ElezenTools.Services;
+using System.Collections.Concurrent;
 using Snowcloak.API.Data;
 using Snowcloak.API.Dto.CharaData;
 using ElezenTools.Core.Async;
@@ -15,7 +17,15 @@ public sealed class SharedCharaDataStore : IDisposable
     private readonly MetaInfoCache _metaInfoCache;
     private readonly PairManager _pairManager;
     private readonly DalamudUtilService _dalamudUtilService;
-    private readonly Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>> _sharedWithYouData = [];
+    private Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>> _sharedWithYouData = [];
+    private readonly Lock _stateLock = new();
+    private long _revision;
+    private long _generation;
+    private long _refreshGeneration;
+    private long _metadataSequence;
+    private long _foregroundRequest;
+    private readonly ConcurrentDictionary<string, long> _metadataRequests = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<long, (long Generation, Task Task)> _backgroundDownloads = new();
 
 #if !DEBUG
     private static readonly TimeSpan CooldownDuration = TimeSpan.FromMinutes(1);
@@ -33,87 +43,158 @@ public sealed class SharedCharaDataStore : IDisposable
         _dalamudUtilService = dalamudUtilService;
     }
 
-    public IDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> SharedWithYouData => _sharedWithYouData;
+    public IDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> SharedWithYouData => Volatile.Read(ref _sharedWithYouData);
+    public long Revision => Volatile.Read(ref _revision);
+    public bool IsMetadataDownloading => MetaInfoDownload.IsRunning || _backgroundDownloads.Values.Any(entry => entry.Generation == Volatile.Read(ref _generation) && !entry.Task.IsCompleted);
     public AsyncOp<List<CharaDataMetaInfoDto>> Download { get; } = new();
     public Cooldown Cooldown { get; } = new();
     public AsyncOp<(string Result, bool Success)> MetaInfoDownload { get; } = new();
     public CharaDataMetaInfoExtendedDto? LastDownloadedMetaInfo { get; private set; }
 
-    public void Reset() => _sharedWithYouData.Clear();
+    public void Reset()
+    {
+        lock (_stateLock)
+        {
+            Interlocked.Increment(ref _generation);
+            Interlocked.Increment(ref _refreshGeneration);
+            _metadataRequests.Clear();
+            _sharedWithYouData = [];
+            Interlocked.Increment(ref _revision);
+            LastDownloadedMetaInfo = null;
+            Download.Reset();
+            MetaInfoDownload.Reset();
+            Cooldown.Clear();
+            _metaInfoCache.ReplaceShared([]);
+        }
+    }
 
     public async Task GetAllSharedData(CancellationToken token)
     {
-        _logger.LogDebug("Getting Shared with You Data");
-
-        var result = await Download.Run(() => _apiController.CharaDataGetShared()).ConfigureAwait(false);
-
-        var newData = new Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>>();
-        foreach (var grouping in result.GroupBy(r => r.Uploader))
+        try
         {
-            var pair = _pairManager.GetPairByUID(grouping.Key.UID);
-            if (pair?.IsPaused ?? false) continue;
-            List<CharaDataMetaInfoExtendedDto> newList = new();
-            foreach (var item in grouping)
+            Task request;
+            lock (_stateLock)
             {
-                var extended = await CharaDataMetaInfoExtendedDto.Create(item, _dalamudUtilService).ConfigureAwait(false);
-                newList.Add(extended);
-                _metaInfoCache.Store(extended);
+                if (token.IsCancellationRequested) return;
+                var generation = Volatile.Read(ref _generation);
+                var refresh = Interlocked.Increment(ref _refreshGeneration);
+                var connection = _apiController.BindCharaDataConnection(_apiController.ConnectedServiceUri ?? string.Empty, _apiController.UID);
+                bool IsCurrent() => generation == Volatile.Read(ref _generation)
+                    && refresh == Volatile.Read(ref _refreshGeneration) && connection.IsCurrent && !token.IsCancellationRequested;
+                request = Download.Run(async () =>
+                {
+                    var result = await connection.GetShared().ConfigureAwait(false);
+                    var newData = new Dictionary<UserData, List<CharaDataMetaInfoExtendedDto>>();
+                    foreach (var grouping in result.GroupBy(static entry => entry.Uploader))
+                    {
+                        if (!IsCurrent()) return result;
+                        var entries = new List<CharaDataMetaInfoExtendedDto>();
+                        foreach (var item in grouping)
+                            entries.Add(await CharaDataMetaInfoExtendedDto.Create(item, _dalamudUtilService).ConfigureAwait(false));
+                        newData[grouping.Key] = entries;
+                    }
+                    await Service.RunOnFrameworkAsync(() =>
+                    {
+                        lock (_stateLock)
+                        {
+                            if (!IsCurrent()) return;
+                            _sharedWithYouData = newData.Where(entry => _pairManager.GetPairByUID(entry.Key.UID)?.IsPaused != true)
+                                .ToDictionary();
+                            _metaInfoCache.ReplaceShared(_sharedWithYouData.Values.SelectMany(static entries => entries));
+                            Interlocked.Increment(ref _revision);
+                            Cooldown.Trigger(CooldownDuration);
+                        }
+                    }).ConfigureAwait(false);
+                    return result;
+                });
             }
-            newData[grouping.Key] = newList;
+            await request.ConfigureAwait(false);
         }
-
-        _sharedWithYouData.Clear();
-        foreach (var entry in newData)
-        {
-            _sharedWithYouData[entry.Key] = entry.Value;
-        }
-
-        _metaInfoCache.Distribute();
-        Cooldown.Trigger(CooldownDuration);
-
-        _logger.LogDebug("Finished getting Shared with You Data");
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { _logger.LogWarning(ex, "Could not refresh shared character data"); }
     }
 
     public void DownloadMetaInfo(string importCode, bool store = true)
     {
-        _ = MetaInfoDownload.Run(async () =>
+        lock (_stateLock)
         {
-            try
+            ApiController.CharaDataConnection connection;
+            try { connection = _apiController.BindCharaDataConnection(_apiController.ConnectedServiceUri ?? string.Empty, _apiController.UID); }
+            catch (OperationCanceledException)
             {
                 if (store)
                 {
                     LastDownloadedMetaInfo = null;
+                    _ = MetaInfoDownload.Run(() => Task.FromResult(("Character-data connection unavailable.", false)));
                 }
-                var metaInfo = await _apiController.CharaDataGetMetainfo(importCode).ConfigureAwait(false);
-                _metaInfoCache.MarkDownloaded(importCode);
-                if (metaInfo == null)
-                {
-                    if (!store)
-                        _metaInfoCache.StoreFailure(importCode);
-                    return ("Failed to download meta info for this code. Check if the code is valid and you have rights to access it.", false);
-                }
-                await _metaInfoCache.CacheMeta(metaInfo).ConfigureAwait(false);
-                if (store)
-                {
-                    LastDownloadedMetaInfo = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService).ConfigureAwait(false);
-                }
-                return ("Ok", true);
+                return;
             }
-            finally
+            var generation = Volatile.Read(ref _generation);
+            var sequence = Interlocked.Increment(ref _metadataSequence);
+            _metadataRequests[importCode] = sequence;
+            if (store)
             {
-                if (!store)
-                    MetaInfoDownload.Reset();
+                Volatile.Write(ref _foregroundRequest, sequence);
+                LastDownloadedMetaInfo = null;
+                _ = MetaInfoDownload.Run(DownloadEntry);
             }
-        });
+            else
+            {
+                var task = DownloadEntry();
+                _backgroundDownloads[sequence] = (generation, task);
+                _ = task.ContinueWith(_ => _backgroundDownloads.TryRemove(sequence, out var ignored),
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+
+            async Task<(string Result, bool Success)> DownloadEntry()
+            {
+                try
+                {
+                    bool IsCurrent() => generation == Volatile.Read(ref _generation) && connection.IsCurrent
+                        && _metadataRequests.TryGetValue(importCode, out var current) && current == sequence;
+                    var metaInfo = await connection.GetMetaInfo(importCode).ConfigureAwait(false);
+                    if (!IsCurrent()) return ("Character-data connection changed.", false);
+                    var extended = metaInfo == null ? null
+                        : await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService).ConfigureAwait(false);
+                    await Service.RunOnFrameworkAsync(() =>
+                    {
+                        lock (_stateLock)
+                        {
+                            if (!IsCurrent()) return;
+                            _metaInfoCache.MarkDownloaded(importCode);
+                            if (extended == null)
+                            {
+                                if (!store)
+                                {
+                                    _metaInfoCache.StoreFailure(importCode);
+                                    _metaInfoCache.Distribute();
+                                }
+                            }
+                            else
+                                _metaInfoCache.StoreDownloaded(extended);
+                            if (store && sequence == Volatile.Read(ref _foregroundRequest))
+                                LastDownloadedMetaInfo = extended;
+                        }
+                    }).ConfigureAwait(false);
+                    return metaInfo == null
+                        ? ("Could not find accessible character data for this code.", false) : ("Ok", true);
+                }
+                catch (OperationCanceledException) { return ("Character-data connection changed.", false); }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Could not download character-data metadata");
+                    return ("Could not download character data. Retry the request.", false);
+                }
+            }
+        }
     }
 
     public IEnumerable<Task> GetKnownTasks()
     {
         Task?[] tasks = [Download.Task, MetaInfoDownload.Task];
-        return tasks.Where(task => task is { IsCompleted: false }).Cast<Task>();
+        return tasks.Where(task => task is { IsCompleted: false }).Cast<Task>()
+            .Concat(_backgroundDownloads.Values.Select(static entry => entry.Task).Where(static task => !task.IsCompleted));
     }
 
-    public void Dispose()
-    {
-    }
+    public void Dispose() => Reset();
 }

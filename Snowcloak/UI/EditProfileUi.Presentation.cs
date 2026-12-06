@@ -10,18 +10,18 @@ public sealed partial class EditProfileUi
     private ProfilePresentation? _pendingProfilePresentation;
     private ProfileWebFlushRequest? _webFlushRequest;
 
-    private void BeginWebFlush()
+    private void BeginWebFlush(bool? commitFocused = null)
     {
         _webFlushRequest = ProfileWebFlushRequest.Begin(_session.LoadedIdent, _session.LoadedRevision, DateTime.UtcNow);
-        // The hidden designer may still hold the busy/revision state from an earlier upload or save.
         SendWebState(force: true);
         _webBuilder!.Send(new { type = "flush", session = _webBuilder.Session, requestId = _webFlushRequest.Id,
             ident = _webFlushRequest.Ident, revision = _webFlushRequest.Revision,
-            commitFocused = !_showProfileSettings && !_webPreview });
+            commitFocused = commitFocused ?? (!_showProfileSettings && !_webPreview) });
     }
 
     private void CancelWebFlush(string message, bool error)
     {
+        _pendingFListOpen = false;
         _webFlushRequest = null; _pendingProfilePresentation = null; _webPublishRequested = false;
         SetStatus(message, error);
     }
@@ -33,7 +33,7 @@ public sealed partial class EditProfileUi
             CancelWebFlush("The designer did not finish its edits. Your presentation and draft are retained. Retry the change or reopen the designer.", true);
         }
         var traditional = ProfilePresentationPolicy.UsesTraditional(_session.Builder);
-        using (var disabled = ImRaii.Disabled(IsBusy || _webPublishRequested || _pendingProfilePresentation != null))
+        using (var disabled = ImRaii.Disabled(IsBusy || _webPublishRequested || _pendingProfilePresentation != null || _webFlushRequest != null))
         {
         if (ImGui.RadioButton("Traditional profile", traditional) && !traditional)
             RequestProfilePresentation(ProfilePresentation.Traditional);

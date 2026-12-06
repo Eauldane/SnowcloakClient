@@ -1,3 +1,4 @@
+using Snowcloak.Infrastructure.FileCache;
 using ElezenTools.Services;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Configuration;
@@ -46,6 +47,7 @@ internal sealed class CacheEvictionService : IDisposable, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            StorageisNTFS = false;
             _logger.LogWarning(ex, "Could not determine drive format for Storage Folder {folder}", _configService.Current.CacheFolder);
         }
     }
@@ -95,9 +97,9 @@ internal sealed class CacheEvictionService : IDisposable, IAsyncDisposable
         }
 
         FileCacheSize = -1;
-        DriveInfo di = new(new DirectoryInfo(_configService.Current.CacheFolder).Root.FullName);
         try
         {
+            DriveInfo di = new(new DirectoryInfo(_configService.Current.CacheFolder).Root.FullName);
             FileCacheDriveFree = di.AvailableFreeSpace;
         }
         catch (Exception ex)
@@ -105,7 +107,7 @@ internal sealed class CacheEvictionService : IDisposable, IAsyncDisposable
             _logger.LogWarning(ex, "Could not determine drive size for Storage Folder {folder}", _configService.Current.CacheFolder);
         }
 
-        var files = EnumerateStorageFiles(_configService.Current.CacheFolder, _fileDbManager.SubstFolder, token)
+        var files = CacheStorageFiles.Enumerate(_configService.Current.CacheFolder, _fileDbManager.SubstFolder, token)
             .Select(f => new FileInfo(f))
             .Where(file => TryGetHashFromFile(file, out _))
             .ToList();
@@ -256,38 +258,8 @@ internal sealed class CacheEvictionService : IDisposable, IAsyncDisposable
         return false;
     }
 
-    private static IEnumerable<string> EnumerateStorageFiles(string cacheDir, string substDir, CancellationToken cancellationToken)
-    {
-        foreach (var file in Directory.EnumerateFiles(cacheDir, "*.*", SearchOption.AllDirectories))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!IsPathInsideDirectory(file, substDir))
-            {
-                yield return file;
-            }
-        }
 
-        if (!string.IsNullOrEmpty(substDir) && Directory.Exists(substDir))
-        {
-            foreach (var file in Directory.EnumerateFiles(substDir, "*.*", SearchOption.AllDirectories))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return file;
-            }
-        }
-    }
 
-    private static bool IsPathInsideDirectory(string path, string directory)
-    {
-        if (string.IsNullOrEmpty(directory))
-        {
-            return false;
-        }
-
-        var fullPath = Path.GetFullPath(path);
-        var fullDirectory = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return fullPath.StartsWith(fullDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-    }
 
     private static bool IsHexChar(char c)
     {

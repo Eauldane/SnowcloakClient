@@ -13,6 +13,9 @@ public abstract class DtrEntryBase : IDisposable, IHostedService
     private static readonly Action<ILogger, string, Exception?> LogDisposing =
         LoggerMessage.Define<string>(LogLevel.Debug, new EventId(2, nameof(LogDisposing)), "Disposing {EntryName} DTR entry");
 
+    private static readonly Action<ILogger, string, Exception?> LogRefreshFailed =
+        LoggerMessage.Define<string>(LogLevel.Warning, new EventId(3, nameof(LogRefreshFailed)), "Could not refresh {EntryName} DTR entry; retrying on the next tick");
+
     private readonly CancellationTokenSource _cancellationTokenSource = new();
     private readonly IDtrBar _dtrBar;
     private readonly string _entryName;
@@ -26,7 +29,7 @@ public abstract class DtrEntryBase : IDisposable, IHostedService
         _logger = logger;
         _dtrBar = dtrBar;
         _entryName = entryName;
-        _entry = new(CreateEntry);
+        _entry = new(CreateEntry, LazyThreadSafetyMode.PublicationOnly);
     }
 
     protected IDtrBarEntry Entry => _entry.Value;
@@ -123,10 +126,25 @@ public abstract class DtrEntryBase : IDisposable, IHostedService
 
     private async Task RunAsync()
     {
+        var refreshFailed = false;
         while (!_cancellationTokenSource.IsCancellationRequested)
         {
             await Task.Delay(1000, _cancellationTokenSource.Token).ConfigureAwait(false);
-            UpdateEntry();
+            try
+            {
+                UpdateEntry();
+                refreshFailed = false;
+            }
+            catch (OperationCanceledException) when (_cancellationTokenSource.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                ResetCachedState();
+                if (!refreshFailed) LogRefreshFailed(_logger, _entryName, ex);
+                refreshFailed = true;
+            }
         }
     }
 }

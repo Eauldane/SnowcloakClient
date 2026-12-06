@@ -14,7 +14,7 @@ public interface IPenumbraApply
 {
     Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid);
 
-    Task AssignTemporaryCollectionAsync(ILogger logger, Guid collName, int idx);
+    Task AssignTemporaryCollectionAsync(ILogger logger, Guid collName, (ushort Index, nint Address, ulong GameObjectId) target);
 
     Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collId, Dictionary<string, string> modPaths);
 

@@ -1,6 +1,6 @@
-﻿using Snowcloak.API.SignalR;
+using Snowcloak.API.SignalR;
 using MessagePack;
-using MessagePack.Resolvers;
+using MessagePack.SignalR;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
@@ -21,6 +21,7 @@ public class HubFactory : MediatorSubscriberBase
     private string _cachedConfigFor = string.Empty;
     private HubConnectionConfig? _cachedConfig;
     private bool _isDisposed = false;
+    public string? ServiceUri { get; private set; }
 
     public HubFactory(ILogger<HubFactory> logger, SnowMediator mediator,
         ServerRegistry serverConfigurationManager,
@@ -47,6 +48,7 @@ public class HubFactory : MediatorSubscriberBase
         await _instance.DisposeAsync().ConfigureAwait(false);
 
         _instance = null;
+        ServiceUri = null;
 
         Logger.LogDebug("Current HubConnection disposed");
     }
@@ -55,10 +57,16 @@ public class HubFactory : MediatorSubscriberBase
     {
         if (!_isDisposed && _instance != null) return _instance;
 
-        _cachedConfig = await ResolveHubConfig().ConfigureAwait(false);
-        _cachedConfigFor = _serverConfigurationManager.CurrentApiUrl;
-
-        return BuildHubConnection(_cachedConfig, ct);
+        var service = _serverConfigurationManager.CurrentApiUrl;
+        var config = await ResolveHubConfig().ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (!ServiceAddress.Equivalent(service, _serverConfigurationManager.CurrentApiUrl))
+            throw new OperationCanceledException("Service changed while preparing the connection.");
+        _cachedConfig = config;
+        _cachedConfigFor = service;
+        var hub = BuildHubConnection(config, ct);
+        ServiceUri = service;
+        return hub;
     }
 
     private async Task<HubConnectionConfig> ResolveHubConfig()
@@ -132,22 +140,11 @@ public class HubFactory : MediatorSubscriberBase
             })
             .AddMessagePackProtocol(opt =>
             {
-                var resolver = CompositeResolver.Create(StandardResolverAllowPrivate.Instance,
-                    BuiltinResolver.Instance,
-                    AttributeFormatterResolver.Instance,
-                    // replace enum resolver
-                    DynamicEnumAsStringResolver.Instance,
-                    DynamicGenericResolver.Instance,
-                    DynamicUnionResolver.Instance,
-                    DynamicObjectResolver.Instance,
-                    PrimitiveObjectResolver.Instance,
-                    // final fallback(last priority)
-                    StandardResolver.Instance);
-
-                opt.SerializerOptions =
-                    MessagePackSerializerOptions.Standard
-                        .WithCompression(MessagePackCompression.Lz4BlockArray)
-                        .WithResolver(resolver);
+                opt.SerializerOptions = new MessagePackSerializerOptions(new MessagePackFormatterResolver(MessagePackFormatterFactory.Default)
+                {
+                    ValidateNullableAnnotations = false,
+                    ValidateRequiredMembers = false,
+                });
             })
             .WithAutomaticReconnect(new ForeverRetryPolicy(Mediator))
             .ConfigureLogging(a =>

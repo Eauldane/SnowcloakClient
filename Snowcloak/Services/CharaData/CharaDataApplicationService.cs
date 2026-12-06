@@ -29,6 +29,8 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
     private readonly CharaDataCharacterHandler _characterHandler;
     private readonly SingleFlightCts _applicationCts = new();
     private Task? _currentOperation;
+    private readonly Lock _capturePauseLock = new();
+    private int _capturePauseCount;
 
     public CharaDataApplicationService(ILogger<CharaDataApplicationService> logger, SnowMediator mediator,
         ApiController apiController, CharaDataStateConfigService stateConfigService, DalamudUtilService dalamudUtilService,
@@ -81,7 +83,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
     public void ApplyFullPoseDataToGposeTarget(PoseEntry value)
         => _ = TrackBackgroundOperation(() => ApplyFullPoseDataToGposeTargetAsync(value));
 
-    public void AttachWorldData(PoseEntry pose, CharaDataExtendedUpdateDto updateDto)
+    public void AttachWorldData(PoseEntry pose)
     {
         _ = AttachingPose.Run(async () =>
         {
@@ -92,7 +94,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
                 playerChar = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(playerChar.Name.TextValue, true).ConfigureAwait(false);
             }
             if (playerChar == null) return;
-            var worldData = await _ipcManager.Brio.GetTransformAsync(playerChar.Address).ConfigureAwait(false);
+            var worldData = await _ipcManager.Domains.GetGposeWorldAsync(playerChar.Address).ConfigureAwait(false);
             if (worldData == default) return;
 
             LogAttachingWorldData(Logger, worldData);
@@ -103,11 +105,10 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
 
             pose.WorldData = worldData;
 
-            updateDto.UpdatePoseList();
         });
     }
 
-    public void AttachPoseData(PoseEntry pose, CharaDataExtendedUpdateDto updateDto)
+    public void AttachPoseData(PoseEntry pose)
     {
         _ = AttachingPose.Run(async () =>
         {
@@ -118,12 +119,8 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
                 playerChar = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(playerChar.Name.TextValue, true).ConfigureAwait(false);
             }
             if (playerChar == null) return;
-            var poseData = await _ipcManager.Brio.GetPoseAsync(playerChar.Address).ConfigureAwait(false);
-            if (poseData == null) return;
-
-            var compressedByteData = LZ4Wrapper.WrapHC(Encoding.UTF8.GetBytes(poseData));
-            pose.PoseData = Convert.ToBase64String(compressedByteData);
-            updateDto.UpdatePoseList();
+            var document = await _ipcManager.Domains.CaptureGposePose(playerChar.Address).ConfigureAwait(false);
+            pose.PoseData = "CSS1:" + Convert.ToBase64String(document);
         });
     }
 
@@ -203,7 +200,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
         var poseJson = DecodePoseData(pose.PoseData);
         if (string.IsNullOrEmpty(poseJson)) return;
 
-        await _ipcManager.Brio.SetPoseAsync(gposeChara.Address, poseJson).ConfigureAwait(false);
+        await _ipcManager.Domains.SetGposePoseAsync(gposeChara.Address, poseJson).ConfigureAwait(false);
     }
 
     private async Task ApplyWorldDataToTargetAsync(PoseEntry pose, string targetName)
@@ -215,7 +212,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
         if (gposeChara == null) return;
 
         LogApplyingWorldData(Logger, worldData);
-        await _ipcManager.Brio.ApplyTransformAsync(gposeChara.Address, worldData).ConfigureAwait(false);
+        await _ipcManager.Domains.SetGposeWorldAsync(gposeChara.Address, worldData).ConfigureAwait(false);
     }
 
     private async Task ApplyFullPoseDataToGposeTargetAsync(PoseEntry pose)
@@ -229,7 +226,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
 
     private async Task<HandledCharaDataEntry?> SpawnAndApplyAsync(Func<string, Task> applyByName)
     {
-        var newActor = await _ipcManager.Brio.SpawnActorAsync().ConfigureAwait(false);
+        var newActor = await _ipcManager.Domains.SpawnGposeActorAsync().ConfigureAwait(false);
         if (newActor == null) return null;
 
         await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
@@ -251,7 +248,9 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
         => _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(targetName, true);
 
     private static string DecodePoseData(string poseData)
-        => Encoding.UTF8.GetString(LZ4Wrapper.Unwrap(Convert.FromBase64String(poseData)));
+        => poseData.StartsWith("CSS1:", StringComparison.Ordinal)
+            ? Snowcloak.Core.Appearance.GposeSourceCodec.Encode(Snowcloak.API.CommonSync.GposeState.Decode<CommonSync.Contracts.GposeBody>(Convert.FromBase64String(poseData[5..]), Snowcloak.API.CommonSync.SyncDomain.GposePose))
+            : Encoding.UTF8.GetString(LZ4Wrapper.Unwrap(Convert.FromBase64String(poseData)));
 
     public unsafe void TargetGposeActor(HandledCharaDataEntry actor)
     {
@@ -277,7 +276,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
             await _characterHandler.RevertHandledChara(handledActor).ConfigureAwait(false);
             var gposeChara = await _dalamudUtilService.GetGposeCharacterFromObjectTableByNameAsync(handledActor, true).ConfigureAwait(false);
             if (gposeChara != null)
-                await _ipcManager.Brio.DespawnActorAsync(gposeChara.Address).ConfigureAwait(false);
+                await _ipcManager.Domains.DespawnGposeActorAsync(gposeChara.Address).ConfigureAwait(false);
         });
     }
 
@@ -303,11 +302,12 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
     internal async Task ApplyDataAsync(Guid applicationId, GameObjectHandler tempHandler, bool isSelf, bool autoRevert,
         CharaDataMetaInfoExtendedDto metaInfo, Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData, CancellationToken token)
     {
+        var saved = Snowcloak.Core.CharaData.SavedAppearance.Read(glamourerData);
         Guid? cPlusId = null;
         try
         {
             await RevertExistingAsync(tempHandler).ConfigureAwait(false);
-            cPlusId = await ApplyAppearanceAsync(applicationId, tempHandler, metaInfo, modPaths, manipData, glamourerData, customizeData, token).ConfigureAwait(false);
+            cPlusId = await ApplyAppearanceAsync(applicationId, tempHandler, modPaths, manipData, glamourerData, customizeData, saved, token).ConfigureAwait(false);
 
             if (autoRevert)
             {
@@ -318,6 +318,11 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
                 LogAddingToHandledObjects(Logger, tempHandler.Name);
                 _characterHandler.AddHandledChara(new HandledCharaDataEntry(tempHandler.Name, isSelf, cPlusId, metaInfo));
             }
+        }
+        catch
+        {
+            await _ipcManager.Domains.ReleaseAsync("saved:" + tempHandler.Name).ConfigureAwait(false);
+            throw;
         }
         finally
         {
@@ -336,29 +341,21 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
         }
     }
 
-    private async Task<Guid?> ApplyAppearanceAsync(Guid applicationId, GameObjectHandler tempHandler, CharaDataMetaInfoExtendedDto metaInfo,
-        Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData, CancellationToken token)
+    private async Task<Guid?> ApplyAppearanceAsync(Guid applicationId, GameObjectHandler tempHandler,
+        Dictionary<string, string> modPaths, string? manipData, string? glamourerData, string? customizeData,
+        Snowcloak.Core.CharaData.SavedAppearance? saved, CancellationToken token)
     {
-        LogApplyingDataInPenumbra(Logger);
-        ApplicationProgress.Report("Applying Penumbra information");
-        var penumbraCollection = await _ipcManager.Penumbra.CreateTemporaryCollectionAsync(Logger, metaInfo.Uploader.UID + metaInfo.Id).ConfigureAwait(false);
-        var idx = await Service.RunOnFrameworkAsync(() => tempHandler.GetGameObject()?.ObjectIndex).ConfigureAwait(false) ?? 0;
-        await _ipcManager.Penumbra.AssignTemporaryCollectionAsync(Logger, penumbraCollection, idx).ConfigureAwait(false);
-        await _ipcManager.Penumbra.SetTemporaryModsAsync(Logger, applicationId, penumbraCollection, modPaths).ConfigureAwait(false);
-        await _ipcManager.Penumbra.SetManipulationDataAsync(Logger, applicationId, penumbraCollection, manipData ?? string.Empty).ConfigureAwait(false);
+        ApplicationProgress.Report("Applying Resource and Appearance data");
+        await _ipcManager.Domains.ApplyLocalAsync(Logger, "saved:" + tempHandler.Name, tempHandler,
+            modPaths, manipData, saved == null ? glamourerData : null, applicationId, token,
+            saved?.Appearance, saved?.Metadata).ConfigureAwait(false);
 
-        LogApplyingGlamourerData(Logger);
-        ApplicationProgress.Report("Applying Glamourer and redrawing Character");
-        await _ipcManager.Glamourer.ApplyAllAsync(Logger, tempHandler, glamourerData, applicationId, token).ConfigureAwait(false);
-        await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, token).ConfigureAwait(false);
-        await ObjectTableCache.WaitWhileCharacterIsDrawing(Logger, tempHandler, applicationId, ct: token).ConfigureAwait(false);
-        LogRemovingPenumbraCollection(Logger);
-        await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, penumbraCollection).ConfigureAwait(false);
-
-        ApplicationProgress.Report("Applying Customize+ data");
-        LogApplyingCustomizeData(Logger);
-        var bodyScale = string.IsNullOrEmpty(customizeData) ? Convert.ToBase64String(Encoding.UTF8.GetBytes("{}")) : customizeData;
-        return await _ipcManager.CustomizePlus.SetBodyScaleAsync(tempHandler.Address, bodyScale).ConfigureAwait(false);
+        ApplicationProgress.Report("Applying Morphs data");
+        var morphs = saved?.Morphs ?? Snowcloak.Core.Appearance.AppearanceManifestCodec.OptionalDocument(
+            Snowcloak.API.CommonSync.SyncDomain.Morphs, Snowcloak.API.Data.Enum.ObjectKind.Player,
+            Snowcloak.Core.Appearance.MorphsSourceCodec.Decode(saved == null ? customizeData ?? string.Empty : string.Empty));
+        await _ipcManager.Domains.ApplyOptionalAsync(Logger, "saved:" + tempHandler.Name, tempHandler, Snowcloak.API.Data.Enum.ObjectKind.Player, Snowcloak.API.CommonSync.SyncDomain.Morphs, morphs, applicationId, token).ConfigureAwait(false);
+        return null;
     }
 
     private async Task AutoRevertCountdownAsync(CancellationToken token)
@@ -379,11 +376,8 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
         else if (autoRevert)
             ApplicationProgress.Report("Application finished. Reverting Character...");
 
-        if (autoRevert)
+        if (autoRevert || token.IsCancellationRequested)
             await _characterHandler.RevertChara(tempHandler.Name, cPlusId).ConfigureAwait(false);
-
-        if (!_dalamudUtilService.IsInGpose)
-            Mediator.Publish(new HaltCharaDataCreation(Resume: true));
 
         MarkFavoriteDownloaded(metaInfo);
         ApplicationProgress.Report(string.Empty);
@@ -441,13 +435,35 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
             }
         }
 
-        if (!_dalamudUtilService.IsInGpose)
-            Mediator.Publish(new HaltCharaDataCreation());
+        var pausedCapture = false;
+        try
+        {
+            if (!_dalamudUtilService.IsInGpose)
+            {
+                lock (_capturePauseLock)
+                {
+                    pausedCapture = true;
+                    if (++_capturePauseCount == 1)
+                        Mediator.Publish(new HaltCharaDataCreation());
+                }
+            }
 
-        var extendedMetaInfo = await _metaInfoCache.CacheMeta(metaInfo).ConfigureAwait(false);
-
-        await ApplyDataAsync(applicationId, tempHandler, isSelf, autoRevert, extendedMetaInfo, modPaths, charaDataDownloadDto.ManipulationData, charaDataDownloadDto.GlamourerData,
-            charaDataDownloadDto.CustomizeData, token).ConfigureAwait(false);
+            var extendedMetaInfo = await _metaInfoCache.CacheMeta(metaInfo).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            await ApplyDataAsync(applicationId, tempHandler, isSelf, autoRevert, extendedMetaInfo, modPaths, charaDataDownloadDto.ManipulationData, charaDataDownloadDto.GlamourerData,
+                charaDataDownloadDto.CustomizeData, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (pausedCapture)
+            {
+                lock (_capturePauseLock)
+                {
+                    if (--_capturePauseCount == 0)
+                        Mediator.Publish(new HaltCharaDataCreation(Resume: true));
+                }
+            }
+        }
     }
 
     protected override void Dispose(bool disposing)

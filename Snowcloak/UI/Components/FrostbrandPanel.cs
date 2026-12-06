@@ -63,24 +63,22 @@ internal sealed class FrostbrandPanel
             _defaultViewInitialised = true;
         }
 
-        using (ImRaii.Disabled(!state.PairingEnabled))
+        DrawNavigationRow(state.PendingRequestCount);
+
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 5));
+
+        switch (_activeView)
         {
-            DrawNavigationRow(state.PendingRequestCount);
-
-            ImGuiHelpers.ScaledDummy(new Vector2(0, 5));
-
-            switch (_activeView)
-            {
-                case FrostbrandPanelView.Welcome:
-                    DrawWelcomeSection();
-                    break;
-                case FrostbrandPanelView.Pending:
+            case FrostbrandPanelView.Welcome:
+                DrawWelcomeSection();
+                break;
+            case FrostbrandPanelView.Pending:
+                using (ImRaii.Disabled(!state.PairingEnabled))
                     FrostbrandPendingRequestsView.Draw(state, _dispatcher, _localisationPrefix);
-                    break;
-                case FrostbrandPanelView.Settings:
-                    _filterEditor.Draw();
-                    break;
-            }
+                break;
+            case FrostbrandPanelView.Settings:
+                _filterEditor.Draw();
+                break;
         }
 
         DrawFooterNote();
@@ -94,7 +92,7 @@ internal sealed class FrostbrandPanel
             return FrostbrandPanelView.Welcome;
         }
 
-        return FrostbrandPanelView.Pending;
+        return pairingEnabled ? FrostbrandPanelView.Pending : FrostbrandPanelView.Settings;
     }
 
     private void DrawNavigationRow(int pendingCount)

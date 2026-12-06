@@ -86,7 +86,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
             pairManager, _availabilityStore, _availabilitySubscription, _requestInbox.EvaluateAsync);
         _lastPairingEnabled = _configService.Current.PairingSystemEnabled;
         _contextMenu.OnMenuOpened += ContextMenuOnMenuOpened;
-        Mediator.Subscribe<TargetPlayerChangedMessage>(this, OnTargetPlayerChanged);
         _configService.ConfigChanged += OnConfigSave;
         
         
@@ -439,8 +438,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to send pair request to {Ident}", ident);
-            if (source == PairingRequestSource.RoleplayDirectory)
-                throw;
+            throw;
         }
     }
 
@@ -455,9 +453,9 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
 
     public async Task BlockRequesterAsync(Guid requestId, string uid)
     {
-        await _apiController.Value.UserBlock(new UserBlockRequestDto(uid)).ConfigureAwait(false);
+        var request = _requestInbox.GetPendingRequests().FirstOrDefault(item => item.RequestId == requestId);
+        await _safetyStore.Value.BlockAsync(uid, request?.RequesterIdent).ConfigureAwait(false);
         _requestInbox.Remove(requestId);
-        await _safetyStore.Value.RefreshAsync().ConfigureAwait(false);
     }
 
     public async Task BlockUserAsync(string ident, UserData? knownUser = null)
@@ -473,7 +471,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         if (string.IsNullOrWhiteSpace(uid))
             throw new InvalidOperationException("Could not resolve this character's Snowcloak UID.");
 
-        await _safetyStore.Value.BlockAsync(uid).ConfigureAwait(false);
+        await _safetyStore.Value.BlockAsync(uid, ident).ConfigureAwait(false);
     }
 
     public Task DeclineAllPendingRequestsAsync(string? reason = null)
@@ -610,14 +608,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
             if (!string.IsNullOrWhiteSpace(requesterUid))
             {
                 _notesStore.SetNameForUid(requesterUid!, name);
-                if (setNoteFromNearby && string.IsNullOrWhiteSpace(_notesStore.GetNoteForUid(requesterUid!)))
-                {
-                    _notesStore.SetNameForUid(requesterUid!, name);
-                    if (setNoteFromNearby && string.IsNullOrWhiteSpace(_notesStore.GetNoteForUid(requesterUid!)))
-                    {
-                        _notesStore.SetNoteForUid(requesterUid!, name);
-                    }
-                }
             }
 
             return new RequesterDisplay(name, world);
@@ -724,13 +714,9 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         if (!settings.HasAppearanceFilters)
             return null;
 
-        var appearance = await ExtractAppearanceAsync(characterAddress).ConfigureAwait(false);
-        return appearance == null
-            ? null
-            : new PairRequestAppearance(appearance.Race, appearance.Clan, appearance.Gender);
+        return await ExtractAppearanceAsync(characterAddress).ConfigureAwait(false);
     }
 
-    private sealed record DecodedAppearance(byte? Gender, byte? Race, byte? Clan, string RawBase64, string? DecodedJson, string? DecodeNotes);
     private const int CustomizeDataLength = 0x1A;
     private enum CustomizeIndex : byte
     {
@@ -739,24 +725,20 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         Tribe = 4,
     }
     
-    private async Task<DecodedAppearance?> ExtractAppearanceAsync(IntPtr characterAddress)
+    private async Task<PairRequestAppearance?> ExtractAppearanceAsync(IntPtr characterAddress)
     {
         if (TryExtractAppearanceFromGameData(characterAddress, out var appearance))
         {
-            _logger.LogInformation("Extracted appearance from game.");
             return appearance;
 
         }
-        // If for some reason that fails, try Glamourer
         try
         {
             var glamourerState = await _ipcManager.Glamourer.GetCharacterCustomizationAsync(characterAddress).ConfigureAwait(false);
             if (string.IsNullOrEmpty(glamourerState))
                 return null;
 
-            var decoded = TryDecodeGlamourerState(glamourerState, out var gender, out var race, out var clan, out var decodeNotes);
-            
-            return new DecodedAppearance(gender, race, clan, glamourerState, decoded, decodeNotes);
+            return TryDecodeGlamourerState(glamourerState);
             
         }
         catch (Exception ex)
@@ -766,7 +748,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         }
     }
     
-    private unsafe bool TryExtractAppearanceFromGameData(IntPtr characterAddress, out DecodedAppearance? appearance)
+    private unsafe bool TryExtractAppearanceFromGameData(IntPtr characterAddress, out PairRequestAppearance? appearance)
     {
         appearance = null;
 
@@ -785,10 +767,10 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
             byte? race = GetCustomizeValue(customizeData, CustomizeIndex.Race);
             byte? tribe = GetCustomizeValue(customizeData, CustomizeIndex.Tribe);
 
-            if (gender == null && race == null && tribe == null)
+            if (gender == null || race == null || tribe == null)
                 return false;
 
-            appearance = new DecodedAppearance(gender, race, tribe, string.Empty, null, "read-from-game");
+            appearance = new PairRequestAppearance(race, tribe, gender);
             return true;
         }
         catch (Exception ex)
@@ -804,79 +786,35 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         return idx < customizeData.Length ? customizeData[idx] : null;
     }
 
-    private string? TryDecodeGlamourerState(string glamourerStateBase64, out byte? gender, out byte? race, out byte? clan, out string? decodeNotes)
+    private PairRequestAppearance? TryDecodeGlamourerState(string glamourerStateBase64)
     {
-        gender = null;
-        race = null;
-        clan = null;
-        decodeNotes = null;
-
         try
         {
             var rawBytes = Convert.FromBase64String(glamourerStateBase64);
-
-            // Glamourer encodes its state as a GZip stream prefixed with a single version byte.
-            // Strip the prefix if present so the gzip header (0x1F 0x8B) is the first byte before decoding to JSON.
             var gzipStart = Array.IndexOf(rawBytes, (byte)0x1F);
             if (gzipStart < 0 || gzipStart + 1 >= rawBytes.Length || rawBytes[gzipStart + 1] != 0x8B)
-            {
-                decodeNotes = "No gzip header found";
                 return null;
-            }
 
             using var memory = new MemoryStream(rawBytes, gzipStart, rawBytes.Length - gzipStart);
             using var gzip = new System.IO.Compression.GZipStream(memory, System.IO.Compression.CompressionMode.Decompress);
             using var reader = new StreamReader(gzip, Encoding.UTF8);
-            var decoded = reader.ReadToEnd();
+            using var document = JsonDocument.Parse(reader.ReadToEnd());
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("Customize", out var customize)
+                || customize.ValueKind != JsonValueKind.Object)
+                return null;
 
-            decodeNotes = "decoded";
-            TryParseAppearanceFromJson(decoded, out gender, out race, out clan, ref decodeNotes);
-
-            return decoded;
+            var gender = ExtractByteFrom(customize, "Gender");
+            var race = ExtractByteFrom(customize, "Race");
+            var clan = ExtractByteFrom(customize, "Clan");
+            return gender.HasValue && race.HasValue && clan.HasValue
+                ? new PairRequestAppearance(race, clan, gender)
+                : null;
         }
         catch (Exception ex)
         {
-            decodeNotes = $"decode-failed: {ex.GetType().Name}";
             _logger.LogTrace(ex, "Failed to parse Glamourer state for appearance");
             return null;
-        }
-    }
-    
-    private void TryParseAppearanceFromJson(string decoded, out byte? gender, out byte? race, out byte? clan, ref string? decodeNotes)
-    {
-        gender = null;
-        race = null;
-        clan = null;
-
-        try
-        {
-            using var document = JsonDocument.Parse(decoded);
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                decodeNotes = "decode-ok:no-root-object";
-                return;
-            }
-
-            if (!document.RootElement.TryGetProperty("Customize", out var customize) || customize.ValueKind != JsonValueKind.Object)
-            {
-                decodeNotes = "decode-ok:no-customize";
-                return;
-            }
-
-            gender = ExtractByteFrom(customize, "Gender");
-            race = ExtractByteFrom(customize, "Race");
-            clan = ExtractByteFrom(customize, "Clan");
-
-            decodeNotes = (gender, race, clan) switch
-            {
-                (null, null, null) => "decode-ok:customize-empty",
-                _ => "decode-ok:customize-parsed"
-            };
-        }
-        catch (Exception ex)
-        {
-            decodeNotes = $"decode-json-failed:{ex.GetType().Name}";
-            _logger.LogTrace(ex, "Failed to parse Glamourer JSON");
         }
     }
 
@@ -903,36 +841,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
 
     
     
-    private void OnTargetPlayerChanged(TargetPlayerChangedMessage message)
-    {
-        if (message.Character is not IPlayerCharacter playerCharacter)
-            return;
-
-        _ = _backgroundTasks.Run(() => LogTargetAppearanceAsync(playerCharacter), nameof(LogTargetAppearanceAsync));
-    }
-
-    private async Task LogTargetAppearanceAsync(IPlayerCharacter playerCharacter)
-    {
-        var appearance = await ExtractAppearanceAsync(playerCharacter.Address).ConfigureAwait(false);
-
-        var name = playerCharacter.Name.ToString();
-        var worldId = playerCharacter.HomeWorld.RowId;
-
-        if (appearance == null)
-        {
-            _logger.LogDebug("Targeted {Name}@{WorldId}: appearance could not be read", name, worldId);
-            return;
-        }
-
-        var genderDisplay = appearance.Gender?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
-        var raceDisplay = appearance.Race?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
-        var clanDisplay = appearance.Clan?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
-        var decodeNote = appearance.DecodeNotes ?? "decoded";
-
-        _logger.LogDebug(
-            "Targeted {Name}@{WorldId}: detected gender={GenderDisplay}, race={RaceDisplay}, clan={ClanDisplay}, rawBase64={AppearanceRawBase64}, decodedJson={AppearanceDecodedJson}, notes={DecodeNote}", name, worldId, genderDisplay, raceDisplay, clanDisplay, appearance.RawBase64, appearance.DecodedJson ?? "(decode failed)", decodeNote);
-    }
-
     private void CancelBackgroundWork()
     {
         _backgroundTasks.StopAccepting();

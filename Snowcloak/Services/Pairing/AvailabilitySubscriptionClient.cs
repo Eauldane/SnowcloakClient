@@ -9,6 +9,7 @@ namespace Snowcloak.Services.Pairing;
 internal sealed class AvailabilitySubscriptionClient : IDisposable
 {
     private const int MaxSubscriptionSnapshot = 256;
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(15);
     private static readonly Action<ILogger, int, int, Exception?> LogSnapshotTrimmed =
         LoggerMessage.Define<int, int>(LogLevel.Warning, new EventId(1, nameof(LogSnapshotTrimmed)),
             "Nearby ident snapshot exceeds server cap; trimming to {MaxCount} entries (had {Count})");
@@ -26,11 +27,17 @@ internal sealed class AvailabilitySubscriptionClient : IDisposable
     private PairingAvailabilitySubscriptionState _state = PairingAvailabilitySubscriptionState.Idle;
     private bool _pushChannelAvailable;
     private LocationInfo? _lastLocation;
+    private readonly TimeProvider _timeProvider;
+    private HashSet<string> _acknowledgedNearby = new(StringComparer.Ordinal);
+    private HashSet<string> _acknowledgedProximity = new(StringComparer.Ordinal);
+    private long _lastAcknowledgedTimestamp;
+    private int _generation;
 
-    public AvailabilitySubscriptionClient(ILogger logger, Lazy<ApiController> apiController)
+    public AvailabilitySubscriptionClient(ILogger logger, Lazy<ApiController> apiController, TimeProvider? timeProvider = null)
     {
         _logger = logger;
         _apiController = apiController;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public bool IsChannelActive
@@ -59,91 +66,99 @@ internal sealed class AvailabilitySubscriptionClient : IDisposable
     {
         lock (_stateLock)
         {
+            _generation++;
+            _acknowledgedNearby = new(StringComparer.Ordinal);
+            _acknowledgedProximity = new(StringComparer.Ordinal);
             _state = PairingAvailabilitySubscriptionState.Idle;
             _pushChannelAvailable = false;
             _lastLocation = null;
         }
     }
 
-    public void ResetLocation()
-    {
-        lock (_stateLock)
-        {
-            _lastLocation = null;
-        }
-    }
+    public void ResetLocation() => ResetConnection();
 
     public async Task<bool> UpdateAsync(LocationInfo location,
-        IReadOnlyCollection<string> nearbySnapshot, IReadOnlyCollection<string> entered,
-        IReadOnlyCollection<string> left, IReadOnlyCollection<string> proximitySnapshot,
-        bool proximityChanged, bool force = false, bool forceFullSnapshot = false,
+        IReadOnlyCollection<string> nearbySnapshot, IReadOnlyCollection<string> proximitySnapshot,
+        bool force = false, bool forceFullSnapshot = false,
         CancellationToken cancellationToken = default)
     {
         if (force)
-        {
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
         else if (!await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
-        {
             return PushChannelAvailable;
-        }
 
+        int generation;
+        lock (_stateLock) generation = _generation;
         try
         {
             if (!_apiController.Value.IsConnected && (!force || !await WaitForApiConnectionAsync(cancellationToken).ConfigureAwait(false)))
             {
-                SetState(PairingAvailabilitySubscriptionState.Idle, false, null);
+                MarkUpdateFailed(generation);
                 return false;
             }
 
-            var sendFullSnapshot = forceFullSnapshot || RequiresNewSubscription(location);
-            var nearbyPayload = sendFullSnapshot ? nearbySnapshot : Array.Empty<string>();
-            var addedPayload = sendFullSnapshot ? nearbySnapshot : entered;
-            var removedPayload = left;
-            IReadOnlyCollection<string>? proximityPayload = sendFullSnapshot || proximityChanged
-                ? proximitySnapshot
-                : null;
-
-            if (sendFullSnapshot && nearbyPayload.Count > MaxSubscriptionSnapshot)
+            var nearby = NormalizeSnapshot(nearbySnapshot);
+            var proximity = NormalizeSnapshot(proximitySnapshot);
+            bool replace;
+            string[] added;
+            string[] removed;
+            bool sendProximity;
+            lock (_stateLock)
             {
-                LogSnapshotTrimmed(_logger, MaxSubscriptionSnapshot, nearbyPayload.Count, null);
-                nearbyPayload = nearbyPayload.Take(MaxSubscriptionSnapshot).ToArray();
-                addedPayload = addedPayload.Take(MaxSubscriptionSnapshot).ToArray();
+                if (generation != _generation)
+                    return false;
+                replace = force || forceFullSnapshot || _state != PairingAvailabilitySubscriptionState.Active
+                    || !_lastLocation.HasValue || _lastLocation.Value.ServerId != location.ServerId
+                    || _lastLocation.Value.TerritoryId != location.TerritoryId;
+                added = nearby.Except(_acknowledgedNearby, StringComparer.Ordinal).ToArray();
+                removed = _acknowledgedNearby.Except(nearby, StringComparer.Ordinal).ToArray();
+                sendProximity = replace || !_acknowledgedProximity.SetEquals(proximity);
+                if (!replace && added.Length == 0 && removed.Length == 0 && !sendProximity
+                    && _timeProvider.GetElapsedTime(_lastAcknowledgedTimestamp) < HeartbeatInterval)
+                    return true;
+                if (replace)
+                {
+                    _state = forceFullSnapshot ? PairingAvailabilitySubscriptionState.Resuming : PairingAvailabilitySubscriptionState.Subscribing;
+                    _pushChannelAvailable = false;
+                }
             }
 
-            if (proximityPayload?.Count > MaxSubscriptionSnapshot)
+            var subscription = new PairingAvailabilitySubscriptionDto(location.ServerId, location.TerritoryId,
+                replace ? nearby : Array.Empty<string>(), replace ? Array.Empty<string>() : added,
+                replace ? Array.Empty<string>() : removed)
             {
-                LogSnapshotTrimmed(_logger, MaxSubscriptionSnapshot, proximityPayload.Count, null);
-                proximityPayload = proximityPayload.Take(MaxSubscriptionSnapshot).ToArray();
-            }
-
-            if (!IsChannelActive)
-                SetState(forceFullSnapshot ? PairingAvailabilitySubscriptionState.Resuming : PairingAvailabilitySubscriptionState.Subscribing, false, _lastLocation);
-
-            var subscription = new PairingAvailabilitySubscriptionDto(
-                location.ServerId,
-                location.TerritoryId,
-                nearbyPayload,
-                addedPayload,
-                removedPayload)
-            {
-                ProximityIdents = proximityPayload,
+                ProximityIdents = sendProximity ? proximity : null,
+                ReplaceSnapshot = replace,
             };
-
-            var subscribed = await _apiController.Value.UserSubscribePairingAvailability(subscription)
-                .ConfigureAwait(false);
-
-            SetState(subscribed ? PairingAvailabilitySubscriptionState.Active : PairingAvailabilitySubscriptionState.Idle, subscribed, location);
+            cancellationToken.ThrowIfCancellationRequested();
+            var sentAt = _timeProvider.GetTimestamp();
+            var subscribed = await _apiController.Value.UserSubscribePairingAvailability(subscription).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_stateLock)
+            {
+                if (generation != _generation)
+                    return false;
+                _state = subscribed ? PairingAvailabilitySubscriptionState.Active : PairingAvailabilitySubscriptionState.Idle;
+                _pushChannelAvailable = subscribed;
+                if (subscribed)
+                {
+                    _lastLocation = location;
+                    _acknowledgedNearby = nearby;
+                    _acknowledgedProximity = proximity;
+                    _lastAcknowledgedTimestamp = sentAt;
+                }
+            }
             return subscribed;
         }
         catch (OperationCanceledException)
         {
+            MarkUpdateFailed(generation);
             throw;
         }
         catch (Exception ex)
         {
             LogSubscriptionUpdateFailed(_logger, ex);
-            SetState(PairingAvailabilitySubscriptionState.Idle, false, _lastLocation);
+            MarkUpdateFailed(generation);
             return false;
         }
         finally
@@ -152,19 +167,34 @@ internal sealed class AvailabilitySubscriptionClient : IDisposable
         }
     }
 
+    private HashSet<string> NormalizeSnapshot(IReadOnlyCollection<string> snapshot)
+    {
+        var normalized = snapshot.Where(ident => !string.IsNullOrWhiteSpace(ident))
+            .ToHashSet(StringComparer.Ordinal);
+        if (normalized.Count <= MaxSubscriptionSnapshot)
+            return normalized;
+        LogSnapshotTrimmed(_logger, MaxSubscriptionSnapshot, normalized.Count, null);
+        return normalized.Order(StringComparer.Ordinal).Take(MaxSubscriptionSnapshot).ToHashSet(StringComparer.Ordinal);
+    }
+
+    private void MarkUpdateFailed(int generation)
+    {
+        lock (_stateLock)
+        {
+            if (generation != _generation)
+                return;
+            _state = PairingAvailabilitySubscriptionState.Idle;
+            _pushChannelAvailable = false;
+        }
+    }
+
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        if (!IsChannelActive)
-        {
-            ResetConnection();
-            return;
-        }
-
+        ResetConnection();
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            SetState(PairingAvailabilitySubscriptionState.Stopping, PushChannelAvailable, _lastLocation);
-            if (_apiController.Value.IsConnected)
+            if (_apiController.IsValueCreated && _apiController.Value.IsConnected)
                 await _apiController.Value.UserUnsubscribePairingAvailability().ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -173,28 +203,8 @@ internal sealed class AvailabilitySubscriptionClient : IDisposable
         }
         finally
         {
-            SetState(PairingAvailabilitySubscriptionState.Idle, false, null);
+            ResetConnection();
             _gate.Release();
-        }
-    }
-
-    private bool RequiresNewSubscription(LocationInfo location)
-    {
-        lock (_stateLock)
-        {
-            return !_lastLocation.HasValue
-                || _lastLocation.Value.ServerId != location.ServerId
-                || _lastLocation.Value.TerritoryId != location.TerritoryId;
-        }
-    }
-
-    private void SetState(PairingAvailabilitySubscriptionState state, bool pushChannelAvailable, LocationInfo? location)
-    {
-        lock (_stateLock)
-        {
-            _state = state;
-            _pushChannelAvailable = pushChannelAvailable;
-            _lastLocation = location;
         }
     }
 
@@ -224,5 +234,4 @@ internal enum PairingAvailabilitySubscriptionState
     Subscribing,
     Active,
     Resuming,
-    Stopping,
 }

@@ -48,12 +48,7 @@ public sealed partial class EditProfileUi
     }
 
     private Dalamud.Interface.Textures.TextureWraps.IDalamudTextureWrap? GetBuilderPreviewTexture(string hash)
-    {
-        if (_imageTransferService.TryGetImage(hash, out var bytes)) return _textureService.GetProfileImage(hash, bytes);
-        if (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)) return null;
-        var source = Path.Combine(_configService.ConfigurationDirectory, "rp-profile-draft-images", hash + ".png");
-        return File.Exists(source) ? _textureService.GetProfileFile(hash, source) : null;
-    }
+        => _imageTransferService.TryGetImage(hash, out var bytes) ? _textureService.GetProfileImage(hash, bytes) : null;
 
     private void OpenBuilderImageDialog(bool background)
     {
@@ -81,9 +76,7 @@ public sealed partial class EditProfileUi
         if (!validation.IsValid) throw new InvalidDataException("Select a valid PNG within the image size and resolution limits.");
         var reply = await _imageTransferService.UploadImageAsync(bytes, background ? ImageKind.ProfileBackground : ImageKind.ProfileGallery, CancellationToken.None).ConfigureAwait(false)
             ?? throw new InvalidDataException("Image upload did not complete.");
-        var directory = Path.Combine(_configService.ConfigurationDirectory, "rp-profile-draft-images");
-        Directory.CreateDirectory(directory);
-        await File.WriteAllBytesAsync(Path.Combine(directory, reply.Hash + ".png"), bytes).ConfigureAwait(false);
+        await _imageTransferService.SaveDraftImageSourceAsync(reply.Hash, bytes, CancellationToken.None).ConfigureAwait(false);
         return (reply, bytes, background);
     }
 
@@ -101,11 +94,12 @@ public sealed partial class EditProfileUi
             if (ImGui.Button("Restore and publish") && !IsBusy)
             {
                 var restore = new ProfileRevisionRestoreDto(revision.Revision, _session.LoadedRevision, _session.LoadedIdent);
-                _ = _publishOperation.Run(async () =>
+                var editEpoch = _webEditEpoch;
+                _ = Snowcloak.Core.Profiles.ProfileOperationTask.ObserveAsync(_publishOperation.Run(async () =>
                 {
                     var saved = await _apiController.CharacterProfileHistoryRestore(restore).ConfigureAwait(false);
-                    return new PublishedProfileResult(saved, saved.Document.CharacterName, false);
-                });
+                    return new PublishedProfileResult(saved, saved.Document.CharacterName, false, editEpoch);
+                }));
             }
             ImGui.PopID();
         }
@@ -137,7 +131,7 @@ public sealed partial class EditProfileUi
         {
             _historyDocument = null;
             if (history.IsCompletedSuccessfully && _historyDocumentIdent == _session.LoadedIdent)
-            { _session.ReplaceDocument(history.Result, markDirty: true); SetStatus("Revision loaded into draft. Publish when ready."); }
+            { LoadDocument(history.Result, markDirty: true); SetStatus("Revision loaded into draft. Publish when ready."); }
             else if (history.IsFaulted) SetStatus("Could not load that revision.", true);
         }
     }

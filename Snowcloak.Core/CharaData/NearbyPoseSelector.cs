@@ -11,7 +11,8 @@ public sealed record NearbyPoseCandidate<TPose>(
     bool HasPoseData,
     bool HasWorldData,
     LocationInfo Location,
-    Vector3 Position);
+    Vector3 Position,
+    string Note = "");
 
 public sealed record NearbyPoseContext(
     LocationInfo CurrentLocation,
@@ -20,7 +21,6 @@ public sealed record NearbyPoseContext(
     Vector3 CameraPosition,
     Vector3 CameraLookAt,
     string NoteFilter,
-    string ConfiguredNote,
     bool IgnoreHousingLimits,
     bool OnlyCurrentServer,
     bool ShowOwnData,
@@ -49,7 +49,7 @@ public static class NearbyPoseSelector
                 continue;
             }
 
-            if (hasNoteFilter && !MatchesNoteFilter(candidate.Uploader, context.NoteFilter, context.ConfiguredNote))
+            if (hasNoteFilter && !MatchesNoteFilter(candidate.Uploader, context.NoteFilter, candidate.Note))
             {
                 continue;
             }
@@ -111,12 +111,12 @@ public static class NearbyPoseSelector
         return CalculateYawDegrees(directionFacingXz);
     }
 
-    private static bool MatchesNoteFilter(UserData uploader, string noteFilter, string configuredNote)
+    private static bool MatchesNoteFilter(UserData uploader, string noteFilter, string note)
     {
         var alias = uploader.Alias ?? string.Empty;
         return alias.Contains(noteFilter, StringComparison.OrdinalIgnoreCase)
             || uploader.UID.Contains(noteFilter, StringComparison.OrdinalIgnoreCase)
-            || configuredNote.Contains(noteFilter, StringComparison.OrdinalIgnoreCase);
+            || note.Contains(noteFilter, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsSamePlayablePlace(LocationInfo poseLocation, NearbyPoseContext context)

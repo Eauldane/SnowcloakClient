@@ -56,12 +56,42 @@ public sealed class RpNotesCache
         return result.ToArray();
     }
     public void Save<T>(string scope, string key, T value)
+        => SaveBatch(scope, [KeyValuePair.Create(key, value)]);
+    public void SaveBatch<T>(string scope, IEnumerable<KeyValuePair<string, T>> values)
     {
-        using var db = Open(); using var transaction = db.BeginTransaction(); using var cmd = db.CreateCommand();
+        var serialized = values.ToDictionary(value => value.Key, value => JsonSerializer.Serialize(value.Value), StringComparer.Ordinal);
+        if (serialized.Count == 0) return;
+        using var db = Open();
+        using (var read = db.CreateCommand())
+        {
+            read.CommandText = "SELECT key,value FROM notes_state WHERE scope=$scope;";
+            read.Parameters.AddWithValue("$scope", scope);
+            if (serialized.Count == 1)
+            {
+                read.CommandText = "SELECT key,value FROM notes_state WHERE scope=$scope AND key=$key;";
+                read.Parameters.AddWithValue("$key", serialized.Keys.Single());
+            }
+            using var reader = read.ExecuteReader();
+            while (reader.Read())
+            {
+                var key = reader.GetString(0);
+                if (serialized.TryGetValue(key, out var value) && string.Equals(value, reader.GetString(1), StringComparison.Ordinal))
+                    serialized.Remove(key);
+            }
+        }
+        if (serialized.Count == 0) return;
+        using var transaction = db.BeginTransaction(); using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = "INSERT INTO notes_state(scope,key,value) VALUES($scope,$key,$value) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value;";
-        cmd.Parameters.AddWithValue("$scope", scope); cmd.Parameters.AddWithValue("$key", key);
-        cmd.Parameters.AddWithValue("$value", JsonSerializer.Serialize(value)); cmd.ExecuteNonQuery(); transaction.Commit();
+        cmd.CommandText = "INSERT INTO notes_state(scope,key,value) VALUES($scope,$key,$value) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value WHERE notes_state.value <> excluded.value;";
+        cmd.Parameters.AddWithValue("$scope", scope);
+        var keyParameter = cmd.Parameters.Add("$key", SqliteType.Text);
+        var valueParameter = cmd.Parameters.Add("$value", SqliteType.Text);
+        foreach (var value in serialized)
+        {
+            keyParameter.Value = value.Key; valueParameter.Value = value.Value;
+            cmd.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
     public void Delete(string scope)
     {

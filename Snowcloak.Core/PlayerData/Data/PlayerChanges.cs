@@ -4,11 +4,11 @@ public enum PlayerChanges
 {
     ModFiles = 1,
     ModManip = 2,
-    Glamourer = 3,
-    Customize = 4,
-    Heels = 5,
-    Honorific = 7,
+    Appearance = 3,
+    Morphs = 4,
+    Positionals = 5,
+    Title = 7,
     ForcedRedraw = 8,
     Moodles = 9,
-    PetNames = 10,
+    Pet = 10,
 }

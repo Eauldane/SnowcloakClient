@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging;
 using Snowcloak.Services;
 using System.Numerics;
 using System.Text.Json.Nodes;
-﻿using Brio.API;
+using Brio.API;
 
 using ElezenTools.Services;
 
@@ -83,20 +83,20 @@ public sealed class IpcCallerBrio : IIpcCaller
         return await Service.RunOnFrameworkAsync(() => _spawnActor.Invoke(Brio.API.Enums.SpawnFlags.Default, true)).ConfigureAwait(false);
     }
 
-    public async Task<bool> DespawnActorAsync(nint address)
+    public async Task<bool> DespawnActorAsync(nint address, Func<bool>? current = null)
     {
         if (!APIAvailable) return false;
         var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
         if (gameObject == null) return false;
         return await Service.RunOnFrameworkAsync(() =>
         {
-            if (!_dalamudUtilService.IsGameObjectPresent(address)) return false;
+            if (current?.Invoke() == false || !_dalamudUtilService.IsGameObjectPresent(address)) return false;
             _logger.LogDebug("Despawning Brio Actor {actor}", gameObject.Name.TextValue);
             return _despawnActor.Invoke(gameObject);
         }).ConfigureAwait(false);
     }
 
-    public async Task<bool> ApplyTransformAsync(nint address, WorldData data)
+    public async Task<bool> ApplyTransformAsync(nint address, WorldData data, Func<bool>? current = null)
     {
         if (!APIAvailable) return false;
         var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
@@ -104,7 +104,7 @@ public sealed class IpcCallerBrio : IIpcCaller
 
         return await Service.RunOnFrameworkAsync(() =>
         {
-            if (!_dalamudUtilService.IsGameObjectPresent(address)) return false;
+            if (current?.Invoke() == false || !_dalamudUtilService.IsGameObjectPresent(address)) return false;
             _logger.LogDebug("Applying Transform to Actor {actor}", gameObject.Name.TextValue);
             return _setModelTransform.Invoke(gameObject,
                 new Vector3(data.PositionX, data.PositionY, data.PositionZ),
@@ -113,14 +113,14 @@ public sealed class IpcCallerBrio : IIpcCaller
         }).ConfigureAwait(false);
     }
 
-    public async Task<WorldData> GetTransformAsync(nint address)
+    public async Task<WorldData> GetTransformAsync(nint address, bool strict = false)
     {
-        if (!APIAvailable) return default;
+        if (!APIAvailable) { if (strict) throw new InvalidOperationException("Gpose provider is unavailable."); return default; }
         var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
-        if (gameObject == null) return default;
+        if (gameObject == null) { if (strict) throw new InvalidOperationException("Gpose actor is unavailable."); return default; }
         var data = await Service.RunOnFrameworkAsync(() =>
             _dalamudUtilService.IsGameObjectPresent(address) ? _getModelTransform.Invoke(gameObject) : default).ConfigureAwait(false);
-        if (data.Item1 == null || data.Item2 == null || data.Item3 == null) return default;
+        if (data.Item1 == null || data.Item2 == null || data.Item3 == null) { if (strict) throw new InvalidOperationException("Gpose world capture failed."); return default; }
 
         return new WorldData()
         {
@@ -147,7 +147,7 @@ public sealed class IpcCallerBrio : IIpcCaller
             _dalamudUtilService.IsGameObjectPresent(address) ? _getPoseAsJson.Invoke(gameObject) : null).ConfigureAwait(false);
     }
 
-    public async Task<bool> SetPoseAsync(nint address, string pose)
+    public async Task<bool> SetPoseAsync(nint address, string pose, Func<bool>? current = null)
     {
         if (!APIAvailable) return false;
         var gameObject = await _dalamudUtilService.CreateGameObjectAsync(address).ConfigureAwait(false);
@@ -172,7 +172,7 @@ public sealed class IpcCallerBrio : IIpcCaller
         
         return await Service.RunOnFrameworkAsync(() =>
         {
-            if (!_dalamudUtilService.IsGameObjectPresent(address)) return false;
+            if (current?.Invoke() == false || !_dalamudUtilService.IsGameObjectPresent(address)) return false;
             _logger.LogDebug("Setting Pose to Actor {actor}", gameObject.Name.TextValue);
             _freezeActor.Invoke(gameObject);
             _freezePhysics.Invoke();

@@ -30,8 +30,8 @@ public static partial class BbCodeParser
         List<BbCodeElement> elements = [];
         var truncatedInput = input.Length > MaxInputLength ? input[..MaxInputLength] : input;
         var sanitizedInput = truncatedInput.Replace("\r", string.Empty);
-        var styleStack = new Stack<BbCodeStyle>();
-        styleStack.Push(DefaultStyle);
+        var styleStack = new Stack<(string Tag, BbCodeStyle Style)>();
+        styleStack.Push((string.Empty, DefaultStyle));
 
         var listStack = new Stack<ListContext>();
         var imageCount = 0;
@@ -48,80 +48,87 @@ public static partial class BbCodeParser
             var match = TagRegex().Match(sanitizedInput, currentIndex);
             if (!match.Success)
             {
-                AddText(span[currentIndex..].ToString(), styleStack.Peek(), knownEmotes, elements);
+                AddText(span[currentIndex..].ToString(), styleStack.Peek().Style, knownEmotes, elements);
                 break;
             }
 
             if (match.Index > currentIndex)
             {
-                AddText(span[currentIndex..match.Index].ToString(), styleStack.Peek(), knownEmotes, elements);
+                AddText(span[currentIndex..match.Index].ToString(), styleStack.Peek().Style, knownEmotes, elements);
             }
 
             var tagName = match.Groups[2].Value.ToLowerInvariant();
+            if (tagName == "colour") tagName = "color";
             var tagArgument = match.Groups[3].Value;
             var isClosingTag = !string.IsNullOrEmpty(match.Groups[1].Value);
             currentIndex = match.Index + match.Length;
 
             if (isClosingTag)
             {
-                if (IsListTag(tagName) && listStack.Count > 0)
+                if (styleStack.Count > 1 && styleStack.Peek().Tag == tagName)
                 {
-                    listStack.Pop();
-                }
-                
-                if (styleStack.Count > 1)
-                {
+                    if (IsListTag(tagName)) listStack.Pop();
                     styleStack.Pop();
                 }
+                else
+                    AddText(match.Value, styleStack.Peek().Style, knownEmotes, elements);
+                continue;
+            }
 
+            if (IsStyleTag(tagName) && (styleStack.Count >= MaxStyleDepth
+                || IsListTag(tagName) && listStack.Count >= MaxListDepth))
+            {
+                var end = IndexAfterBalancedClosingTag(sanitizedInput, currentIndex, tagName);
+                AddText(sanitizedInput[match.Index..end], styleStack.Peek().Style, knownEmotes, elements);
+                currentIndex = end;
                 continue;
             }
 
             switch (tagName)
             {
                 case "b":
-                    PushStyle(styleStack, styleStack.Peek() with { Bold = true });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Bold = true });
                     break;
                 case "i":
-                    PushStyle(styleStack, styleStack.Peek() with { Italic = true });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Italic = true });
                     break;
                 case "u":
-                    PushStyle(styleStack, styleStack.Peek() with { Underline = true });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Underline = true });
                     break;
                 case "color":
                 case "colour":
                     if (TryParseColor(tagArgument, out var color))
                     {
-                        PushStyle(styleStack, styleStack.Peek() with { Color = color });
+                        PushStyle(styleStack, tagName, styleStack.Peek().Style with { Color = color });
                     }
                     else
                     {
-                        PushStyle(styleStack, styleStack.Peek());
+                        PushStyle(styleStack, tagName, styleStack.Peek().Style);
                     }
                     break;
                 case "size":
                     if (TryParseSize(tagArgument, out var sizePx, out var scale))
                     {
-                        PushStyle(styleStack, styleStack.Peek() with { FontSize = sizePx, FontScale = scale });
+                        PushStyle(styleStack, tagName, styleStack.Peek().Style with { FontSize = sizePx, FontScale = scale });
                     }
                     else
                     {
-                        PushStyle(styleStack, styleStack.Peek());
+                        PushStyle(styleStack, tagName, styleStack.Peek().Style);
                     }
 
                     break;
                 case "center":
-                    PushStyle(styleStack, styleStack.Peek() with { Alignment = BbCodeAlignment.Center });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Alignment = BbCodeAlignment.Center });
                     break;
                 case "right":
-                    PushStyle(styleStack, styleStack.Peek() with { Alignment = BbCodeAlignment.Right });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Alignment = BbCodeAlignment.Right });
                     break;
                 case "align":
-                    PushStyle(styleStack, styleStack.Peek() with { Alignment = ParseAlignment(tagArgument) });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Alignment = ParseAlignment(tagArgument) });
                     break;
                 case "url":
                     var url = string.IsNullOrWhiteSpace(tagArgument) ? null : tagArgument.Trim();
-                    PushStyle(styleStack, styleStack.Peek() with { Url = url, UseTextAsUrl = string.IsNullOrWhiteSpace(url), Underline = true });
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style with { Url = url, UseTextAsUrl = string.IsNullOrWhiteSpace(url), Underline = true });
                     break;
                 case "img":
                     var closingIndex = IndexOfClosingTag(sanitizedInput, currentIndex, "img");
@@ -129,44 +136,44 @@ public static partial class BbCodeParser
                     {
                         if (imageCount >= MaxImages)
                         {
-                            AddText(sanitizedInput[match.Index..(closingIndex + "[/img]".Length)], styleStack.Peek(), knownEmotes, elements);
+                            AddText(sanitizedInput[match.Index..(closingIndex + "[/img]".Length)], styleStack.Peek().Style, knownEmotes, elements);
                             currentIndex = closingIndex + "[/img]".Length;
                             break;
                         }
 
                         var source = sanitizedInput[currentIndex..closingIndex];
-                        elements.Add(new BbCodeImageElement(source.Trim(), styleStack.Peek()));
+                        elements.Add(new BbCodeImageElement(source.Trim(), styleStack.Peek().Style));
                         imageCount++;
                         currentIndex = closingIndex + "[/img]".Length;
                     }
                     else
                     {
-                        AddText(match.Value, styleStack.Peek(), knownEmotes, elements);
+                        AddText(match.Value, styleStack.Peek().Style, knownEmotes, elements);
                     }
                     break;
                 case "list":
                     PushList(listStack, ParseListContext(tagArgument));
-                    PushStyle(styleStack, styleStack.Peek());
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style);
                     break;
                 case "ul":
                     PushList(listStack, new ListContext(ListKind.Unordered, 1));
-                    PushStyle(styleStack, styleStack.Peek());
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style);
                     break;
                 case "ol":
                     PushList(listStack, ParseListContext(tagArgument, ListKind.Decimal));
-                    PushStyle(styleStack, styleStack.Peek());
+                    PushStyle(styleStack, tagName, styleStack.Peek().Style);
                     break;
                 case "*":
                     if (listStack.Count == 0)
                     {
-                        AddText(match.Value, styleStack.Peek(), knownEmotes, elements);
+                        AddText(match.Value, styleStack.Peek().Style, knownEmotes, elements);
                         break;
                     }
 
-                    AddListItem(elements, styleStack.Peek(), listStack);
+                    AddListItem(elements, styleStack.Peek().Style, listStack);
                     break;
                 default:
-                    AddText(match.Value, styleStack.Peek(), knownEmotes, elements);
+                    AddText(match.Value, styleStack.Peek().Style, knownEmotes, elements);
                     break;
             }
         }
@@ -174,16 +181,27 @@ public static partial class BbCodeParser
         return elements;
     }
 
-    private static void PushStyle(Stack<BbCodeStyle> styleStack, BbCodeStyle style)
-    {
-        if (styleStack.Count >= MaxStyleDepth) return;
-        styleStack.Push(style);
-    }
+    private static void PushStyle(Stack<(string Tag, BbCodeStyle Style)> styleStack, string tag, BbCodeStyle style)
+        => styleStack.Push((tag, style));
 
     private static void PushList(Stack<ListContext> listStack, ListContext context)
+        => listStack.Push(context);
+
+    private static bool IsStyleTag(string tag)
+        => tag is "b" or "i" or "u" or "color" or "size" or "center" or "right" or "align" or "url" or "list" or "ul" or "ol";
+
+    private static int IndexAfterBalancedClosingTag(string input, int start, string tag)
     {
-        if (listStack.Count >= MaxListDepth) return;
-        listStack.Push(context);
+        var depth = 1;
+        for (var match = TagRegex().Match(input, start); match.Success; match = match.NextMatch())
+        {
+            var name = match.Groups[2].Value.ToLowerInvariant();
+            if (name == "colour") name = "color";
+            if (name != tag) continue;
+            depth += match.Groups[1].Length > 0 ? -1 : 1;
+            if (depth == 0) return match.Index + match.Length;
+        }
+        return input.Length;
     }
 
     private static void AddText(string text, BbCodeStyle style, ISet<string> knownEmotes, List<BbCodeElement> elements)
@@ -328,11 +346,11 @@ public static partial class BbCodeParser
             return new ListContext(ListKind.Decimal, numeric);
         }
 
+        if (trimmed is "A" or "A+") return new ListContext(ListKind.UpperAlpha, 1);
         return trimmed.ToLowerInvariant() switch
         {
             "a" => new ListContext(ListKind.LowerAlpha, 1),
             "a+" => new ListContext(ListKind.LowerAlpha, 1),
-            "A" => new ListContext(ListKind.UpperAlpha, 1),
             _ => new ListContext(defaultKind, 1),
             
         };

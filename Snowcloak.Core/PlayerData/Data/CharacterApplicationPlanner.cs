@@ -24,7 +24,7 @@ public static class CharacterApplicationPlanner
     {
         foreach (var objectKind in Enum.GetValues<ObjectKind>())
         {
-            if (oldData.FileReplacements.ContainsKey(objectKind) && newData.FileReplacements.ContainsKey(objectKind))
+            if (newData.ResourceData.ContainsKey(objectKind) || oldData.ResourceData.ContainsKey(objectKind) || oldData.FileReplacements.ContainsKey(objectKind) && newData.FileReplacements.ContainsKey(objectKind))
             {
                 changes.Add(objectKind, PlayerChanges.ModFiles);
                 changes.Add(objectKind, PlayerChanges.ForcedRedraw);
@@ -39,12 +39,12 @@ public static class CharacterApplicationPlanner
     {
         foreach (var objectKind in Enum.GetValues<ObjectKind>())
         {
-            if (oldData.GlamourerData.ContainsKey(objectKind) && newData.GlamourerData.ContainsKey(objectKind))
-                changes.Add(objectKind, PlayerChanges.Glamourer);
+            if (newData.AppearanceData.ContainsKey(objectKind) || oldData.AppearanceData.ContainsKey(objectKind) || oldData.GlamourerData.ContainsKey(objectKind) && newData.GlamourerData.ContainsKey(objectKind))
+                changes.Add(objectKind, PlayerChanges.Appearance);
 
             newData.CustomizePlusData.TryGetValue(objectKind, out var customizePlusData);
-            if (!string.IsNullOrEmpty(customizePlusData))
-                changes.Add(objectKind, PlayerChanges.Customize);
+            if (newData.MorphsData.ContainsKey(objectKind) || oldData.MorphsData.ContainsKey(objectKind) || !string.IsNullOrEmpty(customizePlusData))
+                changes.Add(objectKind, PlayerChanges.Morphs);
         }
 
         AddForcedPlayerCustomization(changes, newData);
@@ -52,16 +52,16 @@ public static class CharacterApplicationPlanner
 
     private static void AddForcedPlayerCustomization(CharacterDataChangeSet changes, CharacterData newData)
     {
-        if (!string.IsNullOrEmpty(newData.HeelsData))
-            changes.Add(ObjectKind.Player, PlayerChanges.Heels);
+        if (newData.PositionalsData.Count > 0 || !string.IsNullOrEmpty(newData.HeelsData))
+            changes.Add(ObjectKind.Player, PlayerChanges.Positionals);
 
-        if (!string.IsNullOrEmpty(newData.HonorificData))
-            changes.Add(ObjectKind.Player, PlayerChanges.Honorific);
+        if (newData.TitleData.Count > 0 || !string.IsNullOrEmpty(newData.HonorificData))
+            changes.Add(ObjectKind.Player, PlayerChanges.Title);
 
-        if (!string.IsNullOrEmpty(newData.PetNamesData))
-            changes.Add(ObjectKind.Player, PlayerChanges.PetNames);
+        if (newData.PetData.Count > 0 || !string.IsNullOrEmpty(newData.PetNamesData))
+            changes.Add(ObjectKind.Player, PlayerChanges.Pet);
 
-        if (!string.IsNullOrEmpty(newData.MoodlesData))
+        if (newData.StatusDisplaysData.Count > 0 || !string.IsNullOrEmpty(newData.MoodlesData))
             changes.Add(ObjectKind.Player, PlayerChanges.Moodles);
     }
 }

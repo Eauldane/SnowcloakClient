@@ -10,6 +10,15 @@ namespace Snowcloak.Configuration.Configurations;
 [Serializable]
 public class SnowcloakConfig : ISnowcloakConfiguration
 {
+    public string MorphsProvider { get; set; } = string.Empty;
+    public string TitleProvider { get; set; } = string.Empty;
+    public string PetProvider { get; set; } = string.Empty;
+    public string PositionalsProvider { get; set; } = string.Empty;
+    public string GposeProvider { get; set; } = string.Empty;
+    public bool EnableKtisisBrioInterop { get; set; }
+    public string StatusDisplaysProvider { get; set; } = string.Empty;
+    public string AppearanceProvider { get; set; } = string.Empty;
+    public string ResourceProvider { get; set; } = string.Empty;
     public bool EnableTemporaryPartyAppearance { get; set; } = false;
     public bool EnableTemporaryPartyAllianceAppearance { get; set; } = false;
     public AppearanceCategoryMask TemporaryPartySendCategories { get; set; } = AppearanceCategoryMask.PlayerVisual;
@@ -72,6 +81,8 @@ public class SnowcloakConfig : ISnowcloakConfiguration
     public bool ShowSyncshellOfflineUsersSeparately { get; set; } = true;
     public bool GroupUpSyncshells { get; set; } = true;
     public bool ShowOnlineNotifications { get; set; } = false;
+    public bool ShowReleaseNotesAfterUpdates { get; set; } = true;
+    public System.Version? LastAcknowledgedReleaseNotesVersion { get; set; }
     public bool ShowOnlineNotificationsOnlyForIndividualPairs { get; set; } = true;
     public bool ShowOnlineNotificationsOnlyForNamedPairs { get; set; } = false;
     public bool ShowTransferBars { get; set; } = true;

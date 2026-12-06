@@ -19,9 +19,11 @@ public sealed class FileDownloadNegativeCache
 {
     private readonly ConcurrentDictionary<string, FileDownloadNegativeEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
 
-    public bool TryGet(string hash, out FileDownloadNegativeEntry entry)
+    private static string Key(string scope, string hash) => scope + "|" + hash.ToUpperInvariant();
+
+    public bool TryGet(string scope, string hash, out FileDownloadNegativeEntry entry)
     {
-        var normalised = hash.ToUpperInvariant();
+        var normalised = Key(scope, hash);
         if (_entries.TryGetValue(normalised, out entry!))
         {
             if (entry.ExpiresAt > DateTimeOffset.UtcNow)
@@ -36,22 +38,22 @@ public sealed class FileDownloadNegativeCache
         return false;
     }
 
-    public FileDownloadNegativeEntry Record(string hash, FileDownloadNegativeReason reason, TimeSpan lifetime,
+    public FileDownloadNegativeEntry Record(string scope, string hash, FileDownloadNegativeReason reason, TimeSpan lifetime,
         string message, int? queuePosition = null)
     {
-        var normalised = hash.ToUpperInvariant();
+        var normalised = Key(scope, hash);
         var boundedLifetime = lifetime <= TimeSpan.Zero ? TimeSpan.FromSeconds(5) : lifetime;
-        var entry = new FileDownloadNegativeEntry(normalised, reason, DateTimeOffset.UtcNow.Add(boundedLifetime),
+        var entry = new FileDownloadNegativeEntry(hash.ToUpperInvariant(), reason, DateTimeOffset.UtcNow.Add(boundedLifetime),
             message, queuePosition);
         return _entries.AddOrUpdate(normalised, entry, (_, current) => current.ExpiresAt >= entry.ExpiresAt ? current : entry);
     }
 
-    public void Clear(string hash) => _entries.TryRemove(hash, out _);
+    public void Clear(string scope, string hash) => _entries.TryRemove(Key(scope, hash), out _);
 
-    public void ClearMissing(string hash)
+    public void ClearMissing(string scope, string hash)
     {
         ArgumentNullException.ThrowIfNull(hash);
-        var normalised = hash.ToUpperInvariant();
+        var normalised = Key(scope, hash);
         if (_entries.TryGetValue(normalised, out var entry)
             && entry.Reason == FileDownloadNegativeReason.Missing)
         {

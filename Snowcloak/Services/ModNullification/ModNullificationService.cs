@@ -1,8 +1,12 @@
+using System.Collections.Immutable;
+using CommonSync.Contracts;
+using Snowcloak.API.CommonSync;
 using Microsoft.Extensions.Logging;
 using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.Configuration;
 using Snowcloak.Core.ModNullification;
+using Snowcloak.Core.Appearance;
 using Snowcloak.PlayerData.Moodles;
 
 namespace Snowcloak.Services.ModNullification;
@@ -38,6 +42,7 @@ public sealed class ModNullificationService
             kinds |= ModNullificationKind.Vfx;
             _logger.LogDebug("Nullified {count} custom VFX replacements", removedVfxCount);
         }
+        if (config.NullifyVfx && StatusDisplaysProjection.SuppressCustomVfx(data)) kinds |= ModNullificationKind.Vfx;
 
         var removedSfxCount = config.NullifySfx ? RemoveFileReplacements(data, ".scd") : 0;
         if (removedSfxCount > 0)
@@ -50,7 +55,17 @@ public sealed class ModNullificationService
         var evaluation = default(HeightEvaluation);
         if (nullifyAllHeightMods || ShouldNullifyHeight(data, out evaluation))
         {
-            if (PenumbraMetaManipulationCodec.TryRemoveHeightEntries(data.ManipulationData, out var filteredManipulations, out var removedCount))
+            if (data.ResourceData.Count != 0)
+            {
+                foreach (var kind in data.ResourceData.Keys.ToArray())
+                {
+                    var state = ResourceState.Decode(data.ResourceData[kind], kind);
+                    var edits = state.Metadata.Edits.Where(edit => edit is not RspEdit rsp || rsp.Attribute is not (0 or 1 or 4 or 5)).ToImmutableArray();
+                    if (edits.Length != state.Metadata.Edits.Length) kinds |= ModNullificationKind.Height;
+                    data.ResourceData[kind] = new ResourceState(new((uint)kind, [new(state.Files), new(new MetadataBody(edits))])).Encode();
+                }
+            }
+            else if (PenumbraMetaManipulationCodec.TryRemoveHeightEntries(data.ManipulationData, out var filteredManipulations, out var removedCount))
             {
                 if (removedCount > 0)
                 {
@@ -92,6 +107,7 @@ public sealed class ModNullificationService
         }
 
         data.MoodlesData = composedMoodlesData;
+        StatusDisplaysProjection.SetPlayer(data, StatusDisplaysSourceCodec.Decode(composedMoodlesData));
         return true;
     }
 
@@ -105,23 +121,28 @@ public sealed class ModNullificationService
             return false;
         }
 
-        if (!data.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData)
-            || !GlamourerAppearanceReader.TryRead(glamourerData, out var appearance)
-            || !appearance.Clan.HasValue
-            || !appearance.Gender.HasValue
-            || !appearance.Height.HasValue)
+        GlamourerAppearance appearance;
+        IReadOnlyDictionary<RspIdentifier, float> rspEntries;
+        if (data.AppearanceData.TryGetValue(ObjectKind.Player, out var domain))
         {
-            return false;
+            var customization = AppearanceState.Decode(domain, ObjectKind.Player).Actor.Modules.Select(m => m.Body).OfType<CustomizationBody>().SingleOrDefault();
+            if (customization is not { Representation: 0 }) return false;
+            appearance = new(customization.Values[1], customization.Values[0], customization.Values[4], customization.Values[3]);
+            rspEntries = data.ResourceData.TryGetValue(ObjectKind.Player, out var resources)
+                ? ResourceState.Decode(resources, ObjectKind.Player).Metadata.Edits.OfType<RspEdit>()
+                    .Where(e => e.Attribute is 0 or 1 or 4 or 5).ToDictionary(e => new RspIdentifier(e.SubRace, (RspModifier)e.Attribute), e => e.Value)
+                : new Dictionary<RspIdentifier, float>();
+        }
+        else
+        {
+            if (!data.GlamourerData.TryGetValue(ObjectKind.Player, out var source)
+                || !GlamourerAppearanceReader.TryRead(source, out appearance)
+                || !appearance.Clan.HasValue || !appearance.Gender.HasValue || !appearance.Height.HasValue
+                || !PenumbraMetaManipulationCodec.TryReadHeightEntries(data.ManipulationData, out rspEntries)) return false;
         }
 
-        if (!PenumbraMetaManipulationCodec.TryReadHeightEntries(data.ManipulationData, out var rspEntries))
-        {
-            _logger.LogWarning("Unable to inspect the received Penumbra manipulation payload for height RSP entries");
-            return false;
-        }
-
-        var clan = appearance.Clan.Value;
-        var female = appearance.Gender.Value != 0;
+        if (appearance.Clan is not { } clan || appearance.Gender is not { } gender || appearance.Height is not { } height) return false;
+        var female = gender != 0;
         var minimumModifier = female ? RspModifier.FemaleMinSize : RspModifier.MaleMinSize;
         var maximumModifier = female ? RspModifier.FemaleMaxSize : RspModifier.MaleMaxSize;
         var minimumIdentifier = new RspIdentifier(clan, minimumModifier);
@@ -142,10 +163,10 @@ public sealed class ModNullificationService
 
         minimum = hasMinimumOverride ? minimum : defaultMinimum;
         maximum = hasMaximumOverride ? maximum : defaultMaximum;
-        var effectiveScale = (maximum - minimum) * appearance.Height.Value / 100f + minimum;
+        var effectiveScale = (maximum - minimum) * height / 100f + minimum;
 
         HeightReference.TryConvertToCentimeters(clan, female, effectiveScale, out var estimatedCentimeters);
-        evaluation = new HeightEvaluation(clan, female, appearance.Height.Value, effectiveScale, estimatedCentimeters);
+        evaluation = new HeightEvaluation(clan, female, height, effectiveScale, estimatedCentimeters);
 
         return config.NullifyHeightAboveNormalMaxPercent
                 && effectiveScale > defaultMaximum * config.HeightNormalMaxPercent / 100f

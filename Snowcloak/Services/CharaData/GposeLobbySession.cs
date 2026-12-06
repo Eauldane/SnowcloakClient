@@ -1,4 +1,5 @@
 using ElezenTools.Services;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Logging;
 using Snowcloak.API.Data;
 using Snowcloak.API.Dto.CharaData;
@@ -18,6 +19,7 @@ namespace Snowcloak.Services.CharaData;
 public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsyncDisposable
 {
     private readonly ApiController _apiController;
+    private readonly CommonSyncDomains _domains;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly CharaDataFileHandler _charaDataFileHandler;
     private readonly CharaDataManager _charaDataManager;
@@ -33,18 +35,28 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
     private CancellationTokenSource? _lobbyCts;
     private CancellationToken _lobbyToken = new(canceled: true);
     private int _disposed;
+    private readonly object _lobbyStateGate = new();
+    private int _lobbyOperationRunning;
+    private int _rejoinRequested;
+    private long _connectionVersion;
+    private long _membershipRevision;
+    private LobbyOperation _retryOperation;
+    private string? _retryLobbyId;
+
+    private enum LobbyOperation { None, Create, Join, Rejoin, Leave, LeaveLocally }
+
 
     public GposeLobbySession(ILogger<GposeLobbySession> logger, SnowMediator mediator,
-        ApiController apiController, IpcCallerBrio brio, DalamudUtilService dalamudUtil, VfxSpawnManager vfxSpawnManager,
+        ApiController apiController, CommonSyncDomains domains, DalamudUtilService dalamudUtil, VfxSpawnManager vfxSpawnManager,
         CharaDataFileHandler charaDataFileHandler, CharaDataManager charaDataManager, IFrameScheduler frameScheduler) : base(logger, mediator)
     {
-        _apiController = apiController;
+        _apiController = apiController; _domains = domains;
         _dalamudUtil = dalamudUtil;
         _charaDataFileHandler = charaDataFileHandler;
         _charaDataManager = charaDataManager;
         _backgroundTasks = new BackgroundTaskTracker(logger);
-        _poseSync = new GposePoseSync(logger, this, brio, dalamudUtil, apiController);
-        _worldSync = new GposeWorldSync(logger, this, brio, dalamudUtil, apiController, vfxSpawnManager);
+        _poseSync = new GposePoseSync(logger, this, domains, dalamudUtil, apiController);
+        _worldSync = new GposeWorldSync(logger, this, domains, dalamudUtil, apiController, vfxSpawnManager);
 
         _tick = frameScheduler.Register("GposeLobbySession", TickInterval.EveryFrame, TickPriority.Low, OnFrameworkUpdate,
             FrameGates.Dead, FrameGates.Zoning, FrameGates.Cutscene);
@@ -57,19 +69,49 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
         Mediator.Subscribe<GPoseLobbyReceivePoseData>(this, msg => _poseSync.OnReceivePose(msg.UserData, msg.PoseData));
         Mediator.Subscribe<GPoseLobbyReceiveWorldData>(this, msg => _worldSync.OnReceiveWorld(msg.UserData, msg.WorldData));
         Mediator.Subscribe<ConnectedMessage>(this, _ => OnConnected());
+        Mediator.Subscribe<DisconnectedMessage>(this, _ => OnConnectionLost());
+        Mediator.Subscribe<ConnectionLostMessage>(this, _ => OnConnectionLost());
+        Mediator.Subscribe<HubReconnectingMessage>(this, _ => OnConnectionLost());
         Mediator.Subscribe<GposeStartMessage>(this, _ => OnEnterGpose());
         Mediator.Subscribe<GposeEndMessage>(this, _ => OnExitGpose());
+        Mediator.Subscribe<CommonSyncProviderSelectionChangedMessage>(this, _ => RefreshGposeProvider());
+        Mediator.Subscribe<IpcStatusChangedMessage>(this, msg =>
+        {
+            if (msg.Status.Name is "Brio" or IpcCallerKtisis.Name) RefreshGposeProvider();
+        });
     }
 
     public string? CurrentGPoseLobbyId { get; private set; }
     public string? LastGPoseLobbyId { get; private set; }
+    public string? LobbyError { get; private set; }
+    public bool IsLobbyOperationRunning => Volatile.Read(ref _lobbyOperationRunning) != 0;
+    public bool LobbyNeedsRecovery { get; private set; }
+    public bool IsLobbyReady => !string.IsNullOrEmpty(CurrentGPoseLobbyId) && !LobbyNeedsRecovery;
+    public bool CanRetryLobbyOperation => _retryOperation != LobbyOperation.None;
+    internal bool PoseSyncAvailable => _domains.GposeTogetherAvailable;
+    internal bool UsesKtisis => _domains.UsesKtisisForGposeTogether;
 
     public IEnumerable<GposeLobbyUserData> UsersInLobby => _usersInLobby.Values;
 
     internal IEnumerable<GposeLobbyUserData> Members => _usersInLobby.Values;
-    internal bool IsInLobby => !string.IsNullOrEmpty(CurrentGPoseLobbyId);
+    internal bool IsInLobby => IsLobbyReady;
     internal bool HasMembers => !_usersInLobby.IsEmpty;
-    internal bool TryGetUser(string uid, out GposeLobbyUserData member) => _usersInLobby.TryGetValue(uid, out member!);
+    internal bool TryGetUser(UserData user, out GposeLobbyUserData member)
+    {
+        lock (_lobbyStateGate)
+        {
+            if (_usersInLobby.TryGetValue(user.UID, out member!)) return true;
+            if (LobbyNeedsRecovery && !string.IsNullOrEmpty(CurrentGPoseLobbyId)
+                && !string.Equals(user.UID, _apiController.UID, StringComparison.Ordinal))
+            {
+                member = new GposeLobbyUserData(user);
+                _usersInLobby[user.UID] = member;
+                _membershipRevision++;
+                return true;
+            }
+            return false;
+        }
+    }
 
     public GposeLocationMatch IsOnSameMapAndServer(GposeLobbyUserData member)
     {
@@ -77,50 +119,170 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
         return GposeLocationComparison.Compare(member.WorldData?.LocationInfo, _worldSync.OwnWorldData?.LocationInfo);
     }
 
-    public void CreateNewLobby()
+    public void CreateNewLobby() => RunLobbyOperation(LobbyOperation.Create);
+
+    public void JoinGPoseLobby(string joinLobbyId) => RunLobbyOperation(LobbyOperation.Join, joinLobbyId.Trim());
+
+    public void LeaveGPoseLobby() => RunLobbyOperation(LobbyOperation.Leave, CurrentGPoseLobbyId);
+
+    public void LeaveGPoseLobbyLocally()
     {
-        _ = _backgroundTasks.Run(async () =>
-        {
-            ClearLobby();
-            var id = await _apiController.GposeLobbyCreate().ConfigureAwait(false);
-            CurrentGPoseLobbyId = id;
-            if (!string.IsNullOrEmpty(id))
-                BeginLobby();
-        }, nameof(CreateNewLobby));
+        if (!_apiController.IsConnected)
+            RunLobbyOperation(LobbyOperation.LeaveLocally, CurrentGPoseLobbyId);
     }
 
-    public void JoinGPoseLobby(string joinLobbyId)
+    public void RetryLobbyOperation()
     {
-        _ = _backgroundTasks.Run(async () =>
+        if (_retryOperation != LobbyOperation.None)
+            RunLobbyOperation(_retryOperation, _retryLobbyId);
+    }
+
+    private void RunLobbyOperation(LobbyOperation operation, string? lobbyId = null)
+    {
+        if (_disposed != 0 || _backgroundTasks.IsStopping
+            || Interlocked.CompareExchange(ref _lobbyOperationRunning, 1, 0) != 0)
+            return;
+
+        _retryOperation = operation;
+        _retryLobbyId = lobbyId;
+        LobbyError = null;
+        if (operation == LobbyOperation.Join)
+            LastGPoseLobbyId = lobbyId;
+        var version = Volatile.Read(ref _connectionVersion);
+        _ = _backgroundTasks.Run(() => ExecuteLobbyOperation(operation, lobbyId, version), nameof(RunLobbyOperation));
+    }
+
+    private async Task ExecuteLobbyOperation(LobbyOperation operation, string? lobbyId, long version)
+    {
+        try
         {
-            var others = await _apiController.GposeLobbyJoin(joinLobbyId).ConfigureAwait(false);
-            ClearLobby();
-            if (others.Count > 0)
+            lock (_lobbyStateGate)
             {
-                CurrentGPoseLobbyId = joinLobbyId;
-                BeginLobby();
-                LastGPoseLobbyId = string.Empty;
-                foreach (var user in others)
-                    AddOrReplaceMember(user);
-                ForceResendOwnData();
+                EnsureLobbyOperationCurrent(version);
+                LobbyNeedsRecovery = true;
+                EndLobby();
+            }
+
+            if (operation is LobbyOperation.Leave or LobbyOperation.LeaveLocally)
+            {
+                if (operation == LobbyOperation.Leave && !await _apiController.GposeLobbyLeave().ConfigureAwait(false))
+                    throw new InvalidOperationException("The server did not accept the lobby leave request.");
+                lock (_lobbyStateGate)
+                {
+                    EnsureLobbyOperationCurrent(version);
+                    LastGPoseLobbyId = lobbyId;
+                    ClearLobbyState(revertCharas: true);
+                    LobbyNeedsRecovery = false;
+                    _retryOperation = LobbyOperation.None;
+                }
+                await ReleaseLobbyActors().ConfigureAwait(false);
+                return;
+            }
+
+            if (operation == LobbyOperation.Create)
+            {
+                lobbyId = await _apiController.GposeLobbyCreate().ConfigureAwait(false);
+                if (string.IsNullOrEmpty(lobbyId))
+                    throw new InvalidOperationException("The server did not create a lobby.");
+                _retryLobbyId = lobbyId;
+                _retryOperation = LobbyOperation.Rejoin;
+                LastGPoseLobbyId = lobbyId;
+            }
+
+            await RestoreLobby(lobbyId!, version).ConfigureAwait(false);
+            _retryOperation = LobbyOperation.None;
+            foreach (var member in Members)
+                if (member.CharaData is { } data)
+                    OnReceiveCharaData(data);
+            try
+            {
                 await PushCharacterDownloadDto().ConfigureAwait(false);
             }
-            else
+            catch (Exception ex)
             {
-                LastGPoseLobbyId = string.Empty;
+                Logger.LogWarning(ex, "Joined GPose lobby but could not prepare character data");
+                LobbyError = "Joined lobby but character data could not be sent";
             }
-        }, nameof(JoinGPoseLobby));
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "GPose lobby operation failed: {operation}", operation);
+            if (_disposed == 0)
+                LobbyError = ex is HubException ? ex.Message : "Lobby request failed.";
+        }
+        finally
+        {
+            bool rejoin;
+            lock (_lobbyStateGate)
+            {
+                Volatile.Write(ref _lobbyOperationRunning, 0);
+                rejoin = Interlocked.Exchange(ref _rejoinRequested, 0) != 0 && _disposed == 0;
+            }
+            if (rejoin) OnConnected();
+        }
     }
 
-    public void LeaveGPoseLobby()
+    private async Task RestoreLobby(string lobbyId, long version)
     {
-        _ = _backgroundTasks.Run(LeaveGPoseLobbyAsync, nameof(LeaveGPoseLobby));
+        while (true)
+        {
+            EnsureLobbyOperationCurrent(version);
+            var revision = Volatile.Read(ref _membershipRevision);
+            var members = await _apiController.GposeLobbyRejoin(lobbyId).ConfigureAwait(false);
+            EnsureLobbyOperationCurrent(version);
+            if (members.Count == 0)
+            {
+                members = await _apiController.GposeLobbyJoin(lobbyId).ConfigureAwait(false);
+                EnsureLobbyOperationCurrent(version);
+            }
+
+            if (!string.Equals(CurrentGPoseLobbyId, lobbyId, StringComparison.Ordinal))
+            {
+                lock (_lobbyStateGate)
+                {
+                    EnsureLobbyOperationCurrent(version);
+                    ClearLobbyState(revertCharas: false);
+                    CurrentGPoseLobbyId = lobbyId;
+                    ReconcileMembers(members);
+                }
+                await ReleaseLobbyActors().ConfigureAwait(false);
+                continue;
+            }
+
+            lock (_lobbyStateGate)
+            {
+                EnsureLobbyOperationCurrent(version);
+                if (revision != _membershipRevision)
+                    continue;
+                ReconcileMembers(members);
+                BeginLobby();
+                LobbyNeedsRecovery = false;
+                LastGPoseLobbyId = string.Empty;
+                ForceResendOwnData();
+                return;
+            }
+        }
+    }
+
+    private void EnsureLobbyOperationCurrent(long version)
+    {
+        if (_disposed != 0 || version != Volatile.Read(ref _connectionVersion))
+            throw new OperationCanceledException("Connection changed during the lobby request.");
+    }
+
+    private async Task ReleaseLobbyActors()
+    {
+        try { await _domains.ReleaseGposeAsync().ConfigureAwait(false); }
+        catch (Exception ex) { Logger.LogWarning(ex, "Failed to release GPose lobby actors"); }
     }
 
     public async Task PushCharacterDownloadDto()
     {
-        var dto = await BuildOwnCharaData().ConfigureAwait(false);
-        if (dto == null) return;
+        if (!IsInLobby) return;
+        var lobbyId = CurrentGPoseLobbyId!;
+        var token = _lobbyToken;
+        var dto = await BuildOwnCharaData(lobbyId).ConfigureAwait(false);
+        if (dto == null || token.IsCancellationRequested || !IsInLobby || !string.Equals(lobbyId, CurrentGPoseLobbyId, StringComparison.Ordinal)) return;
 
         ForceResendOwnData();
         await _apiController.GposeLobbyPushCharacterData(dto).ConfigureAwait(false);
@@ -133,15 +295,15 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
             return;
 
         await _charaDataCreationSemaphore.WaitAsync(_lobbyToken).ConfigureAwait(false);
+        member.BeginCharacterDataUpdate();
         try
         {
             await _charaDataManager.ApplyCharaData(member.CharaData!, member.AssociatedCharaName).ConfigureAwait(false);
             member.LastAppliedCharaDataDate = member.CharaData.UpdatedDate;
-            member.HasPoseDataUpdate = true;
-            member.HasWorldDataUpdate = true;
         }
         finally
         {
+            member.EndCharacterDataUpdate();
             _charaDataCreationSemaphore.Release();
         }
     }
@@ -150,64 +312,53 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
     {
         ArgumentNullException.ThrowIfNull(member);
         var charaData = member.CharaData;
-        if (charaData == null)
+        if (charaData == null || !_domains.GposeActorsAvailable)
             return;
 
         await _charaDataSpawnSemaphore.WaitAsync(_lobbyToken).ConfigureAwait(false);
+        member.BeginCharacterDataUpdate();
         try
         {
-            member.HasPoseDataUpdate = false;
-            member.HasWorldDataUpdate = false;
             var chara = await _charaDataManager.SpawnAndApplyData(charaData).ConfigureAwait(false);
             if (chara == null) return;
             member.HandledChara = chara;
             member.AssociatedCharaName = chara.Name;
             member.LastAppliedCharaDataDate = charaData.UpdatedDate;
-            member.HasPoseDataUpdate = true;
-            member.HasWorldDataUpdate = true;
         }
         finally
         {
+            member.EndCharacterDataUpdate();
             _charaDataSpawnSemaphore.Release();
         }
     }
 
-    private async Task LeaveGPoseLobbyAsync()
+    private void OnConnectionLost()
     {
-        var lobbyId = CurrentGPoseLobbyId;
-        
-        await _apiController.GposeLobbyLeave().ConfigureAwait(false);
-
-        if (!string.IsNullOrEmpty(lobbyId))
-            LastGPoseLobbyId = lobbyId;
-
-        ClearLobby(revertCharas: true);
+        lock (_lobbyStateGate)
+        {
+            Interlocked.Increment(ref _connectionVersion);
+            if (!string.IsNullOrEmpty(CurrentGPoseLobbyId) || IsLobbyOperationRunning)
+            {
+                LobbyNeedsRecovery = true;
+                EndLobby();
+            }
+        }
     }
 
     private void OnConnected()
     {
-        if (string.IsNullOrEmpty(CurrentGPoseLobbyId))
-            return;
-
-        RejoinGPoseLobby(CurrentGPoseLobbyId);
-    }
-
-    private void RejoinGPoseLobby(string lobbyId)
-    {
-        _ = _backgroundTasks.Run(async () =>
+        lock (_lobbyStateGate)
         {
-            var members = await _apiController.GposeLobbyRejoin(lobbyId).ConfigureAwait(false);
-            if (members.Count == 0)
+            if (IsLobbyOperationRunning)
             {
-                JoinGPoseLobby(lobbyId);
+                Interlocked.Exchange(ref _rejoinRequested, 1);
                 return;
             }
-
-            BeginLobby();
-            ReconcileMembers(members);
-            ForceResendOwnData();
-            await PushCharacterDownloadDto().ConfigureAwait(false);
-        }, nameof(RejoinGPoseLobby));
+            if (_retryOperation is LobbyOperation.Leave or LobbyOperation.Join or LobbyOperation.Rejoin)
+                RetryLobbyOperation();
+            else if (!string.IsNullOrEmpty(CurrentGPoseLobbyId))
+                RunLobbyOperation(LobbyOperation.Rejoin, CurrentGPoseLobbyId);
+        }
     }
 
     private void ReconcileMembers(IReadOnlyList<UserData> members)
@@ -219,6 +370,7 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
             if (incoming.Contains(uid)) continue;
             if (_usersInLobby.TryRemove(uid, out var gone))
             {
+                _ = _backgroundTasks.Run(() => _domains.ReleaseGposeActorAsync(gone.Address), nameof(CommonSyncDomains.ReleaseGposeActorAsync));
                 _charaDataManager.RevertChara(gone.HandledChara);
                 _worldSync.DespawnWisp(gone);
             }
@@ -231,12 +383,13 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
         }
     }
 
-    private async Task<CharaDataDownloadDto?> BuildOwnCharaData()
+    private async Task<CharaDataDownloadDto?> BuildOwnCharaData(string lobbyId)
     {
         var playerData = await _charaDataFileHandler.CreatePlayerData().ConfigureAwait(false);
         if (playerData == null) return null;
 
-        if (!string.Equals(playerData.DataHash.Value, _lastCreatedCharaData?.ApiData.DataHash.Value, StringComparison.Ordinal))
+        if (!string.Equals(playerData.DataHash.Value, _lastCreatedCharaData?.ApiData.DataHash.Value, StringComparison.Ordinal)
+            || !string.Equals(_lastCreatedCharaData?.Dto.Id, $"GPOSELOBBY:{lobbyId}", StringComparison.Ordinal))
         {
             var fileGamePaths = ProjectGamePaths(playerData, swaps: false);
             var fileSwapPaths = ProjectGamePaths(playerData, swaps: true);
@@ -248,14 +401,14 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
                 return null;
             }
 
-            var dto = new CharaDataDownloadDto($"GPOSELOBBY:{CurrentGPoseLobbyId}", new UserData(_apiController.UID))
+            var dto = new CharaDataDownloadDto($"GPOSELOBBY:{lobbyId}", new UserData(_apiController.UID))
             {
                 UpdatedDate = DateTime.UtcNow,
                 ManipulationData = playerData.ManipulationData,
-                CustomizeData = playerData.CustomizePlusData[Snowcloak.API.Data.Enum.ObjectKind.Player],
+                CustomizeData = playerData.CustomizePlusData.GetValueOrDefault(Snowcloak.API.Data.Enum.ObjectKind.Player, string.Empty),
                 FileGamePaths = fileGamePaths,
                 FileSwaps = fileSwapPaths,
-                GlamourerData = playerData.GlamourerData[Snowcloak.API.Data.Enum.ObjectKind.Player],
+                GlamourerData = Snowcloak.Core.CharaData.SavedAppearance.Write(playerData) ?? string.Empty,
             };
 
             _lastCreatedCharaData = (playerData, dto);
@@ -279,48 +432,68 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
 
     private void OnReceiveCharaData(CharaDataDownloadDto charaDataDownloadDto)
     {
-        if (!_usersInLobby.TryGetValue(charaDataDownloadDto.Uploader.UID, out var member))
+        if (!TryGetUser(charaDataDownloadDto.Uploader, out var member))
             return;
 
         member.CharaData = charaDataDownloadDto;
-        if (member.Address != nint.Zero && !string.IsNullOrEmpty(member.AssociatedCharaName)
+        if (IsInLobby && member.Address != nint.Zero && !string.IsNullOrEmpty(member.AssociatedCharaName)
             && member.LastUpdatedCharaData > member.LastAppliedCharaDataDate)
             _ = ApplyCharaData(member);
     }
 
     private void OnUserJoinLobby(UserData userData)
     {
-        AddOrReplaceMember(userData);
+        lock (_lobbyStateGate)
+        {
+            _membershipRevision++;
+            if (string.IsNullOrEmpty(CurrentGPoseLobbyId) || string.Equals(userData.UID, _apiController.UID, StringComparison.Ordinal))
+                return;
+            _usersInLobby.TryAdd(userData.UID, new GposeLobbyUserData(userData));
+            if (!IsInLobby) return;
+        }
         _ = _backgroundTasks.Run(() => PushOwnDataToJoiner(userData.UID), nameof(PushOwnDataToJoiner));
     }
 
     private void OnUserLeaveLobby(UserData userData)
     {
-        if (_usersInLobby.TryRemove(userData.UID, out var existing))
-            _worldSync.DespawnWisp(existing);
+        lock (_lobbyStateGate)
+        {
+            _membershipRevision++;
+            if (!IsInLobby) return;
+            if (_usersInLobby.TryRemove(userData.UID, out var existing))
+            {
+                _ = _backgroundTasks.Run(() => _domains.ReleaseGposeActorAsync(existing.Address), nameof(CommonSyncDomains.ReleaseGposeActorAsync));
+                _worldSync.DespawnWisp(existing);
+            }
+        }
     }
 
     private async Task PushOwnDataToJoiner(string targetUid)
     {
-        var dto = await BuildOwnCharaData().ConfigureAwait(false);
-        if (dto == null) return;
+        if (!IsInLobby || !_usersInLobby.TryGetValue(targetUid, out var member)) return;
+        var lobbyId = CurrentGPoseLobbyId!;
+        var token = _lobbyToken;
+        var dto = await BuildOwnCharaData(lobbyId).ConfigureAwait(false);
+        if (dto == null || token.IsCancellationRequested || !IsInLobby
+            || !string.Equals(lobbyId, CurrentGPoseLobbyId, StringComparison.Ordinal)
+            || !_usersInLobby.TryGetValue(targetUid, out var current) || !ReferenceEquals(member, current)) return;
 
         ForceResendOwnData();
         await _apiController.GposeLobbyPushCharacterDataTo(targetUid, dto).ConfigureAwait(false);
-    }
-
-    private void AddOrReplaceMember(UserData userData)
-    {
-        if (_usersInLobby.TryRemove(userData.UID, out var existing))
-            _worldSync.DespawnWisp(existing);
-
-        _usersInLobby[userData.UID] = new GposeLobbyUserData(userData);
     }
 
     private void ForceResendOwnData()
     {
         _poseSync.ForceResend();
         _worldSync.ForceResend();
+    }
+
+    private void RefreshGposeProvider()
+    {
+        if (!IsInLobby) return;
+        ForceResendOwnData();
+        foreach (var member in Members)
+            member.RequestReapply();
     }
 
     private void OnEnterGpose()
@@ -334,6 +507,7 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
 
     private void OnExitGpose()
     {
+        _ = _backgroundTasks.Run(() => _domains.ReleaseGposeAsync(), nameof(CommonSyncDomains.ReleaseGposeAsync));
         _lastCreatedCharaData = null;
         ForceResendOwnData();
         foreach (var member in Members)
@@ -347,32 +521,48 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
 
     private void OnCutsceneFrameworkUpdate()
     {
+        if (!_dalamudUtil.IsInGpose || _lobbyToken.IsCancellationRequested || _backgroundTasks.IsStopping)
+            return;
+
+        var canSyncPose = PoseSyncAvailable;
+        var canSyncWorld = _domains.OptionalAvailable(Snowcloak.API.CommonSync.SyncDomain.GposeWorld);
         foreach (var member in Members)
         {
             if (!string.IsNullOrWhiteSpace(member.AssociatedCharaName))
-            {
                 member.Address = _dalamudUtil.GetGposeCharacterFromObjectTableByName(member.AssociatedCharaName, true)?.Address ?? nint.Zero;
-                if (member.Address == nint.Zero)
-                    member.AssociatedCharaName = string.Empty;
-            }
 
-            if (member.Address == nint.Zero || (!member.HasWorldDataUpdate && !member.HasPoseDataUpdate))
+            var address = member.Address;
+            if (address == nint.Zero || member.IsApplyingCharacterData)
                 continue;
 
-            var hadPoseDataUpdate = member.HasPoseDataUpdate;
-            var hadWorldDataUpdate = member.HasWorldDataUpdate;
-            member.HasPoseDataUpdate = false;
-            member.HasWorldDataUpdate = false;
-
-            _ = _backgroundTasks.Run(async ct =>
-            {
-                ct.ThrowIfCancellationRequested();
-                if (hadPoseDataUpdate)
-                    await _poseSync.ApplyPose(member).ConfigureAwait(false);
-                if (hadWorldDataUpdate)
-                    await _worldSync.ApplyWorld(member).ConfigureAwait(false);
-            }, nameof(OnCutsceneFrameworkUpdate), _lobbyToken);
+            var token = _lobbyToken;
+            if (canSyncPose && member.PoseUpdate.TryBegin(out var pose))
+                _ = _backgroundTasks.Run(() => ApplyUpdate(member, address, member.PoseUpdate, pose,
+                    (target, data) => _poseSync.ApplyPose(target, data, token), token), "GPose pose update");
+            if (canSyncWorld && member.WorldUpdate.TryBegin(out var world))
+                _ = _backgroundTasks.Run(() => ApplyUpdate(member, address, member.WorldUpdate, world, _worldSync.ApplyWorld, token), "GPose world update");
         }
+    }
+
+    private async Task ApplyUpdate<T>(GposeLobbyUserData member, nint address, GposePendingUpdate<T> pending,
+        (T Value, long Revision) update, Func<nint, T, Task<bool>> apply, CancellationToken token) where T : struct
+    {
+        var applied = false;
+        try
+        {
+            if (CanApplyUpdate(member, address, token))
+                applied = await apply(address, update.Value).ConfigureAwait(false);
+        }
+        finally
+        {
+            pending.Complete(update.Revision, applied && CanApplyUpdate(member, address, token));
+        }
+    }
+
+    private bool CanApplyUpdate(GposeLobbyUserData member, nint address, CancellationToken token)
+    {
+        return !token.IsCancellationRequested && _dalamudUtil.IsInGpose && !member.IsApplyingCharacterData
+            && member.Address == address && _usersInLobby.TryGetValue(member.UserData.UID, out var current) && ReferenceEquals(current, member);
     }
 
     private void BeginLobby()
@@ -394,15 +584,11 @@ public sealed class GposeLobbySession : DisposableMediatorSubscriberBase, IAsync
         _lobbyToken = new CancellationToken(canceled: true);
     }
 
-    private void ClearLobby(bool revertCharas = false)
-    {
-        EndLobby();
-        ClearLobbyState(revertCharas);
-    }
-
     private void ClearLobbyState(bool revertCharas)
     {
         CurrentGPoseLobbyId = string.Empty;
+        _lastCreatedCharaData = null;
+        _worldSync.ResetOwn();
         foreach (var member in _usersInLobby.Values)
         {
             if (revertCharas)

@@ -38,7 +38,7 @@ public sealed partial class StorageSettingsPanel : IDisposable
     private bool _readClearCache;
     private CancellationTokenSource? _validationCts;
     private readonly IProgress<(int, int, FileCacheEntity)> _validationProgress;
-    private Task<List<FileCacheEntity>>? _validationTask;
+    private Task<CacheIntegrityResult>? _validationTask;
 
     public StorageSettingsPanel(CacheMonitor cacheMonitor, FileDialogManager fileDialogManager,
         SnowcloakConfigService configService, DalamudUtilService dalamudUtil, IpcManager ipcManager,
@@ -56,9 +56,6 @@ public sealed partial class StorageSettingsPanel : IDisposable
         _validationProgress = new Progress<(int, int, FileCacheEntity)>(v => _currentProgress = v);
     }
 
-    public bool HasValidPenumbraModPath => !(_ipcManager.Penumbra.ModDirectory ?? string.Empty).IsNullOrEmpty()
-                                           && Directory.Exists(_ipcManager.Penumbra.ModDirectory);
-
     public void Dispose()
     {
         _validationCts?.Dispose();
@@ -67,16 +64,20 @@ public sealed partial class StorageSettingsPanel : IDisposable
 
     public void Draw()
     {
-        _fontService.BigText("Storage");
+
 
         ElezenImgui.WrappedText("Snowcloak stores downloaded files from paired people permanently, or until further downloads would " +
                                 "use more storage than you've allocated. It is not necessary to manually clear the storage, Snowcloak will " +
                                 "remove files that are not actively used when this happens.");
 
+        _fontService.SettingsHeading("Monitoring");
         DrawFileScanState();
         DrawWatcherState();
+        _fontService.SettingsHeading("Storage location");
         DrawCacheDirectorySetting();
+        _fontService.SettingsHeading("Storage usage");
         DrawStorageUsage();
+        _fontService.SettingsHeading("Compression");
         DrawCompactionSettings();
         DrawCompressionSettings();
         DrawValidation();
@@ -196,7 +197,8 @@ public sealed partial class StorageSettingsPanel : IDisposable
                                 return false;
                             }
 
-                            return !f.Equals("subst", StringComparison.OrdinalIgnoreCase);
+                            return !f.Equals("subst", StringComparison.OrdinalIgnoreCase)
+                                && !(f.Length == 2 && f.All(char.IsAsciiHexDigit));
                         }))
                     {
                         _cacheDirectoryHasOtherFilesThanCache = true;
@@ -394,8 +396,7 @@ public sealed partial class StorageSettingsPanel : IDisposable
 
     private void DrawValidation()
     {
-        ImGuiHelpers.ScaledDummy(new Vector2(10, 10));
-        ImGui.Separator();
+        _fontService.SettingsHeading("File validation");
         ElezenImgui.WrappedText("File Storage validation can make sure that all files in your local storage folder are valid. "
                                 + "Run the validation before you clear the Storage for no reason. " + Environment.NewLine
                                 + "This operation, depending on how many files you have in your storage, can take a while and will be CPU and drive intensive.");
@@ -425,9 +426,20 @@ public sealed partial class StorageSettingsPanel : IDisposable
         {
             using (ImRaii.PushIndent(20f))
             {
-                if (_validationTask.IsCompleted)
+                if (_validationTask.IsCanceled)
                 {
-                    ElezenImgui.WrappedText(string.Format(CultureInfo.InvariantCulture, "The storage validation has completed and removed {0} invalid files from storage.", _validationTask.Result.Count));
+                    ElezenImgui.WrappedText("Storage validation cancelled.");
+                }
+                else if (_validationTask.IsFaulted)
+                {
+                    _ = _validationTask.Exception;
+                    ElezenImgui.WrappedText("Storage validation failed. Try again after checking file access.");
+                }
+                else if (_validationTask.IsCompletedSuccessfully)
+                {
+                    var result = _validationTask.Result;
+                    ElezenImgui.WrappedText(string.Format(CultureInfo.InvariantCulture,
+                        "Validation finished: {0} invalid entries removed; {1} unreadable files retained.", result.InvalidFiles.Count, result.UnreadableFileCount));
                 }
                 else
                 {
@@ -449,7 +461,7 @@ public sealed partial class StorageSettingsPanel : IDisposable
 
     private void DrawClearStorage()
     {
-        ImGuiHelpers.ScaledDummy(new Vector2(10, 10));
+        _fontService.SettingsHeading("Clear storage");
         ImGui.TextUnformatted("To clear the local storage accept the following disclaimer");
         ImGui.Indent();
         ImGui.Checkbox("##readClearCache", ref _readClearCache);

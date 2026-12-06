@@ -22,6 +22,7 @@ using Snowcloak.Services.Chat;
 using Snowcloak.Services.Mediator;
 using Snowcloak.Services.ServerConfiguration;
 using Snowcloak.UI.Components;
+using Snowcloak.Utils;
 using Snowcloak.WebAPI;
 using Snowcloak.WebAPI.Files;
 using System.Collections.Concurrent;
@@ -32,7 +33,6 @@ namespace Snowcloak.UI;
 
 public sealed class ChatWindow : WindowMediatorSubscriberBase, IStaticWindow
 {
-    private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly ChatClientService _chatService;
     private readonly ChatConversationView _conversationView;
     private readonly UiFontService _fontService;
@@ -86,7 +86,6 @@ public sealed class ChatWindow : WindowMediatorSubscriberBase, IStaticWindow
         PerformanceCollectorService performanceCollectorService, SnowcloakConfigService configService, RpNotesService rpNotesService)
         : base(logger, mediator, "Snowcloak Chat###SnowcloakChat", performanceCollectorService)
     {
-        _backgroundTasks = new BackgroundTaskTracker(logger);
         _chatService = chatService;
         _conversationView = new ChatConversationView(logger, chatService, renderer, mediator, fileDialogManager);
         _fontService = fontService;
@@ -1127,10 +1126,7 @@ public sealed class ChatWindow : WindowMediatorSubscriberBase, IStaticWindow
         var summary = _profileManager.GetSummary(ident);
         if (summary != null || !_requestedSceneProfiles.Add(ident))
             return summary;
-        _ = _backgroundTasks.Run(async () =>
-        {
-            await _profileManager.RefreshSummaryAsync(ident).ConfigureAwait(false);
-        }, nameof(SnowProfileManager.RefreshSummaryAsync));
+        Queue(_profileManager.RefreshSummaryAsync(ident), nameof(SnowProfileManager.RefreshSummaryAsync));
         return null;
     }
 
@@ -1877,6 +1873,6 @@ public sealed class ChatWindow : WindowMediatorSubscriberBase, IStaticWindow
 
     private void Queue(Task task, string operation)
     {
-        _ = _backgroundTasks.Run(() => task, operation);
+        _ = TaskObservation.ObserveAsync(task, _logger, operation);
     }
 }

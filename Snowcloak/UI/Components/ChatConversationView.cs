@@ -12,6 +12,7 @@ using Snowcloak.API.Dto.Roleplay;
 using Snowcloak.Core.Chat;
 using Snowcloak.Services.Chat;
 using Snowcloak.Services.Mediator;
+using Snowcloak.Utils;
 using System.Globalization;
 using System.Numerics;
 using System.Text;
@@ -22,7 +23,7 @@ namespace Snowcloak.UI.Components;
 public sealed class ChatConversationView
 {
     private static readonly RpChatMode[] SceneChatModes = [RpChatMode.InCharacter, RpChatMode.OutOfCharacter, RpChatMode.Action];
-    private readonly BackgroundTaskTracker _backgroundTasks;
+    private readonly ILogger _logger;
     private readonly ChatClientService _chatService;
     private readonly ImGuiChatRenderer _renderer;
     private readonly SnowMediator _mediator;
@@ -36,8 +37,6 @@ public sealed class ChatConversationView
     private readonly Dictionary<string, (ChatEntry Entry, RoomRole? Role, IReadOnlyList<string>? Labels, float Height)> _rowHeights = new(StringComparer.Ordinal);
     private (ConversationKey Key, float Width, float FontSize, int Font, Vector2 Spacing, bool Wrap) _layout;
     private string _draft = string.Empty;
-    private ConversationKey? _draftKey;
-    private (string Server, string Uid)? _draftOwner;
     private string _commandStatus = string.Empty;
     private Task<List<RoomSceneHistorySummaryDto>>? _sceneHistoryLoad;
     private Task<RoomSceneHistoryDto>? _sceneExportLoad;
@@ -50,7 +49,7 @@ public sealed class ChatConversationView
     public ChatConversationView(ILogger logger, ChatClientService chatService, ImGuiChatRenderer renderer,
         SnowMediator mediator, FileDialogManager fileDialogManager)
     {
-        _backgroundTasks = new BackgroundTaskTracker(logger);
+        _logger = logger;
         _chatService = chatService;
         _renderer = renderer;
         _mediator = mediator;
@@ -71,12 +70,7 @@ public sealed class ChatConversationView
             return;
         }
 
-        if (_draftKey != key || _draftOwner != _chatService.ConversationIdentity)
-        {
-            _draftKey = key;
-            _draftOwner = _chatService.ConversationIdentity;
-            _draft = conversation.Draft;
-        }
+        _draft = conversation.Draft;
 
         if (showHeader)
         {
@@ -155,7 +149,7 @@ public sealed class ChatConversationView
         }
         ImGui.SetNextItemWidth(-ImGui.GetFrameHeight() - ImGui.GetStyle().ItemSpacing.X);
         var submit = ImGui.InputText("##chat-message", ref _draft, 2000, ImGuiInputTextFlags.EnterReturnsTrue);
-        _chatService.Store.SetDraft(key, _draft);
+        if (ImGui.IsItemEdited()) _chatService.Store.SetDraft(key, _draft);
         ImGui.SameLine();
         if (DrawSendButton())
         {
@@ -166,7 +160,7 @@ public sealed class ChatConversationView
         {
             var text = _draft;
             _draft = string.Empty;
-            _chatService.Store.SetDraft(key, string.Empty);
+            _chatService.Store.TryClearDraft(key, text);
             Queue(SubmitWithFeedbackAsync(key, room, text), nameof(ChatStore.SendAsync));
             ImGui.SetKeyboardFocusHere(-1);
         }
@@ -714,7 +708,7 @@ public sealed class ChatConversationView
 
     private void Queue(Task task, string operation)
     {
-        _ = _backgroundTasks.Run(() => task, operation);
+        _ = TaskObservation.ObserveAsync(task, _logger, operation);
     }
 
     private sealed record SceneExportRequest(bool Markdown);

@@ -1,7 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
-using ElezenTools.UI.Mvu;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
@@ -17,7 +16,8 @@ namespace Snowcloak.UI;
 public sealed class PairingAvailabilityWindow : WindowMediatorSubscriberBase, IStaticWindow
 {
     private readonly AvailabilityDispatcher _dispatcher;
-    private readonly StoreViewHost<AvailabilityViewState> _host;
+    private readonly PairingAvailabilityStore _store;
+    private readonly PairingAvailabilityView _view;
     private readonly TitleBarButton _lockButton;
     private bool _locked;
 
@@ -29,11 +29,9 @@ public sealed class PairingAvailabilityWindow : WindowMediatorSubscriberBase, IS
     {
         ArgumentNullException.ThrowIfNull(pairRequestService);
 
-        var store = pairRequestService.AvailabilityStore;
+        _store = pairRequestService.AvailabilityStore;
         _dispatcher = new AvailabilityDispatcher(logger, pairRequestService, dalamudUtilService, mediator);
-        _host = new StoreViewHost<AvailabilityViewState>(store, new PairingAvailabilityView(bbCodeRenderService), _dispatcher,
-            state => SyncLockButton(state.Locked));
-        store.RefreshState();
+        _view = new PairingAvailabilityView(bbCodeRenderService);
 
         SetScaledSizeConstraints(new Vector2(350, 200));
 
@@ -53,11 +51,15 @@ public sealed class PairingAvailabilityWindow : WindowMediatorSubscriberBase, IS
             Icon = FontAwesomeIcon.LockOpen
         };
         TitleBarButtons.Add(_lockButton);
+        SyncLockButton(_store.State.Locked);
+        _store.RefreshState();
     }
 
     protected override void DrawInternal()
     {
-        _host.Draw();
+        var state = _store.State;
+        SyncLockButton(state.Locked);
+        _view.Draw(state, _dispatcher);
     }
 
     private void SyncLockButton(bool locked)
@@ -66,9 +68,4 @@ public sealed class PairingAvailabilityWindow : WindowMediatorSubscriberBase, IS
         _lockButton.Icon = locked ? FontAwesomeIcon.Lock : FontAwesomeIcon.LockOpen;
     }
 
-    protected override void Dispose(bool disposing)
-    {
-        _host.Dispose();
-        base.Dispose(disposing);
-    }
 }

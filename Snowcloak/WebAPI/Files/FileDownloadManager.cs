@@ -61,8 +61,10 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         });
     }
 
+    private string _availabilityScope = string.Empty;
+
     public bool IsHashForbidden(string hash)
-        => _negativeCache.TryGet(hash, out var entry)
+        => _negativeCache.TryGet(_availabilityScope, hash, out var entry)
            && entry.Reason == FileDownloadNegativeReason.Forbidden;
 
     public async Task<List<DownloadFileTransfer>> InitiateDownloadList(GameObjectHandler gameObjectHandler,
@@ -70,6 +72,9 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
     {
         ArgumentNullException.ThrowIfNull(gameObjectHandler);
         ArgumentNullException.ThrowIfNull(fileReplacement);
+        var catalogue = _orchestrator.FilesCdnUri ?? throw new InvalidOperationException("File transfers are not initialized.");
+        var scope = catalogue.AbsoluteUri;
+        _availabilityScope = scope;
         LogDownloadStart(Logger, gameObjectHandler.Name);
         if (repairContext != null) _downloadRepairContext = repairContext;
         var requestedHashes = fileReplacement.Select(file => file.Hash).Distinct(StringComparer.Ordinal).ToList();
@@ -77,24 +82,26 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         {
             foreach (var hash in requestedHashes)
             {
-                if (_negativeCache.TryGet(hash, out var entry) && entry.Reason == FileDownloadNegativeReason.TemporarilyUnavailable)
-                    _negativeCache.Clear(hash);
+                if (_negativeCache.TryGet(scope, hash, out var entry) && entry.Reason == FileDownloadNegativeReason.TemporarilyUnavailable)
+                    _negativeCache.Clear(scope, hash);
                 else
-                    _negativeCache.ClearMissing(hash);
+                    _negativeCache.ClearMissing(scope, hash);
             }
         }
         _preflightUnavailable = requestedHashes
-            .Select(hash => _negativeCache.TryGet(hash, out var entry) ? entry : null)
+            .Select(hash => _negativeCache.TryGet(scope, hash, out var entry) ? entry : null)
             .Where(entry => entry != null)
             .ToDictionary(entry => entry!.Hash, entry => entry!, StringComparer.OrdinalIgnoreCase);
         var eligibleHashes = requestedHashes.Where(hash => !_preflightUnavailable.ContainsKey(hash)).ToList();
         var fileInfo = eligibleHashes.Count == 0
             ? []
-            : await FilesGetSizes(eligibleHashes, ct).ConfigureAwait(false);
+            : await FilesGetSizes(eligibleHashes, catalogue, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (_orchestrator.FilesCdnUri != catalogue) throw new OperationCanceledException("The file catalogue changed during preflight.");
         var returnedHashes = fileInfo.Select(file => file.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var missingHash in eligibleHashes.Where(hash => !returnedHashes.Contains(hash)))
         {
-            var entry = _negativeCache.Record(missingHash, FileDownloadNegativeReason.Missing, TimeSpan.FromMinutes(10),
+            var entry = _negativeCache.Record(scope, missingHash, FileDownloadNegativeReason.Missing, TimeSpan.FromMinutes(10),
                 "The requested file is not available on the server. Snowcloak will check again later.");
             _preflightUnavailable[entry.Hash] = entry;
         }
@@ -102,14 +109,14 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         foreach (var dto in fileInfo.Where(file => file.IsForbidden))
         {
             _orchestrator.AddForbiddenTransfer(new ForbiddenTransfer(dto.Hash, dto.ForbiddenBy, ForbiddenTransferKind.Download));
-            var entry = _negativeCache.Record(dto.Hash, FileDownloadNegativeReason.Forbidden, TimeSpan.FromMinutes(30),
+            var entry = _negativeCache.Record(scope, dto.Hash, FileDownloadNegativeReason.Forbidden, TimeSpan.FromMinutes(30),
                 "The requested file is blocked from transfer.");
             _preflightUnavailable[entry.Hash] = entry;
         }
 
         foreach (var dto in fileInfo.Where(file => !file.FileExists && !file.IsForbidden))
         {
-            var entry = _negativeCache.Record(dto.Hash, FileDownloadNegativeReason.Missing, TimeSpan.FromMinutes(10),
+            var entry = _negativeCache.Record(scope, dto.Hash, FileDownloadNegativeReason.Missing, TimeSpan.FromMinutes(10),
                 "The requested file is not available on the server. Snowcloak will check again later.");
             _preflightUnavailable[entry.Hash] = entry;
         }
@@ -124,6 +131,8 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
                 using var recovering = _statusStore.Begin(gameObjectHandler, repairContext.ContextId);
                 recovering.AddGroup("File recovery", 0, repairHashes.Length).SetStatus(DownloadStatus.Recovering);
                 var repaired = await Repair.WaitAsync(repairContext, null, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (_orchestrator.FilesCdnUri != catalogue) throw new OperationCanceledException("The file catalogue changed during repair.");
                 if (repaired.Any(s => s.State == Snowcloak.API.Dto.FileRepair.FileRepairState.Complete))
                 {
                     var downloads = await InitiateDownloadList(gameObjectHandler, fileReplacement, ct, true).ConfigureAwait(false);
@@ -142,7 +151,7 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         }
 
         _currentDownloads = fileInfo
-            .Select(dto => new DownloadFileTransfer(dto))
+            .Select(dto => new DownloadFileTransfer(dto) { ServiceScope = scope })
             .Where(transfer => transfer.CanBeTransferred)
             .GroupBy(transfer => transfer.Hash, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.First())
@@ -163,7 +172,7 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         try
         {
             await DownloadFilesInternal(gameObject, fileReplacementDto, uid, ct).ConfigureAwait(false);
-            var lateMissing = _currentDownloads.Where(t => _negativeCache.TryGet(t.Hash, out var entry)
+            var lateMissing = _currentDownloads.Where(t => _negativeCache.TryGet(t.ServiceScope, t.Hash, out var entry)
                 && entry.Reason is FileDownloadNegativeReason.Missing or FileDownloadNegativeReason.TemporarilyUnavailable).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (context != null &&  lateMissing.Count > 0)
             {
@@ -211,7 +220,8 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
     {
         var expectedExtensionByHash = replacements
             .GroupBy(replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.First().GamePaths[0].Split('.')[^1], StringComparer.OrdinalIgnoreCase);
+            .ToDictionary(group => group.Key, group => SupportedFileTypes.GetCacheExtension(group.SelectMany(replacement => replacement.GamePaths)),
+                StringComparer.OrdinalIgnoreCase);
         var downloadGroups = _currentDownloads.GroupBy(GetDownloadGroupKey, StringComparer.Ordinal).ToList();
 
         using var download = _statusStore.Begin(gameObjectHandler, uid);
@@ -319,7 +329,7 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
                     _orchestrator.ReleaseDecompressionSlot();
                 }
 
-                _negativeCache.Clear(transfer.Hash);
+                _negativeCache.Clear(transfer.ServiceScope, transfer.Hash);
                 groupHandle.MarkFileTransferred();
                 _usageStatisticsService.RecordDownloadedBytes(downloadedBytes);
                 return;
@@ -338,7 +348,7 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
     private async Task<long> DownloadToFileAsync(DownloadFileTransfer transfer, DownloadStatusStore.DownloadGroupHandle groupHandle,
         string tempPath, Action<int> reportBytes, CancellationToken ct)
     {
-        var response = await _transport.OpenAsync(new DownloadFileRequest(transfer.DownloadUri, transfer.Hash, transfer.Total),
+        var response = await _transport.OpenAsync(new DownloadFileRequest(transfer.DownloadUri, transfer.Hash, transfer.Total, transfer.ServiceScope),
             groupHandle.SetStatus, ct).ConfigureAwait(false);
         await using (response.ConfigureAwait(false))
         {
@@ -416,7 +426,7 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         return finalPath;
     }
 
-    private async Task<List<DownloadFileDto>> FilesGetSizes(List<string> hashes, CancellationToken ct)
+    private async Task<List<DownloadFileDto>> FilesGetSizes(List<string> hashes, Uri catalogue, CancellationToken ct)
     {
         if (!_orchestrator.IsInitialized)
         {
@@ -424,7 +434,7 @@ public sealed partial class FileDownloadManager : DisposableMediatorSubscriberBa
         }
 
         using var response = await _orchestrator.SendRequestAsync(HttpMethod.Post,
-            SnowFiles.ServerFilesGetSizesFullPath(_orchestrator.FilesCdnUri!, _orchestrator.PreferredDownloadTypeQueryValue()),
+            SnowFiles.ServerFilesGetSizesFullPath(catalogue, _orchestrator.PreferredDownloadTypeQueryValue()),
             hashes, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<List<DownloadFileDto>>(cancellationToken: ct).ConfigureAwait(false) ?? [];

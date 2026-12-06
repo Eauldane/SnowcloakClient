@@ -6,7 +6,6 @@ using Snowcloak.Configuration.Models;
 using Snowcloak.PlayerData.Handlers;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 
 using ElezenTools.Services;
@@ -36,7 +35,6 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
     private readonly DalamudUtilService _dalamudUtil;
     private readonly SnowMediator _snowMediator;
     private readonly RedrawManager _redrawManager;
-    private bool _shownPenumbraUnavailable;
     private ModBackend _backend = ModBackend.None;
     private string? _penumbraModDirectory;
 
@@ -53,7 +51,6 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         }
     }
 
-    private readonly ConcurrentDictionary<IntPtr, bool> _penumbraRedrawRequests = new();
 
     private readonly EventSubscriber _penumbraDispose;
     private readonly EventSubscriber<nint, string, string> _penumbraGameObjectResourcePathResolved;
@@ -67,6 +64,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
     private readonly CreateTemporaryCollection _penumbraCreateNamedTemporaryCollection;
     private readonly GetEnabledState _penumbraEnabled;
     private readonly GetPlayerMetaManipulations _penumbraGetMetaManipulations;
+    private readonly GetMetaManipulations _actorMetadata;
     private readonly RedrawObject _penumbraRedraw;
     private readonly DeleteTemporaryCollection _penumbraRemoveTemporaryCollection;
     private readonly GetModDirectory _penumbraResolveModDir;
@@ -93,6 +91,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
             }
         });
         _penumbraGetMetaManipulations = new GetPlayerMetaManipulations(pi);
+        _actorMetadata = new GetMetaManipulations(pi);
         _penumbraAddTemporaryMod = new AddTemporaryMod(pi);
         _penumbraCreateNamedTemporaryCollection = new CreateTemporaryCollection(pi);
         _penumbraRemoveTemporaryCollection = new DeleteTemporaryCollection(pi);
@@ -120,7 +119,6 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         CheckModDirectory();
 
         Mediator.Subscribe<PenumbraRedrawCharacterMessage>(this, msg => InvokeRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose));
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => _shownPenumbraUnavailable = false);
     }
 
     public IpcStatus Status { get; private set; } = IpcStatus.Missing(IpcName, IpcRole.Required, SupportedCapabilities, RequiredVersion);
@@ -162,16 +160,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
                 _backend = ModBackend.None;
             }
         }
-        _shownPenumbraUnavailable = _shownPenumbraUnavailable && !APIAvailable;
 
-        if (!APIAvailable && !_shownPenumbraUnavailable)
-        {
-            _shownPenumbraUnavailable = true;
-            _snowMediator.Publish(new NotificationMessage(
-                "Penumbra inactive",
-                "Penumbra is not active. Enable Penumbra to continue to use Snowcloak.",
-                NotificationType.Error));
-        }
     }
 
     public void CheckModDirectory()
@@ -194,18 +183,36 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         _penumbraObjectIsRedrawn.Dispose();
     }
 
-    public async Task AssignTemporaryCollectionAsync(ILogger logger, Guid collName, int idx)
+    public Task AssignCommonSyncAsync(Guid collection, ushort index, Func<bool> isCurrent) => Service.RunOnFrameworkAsync(() =>
     {
-        if (!APIAvailable)
-        {
-            return;
-        }
+        if (!APIAvailable || !isCurrent()) throw new InvalidOperationException("Resource assignment actor changed.");
+        var result = _penumbraAssignTemporaryCollection.Invoke(collection, index, forceAssignment: true);
+        if (result != PenumbraApiEc.Success) throw new InvalidOperationException($"Resource assignment was rejected: {result}.");
+    });
 
-        // Change this back after we've done the measurements 
+    public async Task RedrawCommonSyncAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, CancellationToken token, Func<bool> isCurrent)
+    {
+        if (!APIAvailable || _dalamudUtil.IsZoning) throw new InvalidOperationException("Resource redraw is unavailable.");
+        await _redrawManager.RunWithRedrawSlotAsync(logger, (GameObjectHandler)handler, applicationId, actor =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (!isCurrent()) throw new InvalidOperationException("Resource redraw actor changed.");
+            InvokeRedraw(actor.ObjectIndex, RedrawType.Redraw);
+        }, token).ConfigureAwait(false);
+    }
+
+    public async Task AssignTemporaryCollectionAsync(ILogger logger, Guid collName, (ushort Index, nint Address, ulong GameObjectId) target)
+    {
+        if (!APIAvailable) throw new InvalidOperationException("Resource provider is unavailable.");
+
         await RunFrameworkIpcAsync(logger, "AssignTemporaryCollection", 1, () =>
         {
-            var retAssign = _penumbraAssignTemporaryCollection.Invoke(collName, idx, forceAssignment: true);
-            logger.LogTrace("Assigning Temp Collection {collName} to index {idx}, Success: {ret}", collName, idx, retAssign);
+            var actor = _dalamudUtil.GetCharacterFromObjectTableByIndex(target.Index);
+            if (target.Address == nint.Zero || actor?.Address != target.Address || actor.GameObjectId != target.GameObjectId)
+                throw new InvalidOperationException("The collection target is no longer available.");
+            var retAssign = _penumbraAssignTemporaryCollection.Invoke(collName, target.Index, forceAssignment: true);
+            if (retAssign != PenumbraApiEc.Success) throw new InvalidOperationException($"Resource assignment was rejected: {retAssign}.");
+            logger.LogTrace("Assigning Temp Collection {collName} to index {idx}, Success: {ret}", collName, target.Index, retAssign);
             return collName;
         }).ConfigureAwait(false);
     }
@@ -218,39 +225,44 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         }
 
         _snowMediator.Publish(new HaltScanMessage(nameof(ConvertTextureFiles)));
-        var currentTexture = 0;
-        foreach (var texture in textures)
+        try
         {
-            if (token.IsCancellationRequested)
+            var currentTexture = 0;
+            foreach (var texture in textures)
             {
-                break;
-            }
-
-            progress.Report((texture.Key, ++currentTexture));
-            logger.LogInformation("Converting Texture {path} to {type}", texture.Key, texture.Value.TextureType);
-
-            var convertTask = _penumbraConvertTextureFile.Invoke(texture.Key, texture.Key, texture.Value.TextureType, mipMaps: true);
-            await convertTask.ConfigureAwait(false);
-            var converted = convertTask.IsCompletedSuccessfully;
-
-            if (converted && texture.Value.Duplicates.Any())
-            {
-                foreach (var duplicatedTexture in texture.Value.Duplicates)
+                if (token.IsCancellationRequested)
                 {
-                    logger.LogInformation("Migrating duplicate {dup}", duplicatedTexture);
-                    try
+                    break;
+                }
+
+                progress.Report((texture.Key, ++currentTexture));
+                logger.LogInformation("Converting Texture {path} to {type}", texture.Key, texture.Value.TextureType);
+
+                var convertTask = _penumbraConvertTextureFile.Invoke(texture.Key, texture.Key, texture.Value.TextureType, mipMaps: true);
+                await convertTask.ConfigureAwait(false);
+                var converted = convertTask.IsCompletedSuccessfully;
+
+                if (converted && texture.Value.Duplicates.Any())
+                {
+                    foreach (var duplicatedTexture in texture.Value.Duplicates)
                     {
-                        File.Copy(texture.Key, duplicatedTexture, overwrite: true);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogError(ex, "Failed to copy duplicate {dup}", duplicatedTexture);
+                        logger.LogInformation("Migrating duplicate {dup}", duplicatedTexture);
+                        try
+                        {
+                            File.Copy(texture.Key, duplicatedTexture, overwrite: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogError(ex, "Failed to copy duplicate {dup}", duplicatedTexture);
+                        }
                     }
                 }
             }
         }
-
-        _snowMediator.Publish(new ResumeScanMessage(nameof(ConvertTextureFiles)));
+        finally
+        {
+            _snowMediator.Publish(new ResumeScanMessage(nameof(ConvertTextureFiles)));
+        }
 
         await Service.RunOnFrameworkAsync(async () =>
         {
@@ -264,10 +276,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
 
     public async Task<Guid> CreateTemporaryCollectionAsync(ILogger logger, string uid)
     {
-        if (!APIAvailable)
-        {
-            return Guid.Empty;
-        }
+        if (!APIAvailable) throw new InvalidOperationException("Resource provider is unavailable.");
 
         return await RunFrameworkIpcAsync(logger, "CreateTemporaryCollection", 1, () =>
         {
@@ -279,7 +288,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
             logger.LogTrace("Creating Temp Collection {collName}, GUID: {collId}", collName, collId);
             if (penumbraEc != PenumbraApiEc.Success)
             {
-                logger.LogError("Failed to create temporary collection");
+                throw new InvalidOperationException($"Resource collection creation was rejected: {penumbraEc}.");
             }
 
             return collId;
@@ -307,6 +316,13 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         }).ConfigureAwait(false);
     }
 
+    public Task<string> CaptureMetadataAsync(IGameObjectHandle target) => Service.RunOnFrameworkAsync(() =>
+    {
+        if (!APIAvailable || target.ObjectIndex is not { } index || _dalamudUtil.CreateGameObject(target.Address)?.ObjectIndex != index)
+            throw new InvalidOperationException("Resource capture actor is unavailable.");
+        return _actorMetadata.Invoke(index);
+    });
+
     public string GetMetaManipulations()
     {
         if (!APIAvailable)
@@ -321,10 +337,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
     {
         using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter(token);
         token = restoreAdmission.Token;
-        if (!APIAvailable || _dalamudUtil.IsZoning)
-        {
-            return;
-        }
+        if (!APIAvailable || _dalamudUtil.IsZoning) throw new InvalidOperationException("Resource redraw is unavailable.");
 
         await _redrawManager.RunWithRedrawSlotAsync(logger, (GameObjectHandler)handler, applicationId, chara =>
         {
@@ -337,16 +350,14 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
 
     public async Task RemoveTemporaryCollectionAsync(ILogger logger, Guid applicationId, Guid collId)
     {
-        if (!APIAvailable)
-        {
-            return;
-        }
+        if (!APIAvailable) throw new InvalidOperationException("Resource provider is unavailable.");
 
         await RunFrameworkIpcAsync(logger, "DeleteTemporaryCollection", 1, () =>
         {
             using var scope = logger.BeginScope("{ApplicationId}", applicationId);
             logger.LogTrace("Removing temp collection for {collId}", collId);
             var ret = _penumbraRemoveTemporaryCollection.Invoke(collId);
+            if (ret != PenumbraApiEc.Success && ret != PenumbraApiEc.NothingChanged) throw new InvalidOperationException($"Resource release was rejected: {ret}.");
             logger.LogTrace("RemoveTemporaryCollection: {ret}", ret);
             return ret;
         }).ConfigureAwait(false);
@@ -357,15 +368,13 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
 
     public async Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collId, string manipulationData)
     {
-        if (!APIAvailable)
-        {
-            return;
-        }
+        if (!APIAvailable) throw new InvalidOperationException("Resource provider is unavailable.");
 
         await RunFrameworkIpcAsync(logger, "AddTemporaryMod.Meta", 1, () =>
         {
             using var scope = logger.BeginScope("{ApplicationId}", applicationId);
             var retAdd = _penumbraAddTemporaryMod.Invoke("SnowChara_Meta", collId, [], manipulationData, 0);
+            if (retAdd != PenumbraApiEc.Success) throw new InvalidOperationException($"Resource metadata was rejected: {retAdd}.");
             logger.LogTrace("Setting temp meta mod for {collId}, Success: {ret}", collId, retAdd);
             return retAdd;
         }).ConfigureAwait(false);
@@ -373,10 +382,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
 
     public async Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collId, Dictionary<string, string> modPaths)
     {
-        if (!APIAvailable)
-        {
-            return;
-        }
+        if (!APIAvailable) throw new InvalidOperationException("Resource provider is unavailable.");
 
         await RunFrameworkIpcAsync(logger, "AddTemporaryMod.Files", modPaths.Count, () =>
         {
@@ -390,6 +396,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
             }
 
             var retAdd = _penumbraAddTemporaryMod.Invoke("SnowChara_Files", collId, modPaths, string.Empty, 0);
+            if (retAdd != PenumbraApiEc.Success) throw new InvalidOperationException($"Resource files were rejected: {retAdd}.");
             logger.LogTrace("Setting temp files mod for {collId}, Success: {ret}", collId, retAdd);
             return retAdd;
         }).ConfigureAwait(false);
@@ -460,17 +467,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
 
     private void RedrawEvent(IntPtr objectAddress, int objectTableIndex)
     {
-        var wasRequested = false;
-        if (_penumbraRedrawRequests.TryGetValue(objectAddress, out var redrawRequest))
-        {
-            wasRequested = redrawRequest;
-            if (redrawRequest)
-            {
-                _penumbraRedrawRequests[objectAddress] = false;
-            }
-        }
-
-        _snowMediator.Publish(new PenumbraRedrawMessage(objectAddress, objectTableIndex, wasRequested));
+        _snowMediator.Publish(new PenumbraRedrawMessage(objectAddress, objectTableIndex, false));
     }
 
     private void ResourceLoaded(IntPtr ptr, string arg1, string arg2)

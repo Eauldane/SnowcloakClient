@@ -35,7 +35,10 @@ internal static class IpcServiceRegistration
         collection.AddSingleton<IPetNamesIpc>(sp => sp.GetRequiredService<IpcCallerPetNames>());
 #endif
 
-        collection.AddSingleton<IpcCallerSnow>();
+        collection.AddSingleton<CommonSyncCoordinator>();
+        collection.AddSingleton<OptionalLegacyAdapter>();
+        collection.AddSingleton<CommonSyncDomains>();
+        collection.AddSingleton<ICommonSyncDomains>(sp => sp.GetRequiredService<CommonSyncDomains>());
         collection.AddSingleton<IpcManager>();
         collection.AddSingleton<RedrawManager>();
         collection.AddSingleton<IpcProvider>();

@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+using Snowcloak.API.Data.Enum;
+using System.Globalization;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
@@ -28,16 +29,15 @@ public class PairGroupsUi
         _selectGroupForPairUi = selectGroupForPairUi;
     }
 
-    public void Draw<T>(List<T> visibleUsers, List<T> onlineUsers, List<T> pausedUsers, List<T> offlineUsers) where T : DrawPairBase
+    public void Draw(List<DrawUserPair> visibleUsers, List<DrawUserPair> onlineUsers, List<DrawUserPair> pausedUsers, List<DrawUserPair> offlineUsers)
     {
-        // Only render those tags that actually have pairs in them, otherwise
-        // we can end up with a bunch of useless pair groups
-        var tagsWithPairsInThem = _tagHandler.GetAllTagsSorted();
-        var allUsers = onlineUsers.Concat(offlineUsers).Concat(pausedUsers).ToList();
-        if (typeof(T) == typeof(DrawUserPair))
-        {
-            DrawUserPairs(tagsWithPairsInThem, allUsers.Cast<DrawUserPair>().ToList(), visibleUsers.Cast<DrawUserPair>(), onlineUsers.Cast<DrawUserPair>(), pausedUsers.Cast<DrawUserPair>(), offlineUsers.Cast<DrawUserPair>());
-        }
+        var allUsers = visibleUsers.Concat(onlineUsers).Concat(pausedUsers).Concat(offlineUsers)
+            .DistinctBy(static row => row.UID, StringComparer.Ordinal).ToList();
+        if (!_snowcloakConfig.Current.ShowVisibleUsersSeparately)
+            onlineUsers = onlineUsers.Concat(visibleUsers.Where(static row => row.IsOnline && row.UserPair!.OtherPermissions.IsPaired()
+                && !row.UserPair.OwnPermissions.IsPaused() && !row.UserPair.OtherPermissions.IsPaused()))
+                .DistinctBy(static row => row.UID, StringComparer.Ordinal).ToList();
+        DrawUserPairs(_tagHandler.GetAllTagsSorted(), allUsers, visibleUsers, onlineUsers, pausedUsers, offlineUsers);
     }
 
     private void DrawButtons(string tag, List<DrawUserPair> availablePairsInThisTag)
@@ -91,9 +91,9 @@ public class PairGroupsUi
         }
     }
 
-    private void DrawCategory(string tag, IEnumerable<DrawPairBase> onlineUsers, IEnumerable<DrawPairBase> pausedUsers, IEnumerable<DrawPairBase> allUsers, IEnumerable<DrawPairBase>? visibleUsers = null)
+    private void DrawCategory(string tag, IEnumerable<DrawUserPair> onlineUsers, IEnumerable<DrawUserPair> pausedUsers, IEnumerable<DrawUserPair> allUsers, IEnumerable<DrawUserPair>? visibleUsers = null)
     {
-        IEnumerable<DrawPairBase> usersInThisTag;
+        IEnumerable<DrawUserPair> usersInThisTag;
         HashSet<string>? otherUidsTaggedWithTag = null;
         bool isSpecialTag = false;
         int visibleInThisTag = 0;
@@ -124,13 +124,17 @@ public class PairGroupsUi
         var scale = ImGuiHelpers.GlobalScale;
         var headerHeight = ImGui.GetTextLineHeightWithSpacing() + 6f * scale;
         var sectionMin = ImGui.GetCursorScreenPos();
-        DrawName(tag, isSpecialTag, visibleInThisTag, usersInThisTagList.Count, pausedUsers.Count(), otherUidsTaggedWithTag?.Count, headerHeight);
+        var taggedUsers = isSpecialTag ? [] : allUsers.Where(row => otherUidsTaggedWithTag!.Contains(row.UID)).ToList();
+        var pausedInTag = isSpecialTag ? pausedUsers.Count() : taggedUsers.Count(row => row.UserPair!.OtherPermissions.IsPaired() && row.UserPair.OwnPermissions.IsPaused());
+        var onlineInTag = isSpecialTag ? usersInThisTagList.Count : taggedUsers.Count(row => row.IsOnline
+            && row.UserPair!.OtherPermissions.IsPaired() && !row.UserPair.OwnPermissions.IsPaused() && !row.UserPair.OtherPermissions.IsPaused());
+        DrawName(tag, isSpecialTag, visibleInThisTag, onlineInTag, pausedInTag, isSpecialTag ? null : taggedUsers.Count, headerHeight);
         if (!isSpecialTag)
         {
             var restorePos = ImGui.GetCursorPos();
             ImGui.SetCursorScreenPos(sectionMin);
             ImGui.SetCursorPosY(ImGui.GetCursorPosY() + 2f * scale);
-            using (ImRaii.PushId($"group-{tag}-buttons")) DrawButtons(tag, allUsers.Cast<DrawUserPair>().Where(p => otherUidsTaggedWithTag!.Contains(p.UID)).ToList());
+            using (ImRaii.PushId($"group-{tag}-buttons")) DrawButtons(tag, taggedUsers);
             ImGui.SetCursorPos(restorePos);
         }
 
@@ -232,6 +236,10 @@ public class PairGroupsUi
             using (ImRaii.PushId("$group-VisibleCustomTag")) DrawCategory(TagHandler.CustomVisibleTag, visibleUsers, Enumerable.Empty<DrawUserPair>(), allUsers);
         }
 
+        var visibleUids = visibleUsers.Select(static row => row.UID).ToHashSet(StringComparer.Ordinal);
+        var combinedUsers = _snowcloakConfig.Current.ShowVisibleUsersSeparately
+            ? allUsers.Where(row => !visibleUids.Contains(row.UID)).ToList()
+            : allUsers;
         foreach (var tag in tagsWithPairsInThem)
         {
             if (_snowcloakConfig.Current.ShowOfflineUsersSeparately)
@@ -240,7 +248,7 @@ public class PairGroupsUi
             }
             else
             {
-                using (ImRaii.PushId($"group-{tag}")) DrawCategory(tag, allUsers, Enumerable.Empty<DrawUserPair>(), allUsers, visibleUsers);
+                using (ImRaii.PushId($"group-{tag}")) DrawCategory(tag, combinedUsers, pausedUsers, allUsers, visibleUsers);
             }
         }
 
@@ -256,7 +264,7 @@ public class PairGroupsUi
         else
         {
             using (ImRaii.PushId($"group-OnlineCustomTag")) DrawCategory(TagHandler.CustomOnlineTag,
-                onlineUsers.Concat(offlineUsers.Where(u => u.UserPair!.OtherPermissions.IsPaired())).Where(u => !_tagHandler.HasAnyTag(u.UID)).ToList(), Enumerable.Empty<DrawUserPair>(), allUsers);
+                combinedUsers.Where(u => u.UserPair!.OtherPermissions.IsPaired() && !_tagHandler.HasAnyTag(u.UID)).ToList(), Enumerable.Empty<DrawUserPair>(), allUsers);
         }
 
         using (ImRaii.PushId($"group-UnpairedCustomTag")) DrawCategory(TagHandler.CustomUnpairedTag,
@@ -270,7 +278,7 @@ public class PairGroupsUi
         {
             var perm = pairToPause.UserPair!.OwnPermissions;
             perm.SetPaused(paused: true);
-            _ = _apiController.UserSetPairPermissions(new(new(pairToPause.UID), perm));
+            _ = _apiController.UserSetPairPermissions(new(new(pairToPause.UID), perm, UserPermissions.Paused));
         }
     }
 
@@ -280,7 +288,7 @@ public class PairGroupsUi
         {
             var perm = pairToPause.UserPair!.OwnPermissions;
             perm.SetPaused(paused: false);
-            _ = _apiController.UserSetPairPermissions(new(new(pairToPause.UID), perm));
+            _ = _apiController.UserSetPairPermissions(new(new(pairToPause.UID), perm, UserPermissions.Paused));
         }
     }
 

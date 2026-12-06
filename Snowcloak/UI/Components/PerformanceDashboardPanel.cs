@@ -11,6 +11,7 @@ using Snowcloak.Services;
 using Snowcloak.Services.Performance;
 using System.Globalization;
 using System.Numerics;
+using static Snowcloak.Services.SyncshellBudgetService;
 
 namespace Snowcloak.UI.Components;
 
@@ -46,8 +47,8 @@ internal sealed class PerformanceDashboardPanel
         var crowdPrioritySnapshot = _playerPerformanceService.GetCrowdPrioritySnapshot();
         var config = _performanceConfigService.Current;
 
-        var visibleVramBytes = visiblePairs.Sum(GetDisplayVramBytes);
-        var visibleTriangleCount = visiblePairs.Sum(GetDisplayTriangleCount);
+        var visibleVramBytes = visiblePairs.Sum(GetAppliedVramBytes);
+        var visibleTriangleCount = visiblePairs.Sum(GetAppliedTriangleCount);
         var topVramPairs = GetTopPairs(onlinePairs, static pair => GetDisplayVramBytes(pair));
         var topTrianglePairs = GetTopPairs(onlinePairs, static pair => GetDisplayTriangleCount(pair));
 
@@ -86,8 +87,8 @@ internal sealed class PerformanceDashboardPanel
         DrawMetricCell("Visible", visiblePairs.ToString(CultureInfo.InvariantCulture), "Currently on screen", ElezenColours.SnowcloakBlue);
         DrawMetricCell("Auto-Blocked", autoBlockedPairs.ToString(CultureInfo.InvariantCulture), "Held by local performance rules", ImGuiColors.DalamudRed);
 
-        DrawMetricCell("Visible VRAM", FormatGiB(visibleVramBytes), "Applied or reported visible load", SyncshellBudgetService.GetMetricColor(SyncshellBudgetMetric.Vram));
-        DrawMetricCell("Visible Tris", SyncshellBudgetService.FormatTriangles(visibleTriangleCount), "Applied or reported visible geometry", SyncshellBudgetService.GetMetricColor(SyncshellBudgetMetric.Triangles));
+        DrawMetricCell("Visible VRAM", FormatGiB(visibleVramBytes), "Currently applied visible load", SyncshellBudgetService.GetMetricColor(SyncshellBudgetMetric.Vram));
+        DrawMetricCell("Visible Tris", SyncshellBudgetService.FormatTriangles(visibleTriangleCount), "Currently applied visible geometry", SyncshellBudgetService.GetMetricColor(SyncshellBudgetMetric.Triangles));
         DrawMetricCell("Priority Holds", string.Empty, "Syncshell crowd control appears below", ImGuiColors.DalamudGrey);
 
         ImGui.EndTable();
@@ -371,22 +372,9 @@ internal sealed class PerformanceDashboardPanel
         return string.IsNullOrEmpty(displayName) ? pair.UserData.AliasOrUID : displayName;
     }
 
-    private static long GetDisplayVramBytes(Pair pair)
-    {
-        return pair.LastAppliedApproximateVRAMBytes >= 0
-            ? pair.LastAppliedApproximateVRAMBytes
-            : pair.LastReportedApproximateVRAMBytes ?? 0;
-    }
-
     private static string FormatGiB(long bytes)
     {
         return string.Format(CultureInfo.InvariantCulture, "{0:0.00} GiB", bytes / 1024d / 1024d / 1024d);
     }
 
-    private static long GetDisplayTriangleCount(Pair pair)
-    {
-        return pair.LastAppliedDataTris >= 0
-            ? pair.LastAppliedDataTris
-            : pair.LastReportedTriangles ?? 0;
-    }
 }

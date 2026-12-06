@@ -24,6 +24,6 @@ public class FileCacheEntity
 
     public void SetResolvedFilePath(string filePath)
     {
-        ResolvedFilepath = filePath.ToLowerInvariant().Replace("\\\\", "\\", StringComparison.Ordinal);
+        ResolvedFilepath = filePath;
     }
 }

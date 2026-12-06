@@ -1,4 +1,3 @@
-using Snowcloak.API.Data.Extensions;
 using Snowcloak.Core.Scheduling;
 using Snowcloak.Game.Scheduling;
 using Snowcloak.PlayerData.Pairs;
@@ -101,7 +100,13 @@ public sealed class ApplicationAdmissionController : IDisposable
                 return;
             }
 
-            _queue.Sort((left, right) => Compare(left, right, partyMemberIds));
+            var priorities = new Dictionary<Pair, CrowdPriorityTier>();
+            foreach (var request in _queue)
+            {
+                if (!priorities.ContainsKey(request.Pair))
+                    priorities.Add(request.Pair, AppearancePriority.GetTier(request.Pair, partyMemberIds));
+            }
+            _queue.Sort((left, right) => Compare(left, right, priorities));
 
             var applicationCount = 0;
             var redrawCount = 0;
@@ -137,45 +142,15 @@ public sealed class ApplicationAdmissionController : IDisposable
         }
     }
 
-    private static int Compare(ApplicationAdmissionRequest left, ApplicationAdmissionRequest right, HashSet<uint> partyMemberIds)
+    private static int Compare(ApplicationAdmissionRequest left, ApplicationAdmissionRequest right, Dictionary<Pair, CrowdPriorityTier> priorities)
     {
-        var byPriority = GetPriority(left.Pair, partyMemberIds).CompareTo(GetPriority(right.Pair, partyMemberIds));
+        var byPriority = priorities[left.Pair].CompareTo(priorities[right.Pair]);
         if (byPriority != 0)
         {
             return byPriority;
         }
 
         return left.Sequence.CompareTo(right.Sequence);
-    }
-
-    private static int GetPriority(Pair pair, HashSet<uint> partyMemberIds)
-    {
-        if (pair.UserPair != null)
-        {
-            return 0;
-        }
-
-        if (partyMemberIds.Contains(pair.PlayerCharacterId))
-        {
-            return 1;
-        }
-
-        if (pair.GroupPair.Keys.Any(group => string.Equals(group.OwnerUID, pair.UserData.UID, StringComparison.Ordinal)))
-        {
-            return 2;
-        }
-
-        if (pair.GroupPair.Values.Any(groupPair => groupPair.GroupPairStatusInfo.IsModerator()))
-        {
-            return 3;
-        }
-
-        if (pair.GroupPair.Values.Any(groupPair => groupPair.GroupPairStatusInfo.IsPinned()))
-        {
-            return 4;
-        }
-
-        return 5;
     }
 
     private sealed class ApplicationAdmissionRequest

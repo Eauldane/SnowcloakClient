@@ -52,12 +52,12 @@ public sealed class PopoutProfileUi : WindowMediatorSubscriberBase, IStaticWindo
             if (message.Size != Vector2.Zero)
             {
                 var padding = ImGui.GetStyle().WindowPadding;
-                Size = new Vector2(290f + padding.X * 2f, message.Size.Y / ImGuiHelpers.GlobalScale);
+                Size = new Vector2(290f + padding.X * 2f / ImGuiHelpers.GlobalScale, message.Size.Y / ImGuiHelpers.GlobalScale);
                 _lastMainSize = message.Size;
             }
             var mainPos = message.Position == Vector2.Zero ? _lastMainPos : message.Position;
             Position = snowcloakConfigService.Current.ProfilePopoutRight
-                ? new Vector2(mainPos.X + _lastMainSize.X * ImGuiHelpers.GlobalScale, mainPos.Y)
+                ? new Vector2(mainPos.X + _lastMainSize.X, mainPos.Y)
                 : new Vector2(mainPos.X - Size!.Value.X * ImGuiHelpers.GlobalScale, mainPos.Y);
             if (message.Position != Vector2.Zero)
                 _lastMainPos = message.Position;

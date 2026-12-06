@@ -321,6 +321,14 @@ public sealed partial class BbCodeRenderer : IDisposable
             }
         }
 
+        if (segment.Style.Underline && text.Length > 0)
+        {
+            var rectMax = ImGui.GetItemRectMax();
+            var thickness = MathF.Max(1f, ImGuiHelpers.GlobalScale);
+            drawList.AddLine(new Vector2(rectMin.X, rectMax.Y - thickness),
+                new Vector2(rectMax.X, rectMax.Y - thickness), baseColor, thickness);
+        }
+
         if (options.AllowLinks && (segment.Style.Url != null || segment.Style.UseTextAsUrl) && ImGui.IsItemHovered())
         {
             var url = segment.Style.Url ?? segment.Text;

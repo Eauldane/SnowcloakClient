@@ -116,6 +116,8 @@ public sealed partial class SnowProfileManager : DisposableMediatorSubscriberBas
     {
         ArgumentNullException.ThrowIfNull(status);
         var current = await GetOwnProfileAsync(ProfileVisibility.Private, forceRefresh: true).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(current.DisabledReason) || string.IsNullOrWhiteSpace(current.Ident))
+            throw new InvalidOperationException(string.IsNullOrEmpty(current.DisabledReason) ? "Could not load your RP profile." : current.DisabledReason);
         var document = current.Document with { RpStatus = status.Trim() };
         var saved = await _apiController.Value.CharacterProfileSet(new CharacterProfileUpdateDto(
             current.Revision > 0 ? current.Revision : null,

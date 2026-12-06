@@ -1,6 +1,7 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using static FFXIVClientStructs.FFXIV.Client.Game.Character.DrawDataContainer;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
@@ -12,6 +13,20 @@ public static unsafe class DrawStateReader
     public const int CustomizeDataLength = 26;
     public const int EquipmentDataLength = 40;
     public const int WeaponDataLength = 3;
+
+    public static byte[]? CompleteNonhumanEquipment(nint address, long modelId, ReadOnlySpan<byte> customize, ReadOnlySpan<byte> equipmentPrefix)
+    {
+        var character = (Character*)address;
+        var drawObject = (nint)character->DrawObject;
+        var model = character->ModelContainer.ModelCharaId_2;
+        if (model < 0) model = character->ModelContainer.ModelCharaId;
+        if (drawObject == 0 || IsHumanDrawObject(drawObject) || model != modelId
+            || !character->DrawData.CustomizeData.Data.SequenceEqual(customize))
+            return null;
+
+        var equipment = MemoryMarshal.AsBytes(character->DrawData.EquipmentModelIds);
+        return equipment.Length == 80 && equipment.StartsWith(equipmentPrefix) ? equipment.ToArray() : null;
+    }
 
     public static CharacterObjectState ReadCharacterObject(
         nint address,

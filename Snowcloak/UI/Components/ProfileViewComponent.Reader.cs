@@ -12,7 +12,6 @@ public sealed partial class ProfileViewComponent
     private readonly ProfileReaderViewState _readerView = new();
     public bool UsesClassicView(ProfileBuilderDto? builder)
         => _readerView.UsesClassic(builder, _configService.Current.ProfilesTraditionalOnly);
-    private ProfileSearchHit? _readerSearchTarget;
     private bool _readerActive;
     private bool ReaderHighContrast => _readerActive && _configService.Current.ProfileReaderHighContrast;
     private bool ReaderReduceImages => _readerActive && _configService.Current.ProfileReaderReduceImages;
@@ -22,7 +21,7 @@ public sealed partial class ProfileViewComponent
     public void ResetReaderView()
     {
         _readerView.Reset(); _readerProfile = string.Empty;
-        _comparePreferences = false; _comparisonFilter = 0; _readerSearchTarget = null;
+        _comparePreferences = false; _comparisonFilter = 0;
         _galleryImageSelections.Clear();
     }
 
@@ -51,7 +50,7 @@ public sealed partial class ProfileViewComponent
     {
         if (_readerProfile != request.IdPrefix)
         {
-            _readerProfile = request.IdPrefix; _readerSearchTarget = null;
+            _readerProfile = request.IdPrefix;
             _traditionalSections.Clear(); _traditionalDefaultOpen = true;
         }
         if (_readerView.UsesClassic(request.Profile.Document.Builder, _configService.Current.ProfilesTraditionalOnly))
@@ -60,13 +59,10 @@ public sealed partial class ProfileViewComponent
             ImGui.SameLine();
             if (ImGui.Button("Collapse all sections")) { _traditionalDefaultOpen = false; foreach (var key in _traditionalSections.Keys.ToArray()) _traditionalSections[key] = false; }
         }
-        if (_readerSearchTarget?.SectionKey == "summary") { ImGui.SetScrollY(0); _readerSearchTarget = null; }
     }
 
     private bool OpenTraditionalSection(string key, string title)
     {
-        if (_readerSearchTarget?.SectionKey == key)
-        { _traditionalSections[key] = true; ImGui.SetScrollHereY(.15f); _readerSearchTarget = null; }
         ImGui.SetNextItemOpen(_traditionalSections.GetValueOrDefault(key, _traditionalDefaultOpen), ImGuiCond.Always);
         var open = ImGui.CollapsingHeader(title + "###traditional-section:" + key);
         _traditionalSections[key] = open;

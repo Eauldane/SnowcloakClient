@@ -1,7 +1,6 @@
 using Lumina.Data;
 using Lumina.Extensions;
 using System.Runtime.InteropServices;
-using System.Text;
 using static Lumina.Data.Parsing.MdlStructs;
 
 namespace Snowcloak.Interop.GameModel;
@@ -73,7 +72,7 @@ public class MdlFile
         for (var i = 0; i < header.VertexDeclarationCount; ++i)
             VertexDeclarations[i] = VertexDeclarationStruct.Read(r);
 
-        _ = LoadStrings(r);
+        SkipStrings(r);
 
         var modelHeader = LoadModelHeader(r);
         ElementIds = new ElementIdStruct[modelHeader.ElementIdCount];
@@ -130,25 +129,14 @@ public class MdlFile
         return modelHeader;
     }
 
-    private static (uint[], string[]) LoadStrings(BinaryReader r)
+    private static void SkipStrings(BinaryReader r)
     {
-        var stringCount = r.ReadUInt16();
         r.ReadUInt16();
-        var stringSize = (int)r.ReadUInt32();
-        var stringData = r.ReadBytes(stringSize);
-        var start = 0;
-        var strings = new string[stringCount];
-        var offsets = new uint[stringCount];
-        for (var i = 0; i < stringCount; ++i)
-        {
-            var span = stringData.AsSpan(start);
-            var idx = span.IndexOf((byte)'\0');
-            strings[i] = Encoding.UTF8.GetString(span[..idx]);
-            offsets[i] = (uint)start;
-            start = start + idx + 1;
-        }
-
-        return (offsets, strings);
+        r.ReadUInt16();
+        var stringSize = r.ReadUInt32();
+        if (stringSize > r.BaseStream.Length - r.BaseStream.Position)
+            throw new EndOfStreamException("The model string block is incomplete.");
+        r.BaseStream.Seek(stringSize, SeekOrigin.Current);
     }
 
     [StructLayout(LayoutKind.Sequential)]

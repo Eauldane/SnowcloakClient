@@ -1,10 +1,16 @@
-﻿using Snowcloak.API.Data;
+using System.Collections.Immutable;
+using CommonSync.Contracts;
+using Snowcloak.API.CommonSync;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
 
 namespace Snowcloak.PlayerData.Data;
 
 public class CharacterData
 {
+    public Dictionary<ObjectKind, Dictionary<SyncDomain, byte[]>> OptionalData { get; } = [];
+    public Dictionary<ObjectKind, byte[]> AppearanceData { get; } = [];
+    public Dictionary<ObjectKind, byte[]> ResourceMetadata { get; } = [];
     public Dictionary<ObjectKind, string> CustomizePlusScale { get; set; } = [];
     public Dictionary<ObjectKind, HashSet<FileReplacement>> FileReplacements { get; set; } = [];
     public Dictionary<ObjectKind, string> GlamourerString { get; set; } = [];
@@ -29,15 +35,19 @@ public class CharacterData
 
         if (fragment is null)
         {
+            OptionalData.Remove(kind);
             CustomizePlusScale.Remove(kind);
             FileReplacements.Remove(kind);
             GlamourerString.Remove(kind);
+            AppearanceData.Remove(kind); ResourceMetadata.Remove(kind);
         }
         else
         {
+            OptionalData[kind] = fragment.OptionalData;
             CustomizePlusScale[kind] = fragment.CustomizePlusScale;
             FileReplacements[kind] = fragment.FileReplacements;
             GlamourerString[kind] = fragment.GlamourerString;
+            AppearanceData[kind] = fragment.AppearanceData; ResourceMetadata[kind] = fragment.ResourceMetadata;
         }
     }
 
@@ -63,11 +73,23 @@ public class CharacterData
 
         return new API.Data.CharacterData()
         {
+            CommonSyncVersion = 3,
+            MorphsData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.Morphs)).ToDictionary(p => p.Key, p => p.Value[SyncDomain.Morphs].ToArray()),
+            TitleData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.Title)).ToDictionary(p => p.Key, p => p.Value[SyncDomain.Title].ToArray()),
+            PetData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.Pet)).ToDictionary(p => p.Key, p => p.Value[SyncDomain.Pet].ToArray()),
+            PositionalsData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.Positionals)).ToDictionary(p => p.Key, p => p.Value[SyncDomain.Positionals].ToArray()),
+            StatusDisplaysData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.StatusDisplays)).ToDictionary(p => p.Key, p => p.Value[SyncDomain.StatusDisplays].ToArray()),
+
             FileReplacements = fileReplacements,
-            GlamourerData = GlamourerString.ToDictionary(d => d.Key, d => d.Value),
-            ManipulationData = ManipulationString,
+            AppearanceData = AppearanceData.ToDictionary(p => p.Key, p => p.Value.ToArray()),
+            ResourceData = fileReplacements.ToDictionary(p => p.Key, p => new ResourceState(new((uint)p.Key,
+                [new(new ResourcesBody(p.Value.SelectMany(f => f.GamePaths.Select(path => new ResourceBinding(path,
+                    f.FileSwapPath.Length == 0 ? (ResourceTarget)new ContentTarget(ContentHash.Parse(f.Hash)) : new SwapTarget(f.FileSwapPath)))).ToImmutableArray())),
+                 new(CanonicalCodec.DecodeBody(ModuleId.Metadata, ResourceMetadata[p.Key]))])).Encode()),
+            GlamourerData = AppearanceData.ToDictionary(p => p.Key, p => Snowcloak.Core.Appearance.AppearanceSourceCodec.Encode(AppearanceState.Decode(p.Value, p.Key), validateReader: false)),
+            ManipulationData = ResourceMetadata.TryGetValue(ObjectKind.Player, out var metadata) ? Snowcloak.Core.Appearance.ResourceSourceCodec.Encode((MetadataBody)CanonicalCodec.DecodeBody(ModuleId.Metadata, metadata)) : string.Empty,
             HeelsData = HeelsData,
-            CustomizePlusData = CustomizePlusScale.ToDictionary(d => d.Key, d => d.Value),
+            CustomizePlusData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.Morphs)).ToDictionary(p => p.Key, p => "CSS1:" + Convert.ToBase64String(p.Value[SyncDomain.Morphs])),
             HonorificData = HonorificData,
             MoodlesData = MoodlesData,
             PetNamesData = PetNamesData,

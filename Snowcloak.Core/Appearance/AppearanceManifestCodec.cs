@@ -1,3 +1,6 @@
+using System.Collections.Immutable;
+using CommonSync.Contracts;
+using Snowcloak.API.CommonSync;
 using System.Text;
 using MessagePack;
 using Snowcloak.API.Data;
@@ -9,8 +12,7 @@ namespace Snowcloak.Core.Appearance;
 public static class AppearanceManifestCodec
 {
     private const int MaxExtensionSectionBytes = 136 * 1024;
-    private static readonly MessagePackSerializerOptions Options = MessagePackSerializerOptions.Standard;
-    private static readonly MessagePackSerializerOptions UntrustedOptions = Options.WithSecurity(MessagePackSecurity.UntrustedData);
+    private static readonly MessagePackSerializerOptions Options = MessagePackSerializerOptions.Default;
 
     public static AppearanceManifest ToManifest(CharacterData data)
     {
@@ -18,54 +20,23 @@ public static class AppearanceManifestCodec
 
         var sections = new List<ManifestSection>();
 
-        var files = BuildFilesSection(data.FileReplacements);
-        if (files.Groups.Length > 0)
-        {
-            sections.Add(BuildSection(ManifestSectionId.Files, Serialize(files), allowCompression: true));
-        }
+        var appearance = data.AppearanceData.Count != 0 ? data.AppearanceData : data.GlamourerData
+            .Where(p => !string.IsNullOrEmpty(p.Value)).ToDictionary(p => p.Key, p => AppearanceSourceCodec.Decode(p.Value, p.Key).Encode());
+        var resources = data.ResourceData.Count != 0 ? data.ResourceData : data.FileReplacements.ToDictionary(p => p.Key, p =>
+            new ResourceState(new((uint)p.Key, [new(new ResourcesBody(p.Value.SelectMany(file => file.GamePaths.Select(path =>
+                new ResourceBinding(path, string.IsNullOrEmpty(file.FileSwapPath) ? (ResourceTarget)new ContentTarget(ContentHash.Parse(file.Hash)) : new SwapTarget(file.FileSwapPath)))).ToImmutableArray())),
+                new(p.Key == ObjectKind.Player ? ResourceSourceCodec.Decode(data.ManipulationData) : new MetadataBody([]))])).Encode());
+        sections.Add(BuildSection(ManifestSectionId.Appearance, DomainState.Combine(appearance, true), allowCompression: false));
+        sections.Add(BuildSection(ManifestSectionId.Resource, DomainState.Combine(resources, false), allowCompression: false));
 
-        if (!string.IsNullOrEmpty(data.ManipulationData))
-        {
-            sections.Add(BuildSection(ManifestSectionId.PenumbraManip, Convert.FromBase64String(data.ManipulationData), allowCompression: false));
-        }
+        AddOptional(sections, ManifestSectionId.Morphs, SyncDomain.Morphs, data.MorphsData, data.CommonSyncVersion >= 2 ? [] : data.CustomizePlusData
+            .Where(p => !string.IsNullOrEmpty(p.Value)).ToDictionary(p => p.Key, p => OptionalDocument(SyncDomain.Morphs, p.Key, MorphsSourceCodec.Decode(p.Value))));
+        AddOptional(sections, ManifestSectionId.Title, SyncDomain.Title, data.TitleData, Legacy(SyncDomain.Title, data.CommonSyncVersion >= 2 ? string.Empty : data.HonorificData, TitleSourceCodec.Decode));
+        AddOptional(sections, ManifestSectionId.Pet, SyncDomain.Pet, data.PetData, Legacy(SyncDomain.Pet, data.CommonSyncVersion >= 2 ? string.Empty : data.PetNamesData, PetSourceCodec.Decode));
+        AddOptional(sections, ManifestSectionId.Positionals, SyncDomain.Positionals, data.PositionalsData, Legacy(SyncDomain.Positionals, data.CommonSyncVersion >= 2 ? string.Empty : data.HeelsData, PositionalsSourceCodec.Decode));
 
-        var glamourer = BuildBlobSection(data.GlamourerData, static value => Convert.FromBase64String(value));
-        if (glamourer.Length > 0)
-        {
-            sections.Add(BuildSection(ManifestSectionId.Glamourer, Serialize(new GlamourerSection
-            {
-                Entries = glamourer.Select(pair => new GlamourerEntry { ObjectKind = pair.Kind, State = pair.Payload }).ToArray(),
-            }), allowCompression: false));
-        }
-
-        var customize = BuildBlobSection(data.CustomizePlusData, static value => Convert.FromBase64String(value));
-        if (customize.Length > 0)
-        {
-            sections.Add(BuildSection(ManifestSectionId.CustomizePlus, Serialize(new CustomizePlusSection
-            {
-                Entries = customize.Select(pair => new CustomizePlusEntry { ObjectKind = pair.Kind, Profile = pair.Payload }).ToArray(),
-            }), allowCompression: true));
-        }
-
-        if (!string.IsNullOrEmpty(data.MoodlesData))
-        {
-            sections.Add(BuildSection(ManifestSectionId.Moodles, Encoding.UTF8.GetBytes(data.MoodlesData), allowCompression: true));
-        }
-
-        if (!string.IsNullOrEmpty(data.HonorificData))
-        {
-            sections.Add(BuildSection(ManifestSectionId.Honorific, Convert.FromBase64String(data.HonorificData), allowCompression: true));
-        }
-
-        if (!string.IsNullOrEmpty(data.HeelsData))
-        {
-            sections.Add(BuildSection(ManifestSectionId.Heels, Encoding.UTF8.GetBytes(data.HeelsData), allowCompression: true));
-        }
-
-        if (!string.IsNullOrEmpty(data.PetNamesData))
-        {
-            sections.Add(BuildSection(ManifestSectionId.PetNames, Encoding.UTF8.GetBytes(data.PetNamesData), allowCompression: true));
-        }
+        AddOptional(sections, ManifestSectionId.StatusDisplays, SyncDomain.StatusDisplays, data.StatusDisplaysData,
+            Legacy(SyncDomain.StatusDisplays, data.CommonSyncVersion >= 3 ? string.Empty : data.MoodlesData, StatusDisplaysSourceCodec.DecodeLegacy));
 
         if (data.ExtensionData.Count > 0)
         {
@@ -80,14 +51,14 @@ public static class AppearanceManifestCodec
         }
 
         sections.Sort(static (a, b) => a.SectionId.CompareTo(b.SectionId));
-        return new AppearanceManifest { FormatVersion = 1, Sections = sections.ToArray() };
+        return new AppearanceManifest { FormatVersion = 4, Sections = sections.ToArray() };
     }
 
     public static CharacterData ToCharacterData(AppearanceManifest manifest)
     {
         ArgumentNullException.ThrowIfNull(manifest);
 
-        var data = new CharacterData();
+        var data = new CharacterData { CommonSyncVersion = manifest.FormatVersion >= 4 ? (ushort)3 : manifest.FormatVersion == 3 ? (ushort)2 : manifest.FormatVersion == 2 ? (ushort)1 : (ushort)0 };
         foreach (var section in manifest.Sections ?? [])
         {
             if (section.FormatVersion != 1)
@@ -98,6 +69,20 @@ public static class AppearanceManifestCodec
             var payload = RawPayload(section);
             switch (section.SectionId)
             {
+                case ManifestSectionId.Appearance:
+                    data.AppearanceData = DomainState.Split(payload, true);
+                    data.GlamourerData = data.AppearanceData.ToDictionary(p => p.Key, p => AppearanceSourceCodec.Encode(AppearanceState.Decode(p.Value, p.Key), validateReader: false));
+                    break;
+                case ManifestSectionId.Resource:
+                    data.ResourceData = DomainState.Split(payload, false);
+                    data.ManipulationData = data.ResourceData.TryGetValue(ObjectKind.Player, out var resource) ? ResourceSourceCodec.Encode(ResourceState.Decode(resource, ObjectKind.Player).Metadata) : string.Empty;
+                    data.FileReplacements = data.ResourceData.ToDictionary(p => p.Key, p => ResourceState.Decode(p.Value, p.Key).FileReplacements());
+                    break;
+                case ManifestSectionId.Morphs: data.MorphsData = OptionalState.Split(payload, SyncDomain.Morphs); break;
+                case ManifestSectionId.Title: data.TitleData = OptionalState.Split(payload, SyncDomain.Title); break;
+                case ManifestSectionId.Pet: data.PetData = OptionalState.Split(payload, SyncDomain.Pet); break;
+                case ManifestSectionId.Positionals: data.PositionalsData = OptionalState.Split(payload, SyncDomain.Positionals); break;
+                case ManifestSectionId.StatusDisplays: data.StatusDisplaysData = OptionalState.Split(payload, SyncDomain.StatusDisplays); break;
                 case ManifestSectionId.Files:
                     ApplyFiles(data, Deserialize<FilesSection>(payload));
                     break;
@@ -138,8 +123,18 @@ public static class AppearanceManifestCodec
             }
         }
 
+        if (data.StatusDisplaysData.TryGetValue(ObjectKind.Player, out var statuses))
+            data.MoodlesData = StatusDisplaysSourceCodec.Encode((StatusDisplaysBody)OptionalState.Decode(statuses, ObjectKind.Player, SyncDomain.StatusDisplays).Actor.Modules[0].Body);
+        else if (manifest.FormatVersion < 4 && !string.IsNullOrEmpty(data.MoodlesData))
+            data.StatusDisplaysData[ObjectKind.Player] = OptionalDocument(SyncDomain.StatusDisplays, ObjectKind.Player, StatusDisplaysSourceCodec.DecodeLegacy(data.MoodlesData));
         return data;
     }
+
+    public static byte[] OptionalDocument(SyncDomain domain, ObjectKind kind, ModuleBody body) => new OptionalState(domain, new((uint)kind, [new(body)])).Encode();
+    private static Dictionary<ObjectKind, byte[]> Legacy(SyncDomain domain, string source, Func<string, ModuleBody> decode)
+        => string.IsNullOrEmpty(source) ? [] : new() { [ObjectKind.Player] = OptionalDocument(domain, ObjectKind.Player, decode(source)) };
+    private static void AddOptional(List<ManifestSection> sections, ManifestSectionId section, SyncDomain domain, Dictionary<ObjectKind, byte[]> source, Dictionary<ObjectKind, byte[]> legacy)
+        => sections.Add(BuildSection(section, OptionalState.Combine(source.Count > 0 ? source : legacy, domain), allowCompression: false));
 
     public static string ComputeHash(CharacterData data)
     {
@@ -285,7 +280,7 @@ public static class AppearanceManifestCodec
     }
 
     private static Dictionary<string, string> ReadExtensionEntries(byte[] payload)
-        => MessagePackSerializer.Deserialize<ExtensionDataSection>(payload, UntrustedOptions).Entries
+        => MessagePackSerializer.Deserialize<ExtensionDataSection>(payload, Options).Entries
             .Where(static entry => !string.IsNullOrEmpty(entry.Key))
             .GroupBy(static entry => entry.Key, StringComparer.Ordinal)
             .ToDictionary(static group => group.Key, static group => group.Last().Data, StringComparer.Ordinal);

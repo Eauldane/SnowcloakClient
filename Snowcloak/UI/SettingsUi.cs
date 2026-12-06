@@ -30,6 +30,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
         Interface,
         Notifications,
         Chat,
+        Blocking,
         PluginIntegrations,
         Performance,
         Storage,
@@ -39,6 +40,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
     }
 
     private SettingsTab _selectedTab = SettingsTab.General;
+    private bool _openIpcPermissions;
 
     private readonly ApiController _apiController;
     private readonly DalamudUtilService _dalamudUtilService;
@@ -47,6 +49,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
     private readonly AdvancedSettingsPanel _advancedSettingsPanel;
     private readonly GeneralSettingsPanel _generalSettingsPanel;
     private readonly InterfaceSettingsPanel _interfaceSettingsPanel;
+    private readonly BlockingSettingsPanel _blockingSettingsPanel;
     private readonly NotificationSettingsPanel _notificationSettingsPanel;
     private readonly ChatSettingsPanel _chatSettingsPanel;
     private readonly PluginIntegrationsSettingsPanel _pluginIntegrationsSettingsPanel;
@@ -71,7 +74,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
 
     public SettingsUi(ILogger<SettingsUi> logger,
         UiFontService fontService, AdvancedSettingsPanel advancedSettingsPanel,
-        GeneralSettingsPanel generalSettingsPanel, InterfaceSettingsPanel interfaceSettingsPanel,
+        GeneralSettingsPanel generalSettingsPanel, InterfaceSettingsPanel interfaceSettingsPanel, BlockingSettingsPanel blockingSettingsPanel,
         NotificationSettingsPanel notificationSettingsPanel, ChatSettingsPanel chatSettingsPanel,
         PluginIntegrationsSettingsPanel pluginIntegrationsSettingsPanel, PerformanceSettingsPanel performanceSettingsPanel,
         PluginAvailabilityPanel pluginAvailabilityPanel, StorageSettingsPanel storageSettingsPanel,
@@ -92,6 +95,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
         _advancedSettingsPanel = advancedSettingsPanel;
         _generalSettingsPanel = generalSettingsPanel;
         _interfaceSettingsPanel = interfaceSettingsPanel;
+        _blockingSettingsPanel = blockingSettingsPanel;
         _notificationSettingsPanel = notificationSettingsPanel;
         _chatSettingsPanel = chatSettingsPanel;
         _pluginIntegrationsSettingsPanel = pluginIntegrationsSettingsPanel;
@@ -122,6 +126,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
         Mediator.Subscribe<OpenPluginIntegrationsSettingsMessage>(this, (_) =>
         {
             _selectedTab = SettingsTab.PluginIntegrations;
+            _openIpcPermissions = true;
             IsOpen = true;
         });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
@@ -158,9 +163,18 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
         using (ImRaii.Child("SettingsContent", new Vector2(-1, -1), false))
         {
             using var itemSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 7f * ImGuiHelpers.GlobalScale));
+            using var framePadding = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(10f, 5f) * ImGuiHelpers.GlobalScale);
+            using var frameBorder = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f);
+            using var rounding = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 4f * ImGuiHelpers.GlobalScale);
+            using var buttons = ImRaii.PushColor(ImGuiCol.Button, SnowcloakColours.CompactPanelAlt);
+            using var borders = ImRaii.PushColor(ImGuiCol.Border, SnowcloakColours.CompactBorderSubtle);
 
-            _ = _pluginAvailabilityPanel.Draw();
-            ImGui.Separator();
+            _fontService.BigText(_selectedTab switch
+            {
+                SettingsTab.PluginIntegrations => "Plugin Integrations",
+                SettingsTab.Service => "Service Settings",
+                _ => _selectedTab.ToString(),
+            });
 
             switch (_selectedTab)
             {
@@ -176,8 +190,11 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
                 case SettingsTab.Chat:
                     _chatSettingsPanel.Draw();
                     break;
+                case SettingsTab.Blocking:
+                    _blockingSettingsPanel.Draw();
+                    break;
                 case SettingsTab.PluginIntegrations:
-                    _pluginIntegrationsSettingsPanel.Draw();
+                    DrawPluginIntegrations();
                     break;
                 case SettingsTab.Performance:
                     _performanceSettingsPanel.Draw();
@@ -198,6 +215,30 @@ public partial class SettingsUi : WindowMediatorSubscriberBase, IStaticWindow
                     _advancedSettingsPanel.Draw(LastCreatedCharacterData);
                     break;
             }
+        }
+    }
+
+    private void DrawPluginIntegrations()
+    {
+        using var tabs = ImRaii.TabBar("PluginIntegrationTabs");
+        if (!tabs) return;
+
+        using (var providersTab = ImRaii.TabItem("Sync Providers"))
+        {
+            if (providersTab)
+                _pluginAvailabilityPanel.DrawSettings();
+        }
+
+        var permissionsFlags = _openIpcPermissions ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+        using var permissionsTab = ImRaii.TabItem("IPC Permissions", permissionsFlags);
+        if (permissionsTab)
+        {
+            if (_openIpcPermissions)
+            {
+                ImGui.SetScrollY(0);
+                _openIpcPermissions = false;
+            }
+            _pluginIntegrationsSettingsPanel.Draw();
         }
     }
 

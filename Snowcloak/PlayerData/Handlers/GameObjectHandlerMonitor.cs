@@ -80,8 +80,9 @@ public sealed partial class GameObjectHandlerMonitor : IDisposable
             return;
         }
 
-        foreach (var handler in _activeHandlers.Keys)
+        foreach (var entry in _activeHandlers)
         {
+            var handler = entry.Key;
             if (!handler.ShouldProcessFrameworkUpdate)
             {
                 continue;

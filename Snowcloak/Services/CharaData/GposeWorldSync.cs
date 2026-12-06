@@ -3,6 +3,7 @@ using ElezenTools.Services;
 using Microsoft.Extensions.Logging;
 using Snowcloak.API.Data;
 using Snowcloak.API.Dto.CharaData;
+using Snowcloak.Core.CharaData;
 using Snowcloak.Interop;
 using Snowcloak.Interop.Ipc;
 using Snowcloak.Services.CharaData.Models;
@@ -16,22 +17,22 @@ internal sealed class GposeWorldSync : IDisposable
 {
     private readonly ILogger _logger;
     private readonly GposeLobbySession _session;
-    private readonly IpcCallerBrio _brio;
+    private readonly CommonSyncDomains _domains;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly ApiController _apiController;
     private readonly VfxSpawnManager _vfxSpawnManager;
     private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly CancellationTokenSource _loopCts = new();
     private WorldData? _lastWorldData;
-    private bool _forceResend;
+    private int _forceResendVersion;
     private int _disposed;
 
-    public GposeWorldSync(ILogger logger, GposeLobbySession session, IpcCallerBrio brio,
+    public GposeWorldSync(ILogger logger, GposeLobbySession session, CommonSyncDomains domains,
         DalamudUtilService dalamudUtil, ApiController apiController, VfxSpawnManager vfxSpawnManager)
     {
         _logger = logger;
         _session = session;
-        _brio = brio;
+        _domains = domains;
         _dalamudUtil = dalamudUtil;
         _apiController = apiController;
         _vfxSpawnManager = vfxSpawnManager;
@@ -41,25 +42,22 @@ internal sealed class GposeWorldSync : IDisposable
 
     public WorldData? OwnWorldData => _lastWorldData;
 
-    public void ForceResend() => _forceResend = true;
+    public void ForceResend() => Interlocked.Increment(ref _forceResendVersion);
 
     public void ResetOwn() => _lastWorldData = null;
 
     public void OnReceiveWorld(UserData userData, WorldData worldData)
     {
-        if (!_session.TryGetUser(userData.UID, out var member))
+        if (!_session.TryGetUser(userData, out var member))
             return;
 
         member.WorldData = worldData;
         _ = member.SetWorldDataDescriptor(_dalamudUtil);
     }
 
-    public async Task ApplyWorld(GposeLobbyUserData member)
+    public Task<bool> ApplyWorld(nint address, WorldData worldData)
     {
-        if (member.WorldData == null || member.Address == nint.Zero)
-            return;
-
-        await _brio.ApplyTransformAsync(member.Address, member.WorldData.Value).ConfigureAwait(false);
+        return _domains.SetGposeWorldAsync(address, worldData);
     }
 
     public void UpdateWisps(DateTime frameworkTime)
@@ -99,6 +97,7 @@ internal sealed class GposeWorldSync : IDisposable
 
     private async Task CaptureLoop(CancellationToken ct)
     {
+        var sentForceVersion = 0;
         while (!ct.IsCancellationRequested)
         {
             await Task.Delay(_dalamudUtil.IsInGpose ? GposeCadence.WorldTickGpose : GposeCadence.WorldTickOverworld, ct).ConfigureAwait(false);
@@ -110,12 +109,15 @@ internal sealed class GposeWorldSync : IDisposable
                 var worldData = await CaptureOwnWorldData().ConfigureAwait(false);
                 if (worldData == null) continue;
 
-                if (_forceResend || worldData != _lastWorldData)
+                var forceVersion = Volatile.Read(ref _forceResendVersion);
+                if (forceVersion != sentForceVersion || worldData != _lastWorldData)
                 {
-                    _forceResend = false;
-                    await _apiController.GposeLobbyPushWorldData(worldData.Value).ConfigureAwait(false);
-                    _lastWorldData = worldData;
-                    _logger.LogTrace("WorldData (gpose: {gpose}): {data}", _dalamudUtil.IsInGpose, worldData);
+                    if (await _apiController.GposeLobbyPushWorldData(worldData.Value).ConfigureAwait(false))
+                    {
+                        _lastWorldData = worldData;
+                        sentForceVersion = forceVersion;
+                        _logger.LogTrace("WorldData (gpose: {gpose}): {data}", _dalamudUtil.IsInGpose, worldData);
+                    }
                 }
 
                 await UpdateMemberWisps(worldData.Value).ConfigureAwait(false);
@@ -139,9 +141,10 @@ internal sealed class GposeWorldSync : IDisposable
         WorldData worldData;
         if (_dalamudUtil.IsInGpose)
         {
+            if (!_domains.OptionalAvailable(Snowcloak.API.CommonSync.SyncDomain.GposeWorld)) return null;
             player = await _dalamudUtil.GetGposeCharacterFromObjectTableByNameAsync(player.Name.TextValue, true).ConfigureAwait(false);
             if (player == null) return null;
-            worldData = await _brio.GetTransformAsync(player.Address).ConfigureAwait(false);
+            worldData = await _domains.GetGposeWorldAsync(player.Address).ConfigureAwait(false);
         }
         else
         {
@@ -174,7 +177,8 @@ internal sealed class GposeWorldSync : IDisposable
 
             var entryWorldData = member.WorldData.Value;
 
-            if (worldData.LocationInfo.MapId == entryWorldData.LocationInfo.MapId
+            var locationMatch = GposeLocationComparison.Compare(entryWorldData.LocationInfo, worldData.LocationInfo);
+            if (locationMatch.IsKnown && locationMatch.SameMap
                 && worldData.LocationInfo.DivisionId == entryWorldData.LocationInfo.DivisionId
                 && (worldData.LocationInfo.HouseId != entryWorldData.LocationInfo.HouseId
                     || worldData.LocationInfo.WardId != entryWorldData.LocationInfo.WardId

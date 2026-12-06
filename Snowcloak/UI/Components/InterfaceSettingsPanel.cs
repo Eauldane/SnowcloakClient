@@ -20,29 +20,28 @@ public sealed partial class InterfaceSettingsPanel
     private readonly ILogger<InterfaceSettingsPanel> _logger;
     private readonly SnowMediator _mediator;
     private readonly UiFontService _fontService;
-    private readonly UserSafetyStore _safetyStore;
+
     private readonly Dictionary<string, object> _selectedComboItems = new(StringComparer.Ordinal);
-    private string _blockUid = string.Empty;
+
 
     public InterfaceSettingsPanel(
         SnowcloakConfigService configService,
         PairDisplayDecorationService displayDecorationService,
         ILogger<InterfaceSettingsPanel> logger,
         SnowMediator mediator,
-        UiFontService fontService,
-        UserSafetyStore safetyStore)
+        UiFontService fontService)
     {
         _configService = configService;
         _displayDecorationService = displayDecorationService;
         _logger = logger;
         _mediator = mediator;
         _fontService = fontService;
-        _safetyStore = safetyStore;
+
     }
 
     public void Draw()
     {
-        _fontService.BigText("Game Integration");
+        _fontService.SettingsHeading("Game Integration");
         var enableRightClickMenu = _configService.Current.EnableRightClickMenus;
 
         if (ImGui.Checkbox("Enable Game Right Click Menu Entries", ref enableRightClickMenu))
@@ -54,7 +53,7 @@ public sealed partial class InterfaceSettingsPanel
         DrawServerInfoBar();
         DrawNameplates();
         DrawProfiles();
-        DrawSafety();
+
     }
 
     private void DrawServerInfoBar()
@@ -69,8 +68,7 @@ public sealed partial class InterfaceSettingsPanel
         var dtrColorsPendingRequests = _configService.Current.DtrColorsPendingRequests;
         var roleplayDtrEntry = _configService.Current.RoleplayDtrEntry;
 
-        ImGui.Separator();
-        _fontService.BigText("Server Info Bar");
+        _fontService.SettingsHeading("Server Info Bar");
         if (ImGui.Checkbox("Display status and visible pair count in Server Info Bar", ref enableDtrEntry))
         {
             _configService.Update(c => c.EnableDtrEntry = enableDtrEntry);
@@ -151,8 +149,7 @@ public sealed partial class InterfaceSettingsPanel
         var sortSyncshellByVRAM = _configService.Current.SortSyncshellsByVRAM;
         var showOfflineSeparate = _configService.Current.ShowOfflineUsersSeparately;
 
-        ImGui.Separator();
-        _fontService.BigText("Nameplates");
+        _fontService.SettingsHeading("Nameplates");
         var useNameColors = _configService.Current.UseNameColors;
         var nameColors = _configService.Current.NameColors;
         var autoPausedNameColors = _configService.Current.BlockedNameColors;
@@ -180,8 +177,7 @@ public sealed partial class InterfaceSettingsPanel
             }
         }
 
-        ImGui.Separator();
-        _fontService.BigText("Pair List");
+        _fontService.SettingsHeading("Pair List");
         if (ImGui.Checkbox("Show separate Visible group", ref showVisibleSeparate))
         {
             _configService.Update(c => c.ShowVisibleUsersSeparately = showVisibleSeparate);
@@ -234,8 +230,7 @@ public sealed partial class InterfaceSettingsPanel
         var profileOnRight = _configService.Current.ProfilePopoutRight;
         var allowBbCodeImages = _configService.Current.AllowBbCodeImages;
 
-        ImGui.Separator();
-        _fontService.BigText("Profiles");
+        _fontService.SettingsHeading("Profiles");
         var traditionalOnly = _configService.Current.ProfilesTraditionalOnly;
         if (ImGui.Checkbox("View classic profiles only", ref traditionalOnly))
             _configService.Update(c => c.ProfilesTraditionalOnly = traditionalOnly);
@@ -246,6 +241,8 @@ public sealed partial class InterfaceSettingsPanel
         var highContrast = _configService.Current.ProfileReaderHighContrast;
         if (ImGui.Checkbox("High contrast profiles", ref highContrast)) _configService.Update(c => c.ProfileReaderHighContrast = highContrast);
         var reduceImages = _configService.Current.ProfileReaderReduceImages;
+        if (ImGui.Checkbox("Reduce profile images", ref reduceImages)) _configService.Update(c => c.ProfileReaderReduceImages = reduceImages);
+        ElezenImgui.DrawHelpText("Hide profile backgrounds, header art, inline images and gallery images.");
 
         if (ImGui.Checkbox("Show Profiles on Hover", ref showProfiles))
         {
@@ -292,42 +289,6 @@ public sealed partial class InterfaceSettingsPanel
             _configService.Update(c => c.AllowBbCodeImages = allowBbCodeImages);
         }
         ElezenImgui.DrawHelpText("Disable this to show [img] tags as text instead of loading external images.");
-    }
-
-    private void DrawSafety()
-    {
-        _safetyStore.EnsureLoaded();
-        ImGui.Separator();
-        _fontService.BigText("Blocking");
-
-        if (!_safetyStore.IsAvailable)
-            ElezenImgui.ColouredWrappedText("The connected server does not advertise open-RP safety controls.", ImGuiColors.DalamudGrey);
-
-        ImGui.SetNextItemWidth(180 * ImGuiHelpers.GlobalScale);
-        ImGui.InputTextWithHint("##blockUid", "UID", ref _blockUid, 10);
-        ImGui.SameLine();
-        using (ImRaii.Disabled(_safetyStore.IsBusy || !_safetyStore.IsAvailable || string.IsNullOrWhiteSpace(_blockUid)))
-        {
-            if (ImGui.Button("Block UID"))
-            {
-                _safetyStore.Block(_blockUid);
-                _blockUid = string.Empty;
-            }
-        }
-
-        foreach (var block in _safetyStore.State.BlockedUsers)
-        {
-            ImGui.TextUnformatted(block.User.AliasOrUID);
-            ImGui.SameLine();
-            using (ImRaii.Disabled(_safetyStore.IsBusy || !_safetyStore.IsAvailable))
-            {
-                if (ImGui.SmallButton($"Unblock##{block.User.UID}"))
-                    _safetyStore.Unblock(block.User.UID);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(_safetyStore.Status))
-            ElezenImgui.ColouredWrappedText(_safetyStore.Status, ImGuiColors.DalamudGrey);
     }
 
     [LoggerMessage(EventId = 0, Level = LogLevel.Warning, Message = "Changing value: {SortSyncshellsByVram}")]

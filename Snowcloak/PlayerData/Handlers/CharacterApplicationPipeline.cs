@@ -76,13 +76,14 @@ internal sealed partial class CharacterApplicationPipeline
         _usageStatisticsService = usageStatisticsService;
         _applicationAdmissionController = applicationAdmissionController;
         _modApplicator = new ModApplicator(ipcManager.Penumbra, ipcManager.Glamourer, ipcManager.CustomizePlus,
-            ipcManager.Heels, ipcManager.Honorific, ipcManager.Moodles, ipcManager.PetNames, _gameState);
+            ipcManager.Heels, ipcManager.Honorific, ipcManager.Moodles, ipcManager.PetNames, _gameState, ipcManager.Domains);
     }
 
     public CharacterData FilterReceivedData(CharacterData raw, PairFilterContext context)
     {
-        var data = InboundAppearancePolicy.Derive(raw, context).Data;
+        var data = InboundAppearancePolicy.Derive(raw, context);
         _ = _modNullificationService.Apply(data, context.IsWhitelisted);
+        Snowcloak.Core.Appearance.ResourceProjection.UpdateFiles(data);
         return data;
     }
 
@@ -103,9 +104,8 @@ internal sealed partial class CharacterApplicationPipeline
 
         var downloadScope = _downloadFlight.Begin(_runtimeCts.Token);
 
-        _ = _backgroundTasks.Track(
-            DownloadAndApplyCharacterAsync(downloadScope, charaData, updatedData, updateModdedPaths, updateManip, modRecoveryGeneration),
-            nameof(DownloadAndApplyCharacterAsync));
+        _handler.PendingApplicationTask = DownloadAndApplyCharacterAsync(downloadScope, charaData, updatedData, updateModdedPaths, updateManip, modRecoveryGeneration);
+        _ = _backgroundTasks.Track(_handler.PendingApplicationTask, nameof(DownloadAndApplyCharacterAsync));
     }
 
     private async Task DownloadAndApplyCharacterAsync(SingleFlightCts.Scope downloadScope, CharacterData charaData, CharacterDataChangeSet updatedData,
@@ -130,12 +130,13 @@ internal sealed partial class CharacterApplicationPipeline
         }
         catch (Exception)
         {
+            _appliedState.RequireModRecovery();
             PublishApplicationState(SnowcloakApplicationState.Failed, "The appearance application failed.");
             throw;
         }
         finally
         {
-            if (modRecoveryGeneration != 0 && _appliedState.ForceApplyMods)
+            if (_appliedState.ForceApplyMods && !downloadToken.IsCancellationRequested)
             {
                 _handler.ScheduleModRecoveryRetry();
             }
@@ -279,12 +280,16 @@ internal sealed partial class CharacterApplicationPipeline
                 return;
             }
 
-            async Task<ushort?> TryGetObjectIndexAsync()
+            async Task<(ushort Index, nint Address, ulong GameObjectId)?> TryGetObjectIdentityAsync()
             {
                 try
                 {
-                    var index = await Service.RunOnFrameworkAsync(() => handler.GetGameObject()?.ObjectIndex ?? ushort.MaxValue).ConfigureAwait(false);
-                    return index == ushort.MaxValue ? null : index;
+                    return await Service.RunOnFrameworkAsync<(ushort Index, nint Address, ulong GameObjectId)?>(() =>
+                    {
+                        var actor = handler.GetGameObject();
+                        return actor == null || actor.ObjectIndex == ushort.MaxValue ? null
+                            : (actor.ObjectIndex, actor.Address, actor.GameObjectId);
+                    }).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is NullReferenceException or AccessViolationException)
                 {
@@ -296,9 +301,13 @@ internal sealed partial class CharacterApplicationPipeline
             var modApplicationStarted = Stopwatch.GetTimestamp();
             try
             {
-                applied = await _modApplicator.ApplyModsAsync(Logger, _handler, handler, Pair.UserData.UID, TryGetObjectIndexAsync,
+                applied = await _modApplicator.ApplyModsAsync(Logger, _handler, handler, Pair.UserData.UID, TryGetObjectIdentityAsync,
                     _handler.ApplicationId, updateModdedPaths, updateManip,
-                    moddedPaths.ToDictionary(k => k.Key.GamePath, k => k.Value, StringComparer.Ordinal), charaData.ManipulationData, token).ConfigureAwait(false);
+                    charaData.CommonSyncVersion >= 1
+                        ? moddedPaths.Where(pair => pair.Key.Hash != null).GroupBy(pair => pair.Key.Hash!, StringComparer.Ordinal)
+                            .ToDictionary(group => group.Key, group => group.First().Value, StringComparer.Ordinal)
+                        : moddedPaths.ToDictionary(pair => pair.Key.GamePath, pair => pair.Value, StringComparer.Ordinal),
+                    charaData.ManipulationData, token, charaData).ConfigureAwait(false);
             }
             finally
             {
@@ -311,6 +320,7 @@ internal sealed partial class CharacterApplicationPipeline
                     return;
                 }
 
+                _appliedState.RequireModRecovery();
                 PublishApplicationState(SnowcloakApplicationState.Failed, "A required appearance integration rejected the application.");
                 return;
             }
@@ -376,6 +386,7 @@ internal sealed partial class CharacterApplicationPipeline
         }
         catch (Exception ex)
         {
+            _appliedState.RequireModRecovery();
             var handler = _handler.CharaHandler;
             if (handler == null || handler.Address == nint.Zero)
             {
@@ -455,7 +466,6 @@ internal sealed partial class CharacterApplicationPipeline
         moddedFileSizes = new(StringComparer.OrdinalIgnoreCase);
         ConcurrentDictionary<(string GamePath, string? Hash), string> outputDict = new();
         ConcurrentDictionary<string, long> sizeByPath = new(StringComparer.OrdinalIgnoreCase);
-        bool hasMigrationChanges = false;
 
         try
         {
@@ -473,8 +483,7 @@ internal sealed partial class CharacterApplicationPipeline
                 {
                     if (string.IsNullOrEmpty(new FileInfo(fileCache.ResolvedFilepath).Extension))
                     {
-                        hasMigrationChanges = true;
-                        fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, item.GamePaths[0].Split(".")[^1]);
+                        fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, SupportedFileTypes.GetCacheExtension(item.GamePaths));
                     }
                     _databaseService.RecordFileSeen(Pair.UserData.UID, item.Hash, DateTime.UtcNow);
 
@@ -514,8 +523,8 @@ internal sealed partial class CharacterApplicationPipeline
         catch (Exception ex)
         {
             LogCalcReplacementsError(ex);
+            throw;
         }
-        if (hasMigrationChanges) _fileDbManager.WriteOutFullIndex();
         st.Stop();
         LogModdedPathsCalculated(st.ElapsedMilliseconds, missingFiles.Count, moddedDictionary.Keys.Count);
         return [.. missingFiles];

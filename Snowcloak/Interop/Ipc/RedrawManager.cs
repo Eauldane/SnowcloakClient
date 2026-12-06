@@ -4,7 +4,6 @@ using Snowcloak.PlayerData.Handlers;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
 using Snowcloak.Utils;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 
 namespace Snowcloak.Interop.Ipc;
@@ -12,7 +11,6 @@ namespace Snowcloak.Interop.Ipc;
 public sealed class RedrawManager : IDisposable
 {
     private readonly SnowMediator _snowMediator;
-    private readonly ConcurrentDictionary<nint, bool> _penumbraRedrawRequests = [];
     private CancellationTokenSource _disposalCts = new();
     private readonly SemaphoreSlim _redrawSlots = new(2, 2);
     private int _disposed;
@@ -55,8 +53,6 @@ public sealed class RedrawManager : IDisposable
     {
         _snowMediator.Publish(new PenumbraStartRedrawMessage(handler.Address));
 
-        _penumbraRedrawRequests[handler.Address] = true;
-
         try
         {
             var disposalToken = _disposalCts.Token;
@@ -71,7 +67,6 @@ public sealed class RedrawManager : IDisposable
         }
         finally
         {
-            _penumbraRedrawRequests[handler.Address] = false;
             _snowMediator.Publish(new PenumbraEndRedrawMessage(handler.Address));
         }
     }

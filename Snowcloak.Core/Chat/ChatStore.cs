@@ -212,8 +212,11 @@ public sealed class ChatStore
         }
     }
 
-    public async Task SendAsync(ConversationKey key, string text, RpChatMode rpMode = RpChatMode.Standard,
-        CancellationToken cancellationToken = default)
+    public Task SendAsync(ConversationKey key, string text, RpChatMode rpMode = RpChatMode.Standard,
+        CancellationToken cancellationToken = default) => SendCoreAsync(key, text, rpMode, true, cancellationToken);
+
+    private async Task SendCoreAsync(ConversationKey key, string text, RpChatMode rpMode,
+        bool clearDraft, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -237,7 +240,7 @@ public sealed class ChatStore
                 IsEmote(rpMode),
                 RpMode: rpMode));
             Trim(conversation.Entries);
-            conversation.Draft = string.Empty;
+            if (clearDraft && string.Equals(conversation.Draft, text, StringComparison.Ordinal)) conversation.Draft = string.Empty;
         }
 
         Changed?.Invoke(this, EventArgs.Empty);
@@ -324,7 +327,7 @@ public sealed class ChatStore
             }
         }
 
-        return text == null ? Task.CompletedTask : SendAsync(key, text, rpMode, cancellationToken);
+        return text == null ? Task.CompletedTask : SendCoreAsync(key, text, rpMode, false, cancellationToken);
     }
 
     public ChatEntry? AppendServerStamped(ConversationKey key, ChatMessageDto message, bool countUnread)
@@ -518,6 +521,19 @@ public sealed class ChatStore
         }
     }
 
+    public bool TryClearDraft(ConversationKey key, string expected)
+    {
+        lock (_lock)
+        {
+            if (!_conversations.TryGetValue(key, out var conversation)
+                || !string.Equals(conversation.Draft, expected, StringComparison.Ordinal)) return false;
+            _snapshot = null;
+            conversation.InvalidateSnapshot();
+            conversation.Draft = string.Empty;
+            return true;
+        }
+    }
+
     public void ReplaceMembers(ConversationKey key, IEnumerable<KeyValuePair<string, RoomRole>> members)
     {
         ArgumentNullException.ThrowIfNull(members);
@@ -594,7 +610,7 @@ public sealed class ChatStore
                     var display = resolver(entry.SenderUid);
                     if (display != null)
                     {
-                        conversation.Entries[index] = entry with { Display = display };
+                        conversation.Entries[index] = entry with { Display = display with { Name = entry.SceneSpeakerName ?? display.Name } };
                     }
                 }
             }
@@ -657,9 +673,11 @@ public sealed class ChatStore
             return false;
         }
 
-        conversation.Entries.Add(CreateEntry(conversation, message, Guid.NewGuid().ToString("N")));
+        var appended = CreateEntry(conversation, message, Guid.NewGuid().ToString("N"));
+        conversation.Entries.Add(appended);
         conversation.Entries.Sort(CompareEntries);
         Trim(conversation.Entries);
+        if (!conversation.Entries.Contains(appended)) return false;
         if (countUnread && !string.Equals(message.Sender.UID, _identityResolver.SelfUid, StringComparison.Ordinal))
         {
             conversation.Unread++;
@@ -678,10 +696,12 @@ public sealed class ChatStore
             raw = ooc;
         }
         var display = _identityResolver.Resolve(message.Sender);
+        string? speakerName = null;
         if (conversation.Key.Kind == ConversationKind.Room && rpMode != RpChatMode.Standard
             && !string.IsNullOrWhiteSpace(message.Message.SenderName))
         {
-            display = display with { Name = message.Message.SenderName.Trim() };
+            speakerName = message.Message.SenderName.Trim();
+            display = display with { Name = speakerName };
         }
         return new ChatEntry(
             localId,
@@ -695,7 +715,8 @@ public sealed class ChatStore
             IsEmote(rpMode),
             RpMode: rpMode,
             DiceRoll: message.DiceRoll,
-            TurnState: message.TurnState);
+            TurnState: message.TurnState,
+            SceneSpeakerName: speakerName);
     }
 
     private ConversationState GetOrCreateState(ConversationKey key, string? title, bool muted, out bool created)

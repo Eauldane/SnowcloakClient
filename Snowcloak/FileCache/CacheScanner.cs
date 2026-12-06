@@ -1,3 +1,4 @@
+using Snowcloak.Infrastructure.FileCache;
 using ElezenTools.Services;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Configuration;
@@ -40,6 +41,11 @@ internal sealed partial class CacheScanner : IDisposable
     public long TotalFilesStorage { get; private set; }
     public long CurrentFileProgress => Interlocked.Read(ref _currentFileProgress);
     public bool IsScanRunning => CurrentFileProgress > 0 || TotalFiles > 0;
+    public string? StorageScanUnavailableReason => !_ipcManager.Domains.ResourceAvailable
+        ? "Resource provider unavailable."
+        : !_ipcManager.Domains.UsesNativeResources && !Directory.Exists(_ipcManager.Penumbra.ModDirectory)
+            ? "Configure a valid Penumbra mod directory before scanning."
+            : null;
 
     public void InvokeScan()
     {
@@ -107,15 +113,20 @@ internal sealed partial class CacheScanner : IDisposable
         using var restoreAdmission = await Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.EnterWhenAvailableAsync(ct).ConfigureAwait(false);
         ct = restoreAdmission.Token;
         TotalFiles = 1;
-        var penumbraDir = _ipcManager.Penumbra.ModDirectory;
+        var penumbraDir = _ipcManager.Domains.UsesNativeResources ? null : _ipcManager.Penumbra.ModDirectory;
         var substDir = _fileDbManager.SubstFolder;
         var cacheDir = _configService.Current.CacheFolder;
 
-        var penDirExists = !string.IsNullOrEmpty(penumbraDir) && Directory.Exists(penumbraDir);
-        var cacheDirExists = !string.IsNullOrEmpty(cacheDir) && Directory.Exists(cacheDir);
-        if (!penDirExists) _logger.LogWarning("Penumbra directory is not set or does not exist.");
-        if (!cacheDirExists) _logger.LogWarning("Snowcloak Cache directory is not set or does not exist.");
-        if (!penDirExists || !cacheDirExists) return;
+        if (StorageScanUnavailableReason is { } unavailableReason)
+        {
+            _logger.LogDebug("Storage scan deferred. {Reason}", unavailableReason);
+            return;
+        }
+        if (!Directory.Exists(cacheDir))
+        {
+            _logger.LogWarning("Snowcloak Cache directory is not set or does not exist.");
+            return;
+        }
 
         try
         {
@@ -130,7 +141,7 @@ internal sealed partial class CacheScanner : IDisposable
         _logger.LogDebug("Getting files from {penumbra} and {storage}", penumbraDir, cacheDir);
 
         var penumbraFiles = new List<string>();
-        foreach (var folder in Directory.EnumerateDirectories(penumbraDir!))
+        foreach (var folder in Directory.Exists(penumbraDir) ? Directory.EnumerateDirectories(penumbraDir!) : [])
         {
             ct.ThrowIfCancellationRequested();
             try
@@ -160,7 +171,7 @@ internal sealed partial class CacheScanner : IDisposable
             ct.ThrowIfCancellationRequested();
         }
 
-        var cacheFiles = EnumerateStorageFiles(cacheDir, substDir, ct)
+        var cacheFiles = CacheStorageFiles.Enumerate(cacheDir, substDir, ct)
             .Where(IsContentAddressedStorageFile);
 
         ct.ThrowIfCancellationRequested();
@@ -186,16 +197,16 @@ internal sealed partial class CacheScanner : IDisposable
 
         await Parallel.ForEachAsync(existingEntities, parallelOptions, (workload, _) =>
         {
-            if (!_ipcManager.Penumbra.APIAvailable)
+            if (!_ipcManager.Domains.ResourceAvailable)
             {
-                _logger.LogWarning("Penumbra not available");
+                _logger.LogWarning("Resource provider unavailable during storage scan");
                 return ValueTask.CompletedTask;
             }
 
             try
             {
                 var validatedCacheResult = _fileDbManager.ValidateFileCacheEntity(workload);
-                if (validatedCacheResult.State != FileState.RequireDeletion)
+                if (validatedCacheResult.State is FileState.Valid or FileState.RequireUpdate)
                 {
                     foundFiles[validatedCacheResult.FileCache.ResolvedFilepath] = 0;
                 }
@@ -225,9 +236,9 @@ internal sealed partial class CacheScanner : IDisposable
         }).ConfigureAwait(false);
 
         ct.ThrowIfCancellationRequested();
-        if (!_ipcManager.Penumbra.APIAvailable)
+        if (!_ipcManager.Domains.ResourceAvailable)
         {
-            _logger.LogWarning("Penumbra not available");
+            _logger.LogWarning("Resource provider unavailable during storage scan");
             return;
         }
 
@@ -251,9 +262,9 @@ internal sealed partial class CacheScanner : IDisposable
 
         _logger.LogTrace("Scanner validated existing db files");
 
-        if (!_ipcManager.Penumbra.APIAvailable)
+        if (!_ipcManager.Domains.ResourceAvailable)
         {
-            _logger.LogWarning("Penumbra not available");
+            _logger.LogWarning("Resource provider unavailable during storage scan");
             return;
         }
 
@@ -265,9 +276,9 @@ internal sealed partial class CacheScanner : IDisposable
             await Parallel.ForEachAsync(newFiles, parallelOptions, async (cachePath, iterationToken) =>
             {
                 iterationToken.ThrowIfCancellationRequested();
-                if (!_ipcManager.Penumbra.APIAvailable)
+                if (!_ipcManager.Domains.ResourceAvailable)
                 {
-                    _logger.LogWarning("Penumbra not available");
+                    _logger.LogWarning("Resource provider unavailable during storage scan");
                     return;
                 }
 
@@ -318,26 +329,6 @@ internal sealed partial class CacheScanner : IDisposable
         }
     }
 
-    private static IEnumerable<string> EnumerateStorageFiles(string cacheDir, string substDir, CancellationToken cancellationToken)
-    {
-        foreach (var file in Directory.EnumerateFiles(cacheDir, "*.*", SearchOption.AllDirectories))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!IsPathInsideDirectory(file, substDir))
-            {
-                yield return file;
-            }
-        }
-
-        if (!string.IsNullOrEmpty(substDir) && Directory.Exists(substDir))
-        {
-            foreach (var file in Directory.EnumerateFiles(substDir, "*.*", SearchOption.AllDirectories))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                yield return file;
-            }
-        }
-    }
 
     private static bool IsContentAddressedStorageFile(string path)
     {
@@ -347,17 +338,7 @@ internal sealed partial class CacheScanner : IDisposable
             || name.Length == 64 && name.All(Uri.IsHexDigit);
     }
 
-    private static bool IsPathInsideDirectory(string path, string directory)
-    {
-        if (string.IsNullOrEmpty(directory))
-        {
-            return false;
-        }
 
-        var fullPath = Path.GetFullPath(path);
-        var fullDirectory = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return fullPath.StartsWith(fullDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-    }
 
     [LoggerMessage(Level = LogLevel.Trace, Message = "To update: {path}")]
     private static partial void LogToUpdate(ILogger logger, string path);

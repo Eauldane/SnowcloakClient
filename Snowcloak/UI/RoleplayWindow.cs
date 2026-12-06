@@ -701,7 +701,7 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
             using (ImRaii.Disabled(string.IsNullOrWhiteSpace(targetUid) || !_safety.IsAvailable || _safety.IsBusy))
             {
                 if (ImGui.Button("Block all contact") && targetUid != null)
-                    _safety.Block(targetUid);
+                    _safety.Block(targetUid, profile.Ident);
             }
             ElezenImgui.AttachTooltip("Blocking removes direct pairing and prevents future discovery, pair requests, direct messages, and mutual chat delivery. Shared syncshell appearance remains unchanged.");
             ImGui.EndGroup();
@@ -1006,11 +1006,7 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
         var events = _roleplay.JoinedEvents.Concat(_roleplay.PublicEvents.Entries.Where(entry => !joinedKeys.Contains(EventKey(entry))))
             .GroupBy(EventKey, StringComparer.Ordinal)
             .Select(group => group.OrderBy(entry => entry.Event.StartsAtUtc).First())
-            .Where(entry => string.IsNullOrWhiteSpace(_eventSearch)
-                || entry.Event.Title.Contains(_eventSearch, StringComparison.OrdinalIgnoreCase)
-                || (entry.Event.Description?.Contains(_eventSearch, StringComparison.OrdinalIgnoreCase) ?? false))
-            .Where(entry => _eventRating == null || entry.Event.ContentRating == _eventRating)
-            .Where(entry => SplitTerms(_eventTags).All(tag => entry.Event.ThemeTags.Contains(tag, StringComparer.OrdinalIgnoreCase)))
+            .Where(MatchesEventFilters)
             .OrderBy(entry => entry.Event.StartsAtUtc)
             .ToList();
         ImGuiHelpers.ScaledDummy(8f);
@@ -1417,7 +1413,9 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
         _status = string.Empty;
         _ = task.ContinueWith(completed =>
         {
-            if (completed.IsFaulted)
+            if (completed.IsCanceled)
+                _status = "Cancelled.";
+            else if (completed.IsFaulted)
                 _status = FormatOperationError(completed.Exception);
             else
             {
@@ -1541,6 +1539,20 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
         Skip = _eventPage * PageSize,
         Take = PageSize,
     }), "Event directory refreshed.");
+
+    private bool MatchesEventFilters(RpEventDirectoryEntryDto entry)
+    {
+        var search = _eventSearch.Trim();
+        var item = entry.Event;
+        return (search.Length == 0
+                || item.Title.Contains(search, StringComparison.OrdinalIgnoreCase)
+                || (item.Description?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (item.Plot?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                || item.Hosts.Any(host => host.Contains(search, StringComparison.OrdinalIgnoreCase))
+                || item.ThemeTags.Any(tag => tag.Contains(search, StringComparison.OrdinalIgnoreCase)))
+            && (_eventRating == null || item.ContentRating == _eventRating)
+            && SplitTerms(_eventTags).All(tag => item.ThemeTags.Contains(tag, StringComparer.OrdinalIgnoreCase));
+    }
 
     private bool MatchesVenueEventFilters(RoleplayVenueEvent item)
     {

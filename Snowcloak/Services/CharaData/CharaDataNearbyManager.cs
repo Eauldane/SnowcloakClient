@@ -1,4 +1,4 @@
-﻿using ElezenTools.Services;
+using ElezenTools.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Snowcloak.API.Data;
 using Microsoft.Extensions.Logging;
@@ -138,7 +138,6 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
         bool showOwnData = _charaDataConfigService.Current.NearbyShowOwnData;
         var noteFilter = UserNoteFilter;
         bool hasNoteFilter = !string.IsNullOrWhiteSpace(noteFilter);
-        var configuredNote = hasNoteFilter ? (_notesStore.GetNoteForUid(noteFilter) ?? string.Empty) : string.Empty;
         float distanceLimit = _charaDataConfigService.Current.NearbyDistanceFilter;
         KeyValuePair<UserData, List<CharaDataMetaInfoExtendedDto>>[] metaInfoSnapshot;
         await _sharedDataUpdateSemaphore.WaitAsync().ConfigureAwait(false);
@@ -152,8 +151,16 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
         }
 
         var candidates = new List<NearbyPoseCandidate<PoseEntryExtended>>();
+        var notesByUploader = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var data in metaInfoSnapshot)
         {
+            var note = string.Empty;
+            if (hasNoteFilter)
+            {
+                if (!notesByUploader.TryGetValue(data.Key.UID, out var cachedNote))
+                    notesByUploader[data.Key.UID] = cachedNote = _notesStore.GetNoteForUid(data.Key.UID) ?? string.Empty;
+                note = cachedNote;
+            }
             foreach (var entry in data.Value)
             {
                 if (!entry.HasPoses)
@@ -170,7 +177,7 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
                         pose.HasPoseData,
                         pose.HasWorldData,
                         pose.WorldData?.LocationInfo ?? default,
-                        pose.Position));
+                        pose.Position, note));
                 }
             }
         }
@@ -182,7 +189,6 @@ public sealed class CharaDataNearbyManager : DisposableMediatorSubscriberBase
             cameraPos,
             cameraLookAt,
             noteFilter,
-            configuredNote,
             ignoreHousingLimits,
             onlyCurrentServer,
             showOwnData,

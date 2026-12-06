@@ -1,4 +1,5 @@
-﻿using Dalamud.Bindings.ImGui;
+﻿using Snowcloak.API.Data.Enum;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Style;
@@ -50,50 +51,27 @@ public partial class CompactUi
     {
         var framePadding = ImGui.GetStyle().FramePadding;
         var tallPadding = new Vector2(framePadding.X, framePadding.Y + 4f * ImGuiHelpers.GlobalScale);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, tallPadding);
-        var buttonSize = ElezenImgui.GetIconButtonSize(FontAwesomeIcon.Plus);
-        var clearButtonSize = ElezenImgui.GetIconButtonSize(FontAwesomeIcon.Times);
-        var rpButtonSize = ElezenImgui.GetIconButtonSize(FontAwesomeIcon.CommentDots);
-        var entryIcon = FontAwesomeIcon.Link;
-        var entryIconWidth = ElezenImgui.GetIconData(entryIcon).X;
-        var spacing = ImGui.GetStyle().ItemSpacing.X;
-        ImGui.AlignTextToFramePadding();
-        using (ImRaii.PushColor(ImGuiCol.Text, SnowcloakColours.CompactTextMuted))
+        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, tallPadding))
         {
-            ElezenImgui.ShowIcon(entryIcon);
-        }
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(ElezenImgui.GetWindowContentRegionWidth()
-            - ImGui.GetWindowContentRegionMin().X
-            - entryIconWidth
-            - clearButtonSize.X
-            - buttonSize.X
-            - rpButtonSize.X
-            - spacing * 4);
-        ImGui.InputTextWithHint("##otheruid", "Other players UID/Alias", ref _pairToAdd, 20);
-        ImGui.SameLine();
-        if (ElezenImgui.IconButton(FontAwesomeIcon.Times))
-        {
-            _pairToAdd = string.Empty;
-        }
-        ElezenImgui.AttachTooltip("Clear");
-        ImGui.SameLine();
-        if (ElezenImgui.IconButton(FontAwesomeIcon.CommentDots))
-            ImGui.OpenPopup("rp-status-presets");
-        ElezenImgui.AttachTooltip("Quick-set RP status");
-        DrawRpStatusPresets();
-        ImGui.SameLine();
-        var canAdd = !_pairManager.DirectPairs.Any(p => string.Equals(p.UserData.UID, _pairToAdd, StringComparison.Ordinal) || string.Equals(p.UserData.Alias, _pairToAdd, StringComparison.Ordinal));
-        using (ImRaii.Disabled(!canAdd))
-        {
-            if (ElezenImgui.IconButton(FontAwesomeIcon.Plus))
+            const string addLabel = "Add Pair";
+            var buttonWidth = MathF.Ceiling(ImGui.CalcTextSize(addLabel).X + tallPadding.X * 2f);
+            ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X - buttonWidth - ImGui.GetStyle().ItemSpacing.X);
+            ImGui.InputTextWithHint("##otheruid", "Player UID or alias", ref _pairToAdd, 25);
+
+            ImGui.SameLine();
+            var target = _pairToAdd.Trim();
+            var canAdd = target.Length > 0 && !_pairManager.DirectPairs.Any(pair =>
+                string.Equals(pair.UserData.UID, target, StringComparison.Ordinal)
+                || string.Equals(pair.UserData.Alias, target, StringComparison.Ordinal));
+            using (ImRaii.Disabled(!canAdd))
             {
-                _ = _apiController.UserAddPair(new(new(_pairToAdd)));
-                _pairToAdd = string.Empty;
+                if (ImGui.Button(addLabel, new Vector2(buttonWidth, 0)))
+                {
+                    _ = _apiController.UserAddPair(new(new(target)));
+                    _pairToAdd = string.Empty;
+                }
             }
-            ElezenImgui.AttachTooltip(string.Format(CultureInfo.InvariantCulture, "Send pair request to {0}", _pairToAdd.IsNullOrEmpty() ? "another player" : _pairToAdd));
         }
-        ImGui.PopStyleVar();
 
         ImGuiHelpers.ScaledDummy(10);
     }
@@ -106,13 +84,26 @@ public partial class CompactUi
         foreach (var status in new[] { "Open to RP", "Seeking hooks", "In a scene", "OOC", "AFK" })
         {
             if (ImGui.MenuItem(status))
-                _ = _snowProfileManager.SetOwnRpStatusAsync(status);
+                PublishQuickRpStatus(status);
         }
 
         ImGui.Separator();
         if (ImGui.MenuItem("Clear"))
-            _ = _snowProfileManager.SetOwnRpStatusAsync(string.Empty);
+            PublishQuickRpStatus(string.Empty);
         ImGui.EndPopup();
+    }
+
+    private void PublishQuickRpStatus(string status)
+        => _ = PublishQuickRpStatusAsync(status);
+
+    private async Task PublishQuickRpStatusAsync(string status)
+    {
+        try { await _snowProfileManager.SetOwnRpStatusAsync(status).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not update RP status");
+            Mediator.Publish(new NotificationMessage("RP status failed", ex.Message, NotificationType.Error));
+        }
     }
 
     private void DrawFilter()
@@ -131,10 +122,6 @@ public partial class CompactUi
         var spacing = userCount > 0
             ? playButtonSize.X + ImGui.GetStyle().ItemSpacing.X
             : 0;
-        var filterPanelMin = ImGui.GetCursorScreenPos();
-        var filterPanelMax = filterPanelMin + new Vector2(_windowContentWidth, filterHeight);
-        ImGui.GetWindowDrawList().AddRectFilled(filterPanelMin, filterPanelMax, Colour.Vector4ToColour(new Vector4(0.040f, 0.080f, 0.115f, 0.82f)), 3f * scale);
-        ImGui.GetWindowDrawList().AddLine(filterPanelMin, filterPanelMin with { X = filterPanelMax.X }, Colour.Vector4ToColour(new Vector4(SnowcloakColours.CompactBorderSubtle.X, SnowcloakColours.CompactBorderSubtle.Y, SnowcloakColours.CompactBorderSubtle.Z, 0.45f)), 1f * scale);
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, filterPadding))
         {
             ImGui.SetNextItemWidth(_windowContentWidth - spacing);
@@ -181,7 +168,7 @@ public partial class CompactUi
                 {
                     var perm = entry.UserPair!.OwnPermissions;
                     perm.SetPaused(!perm.IsPaused());
-                    _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, perm));
+                    _ = _apiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, perm, UserPermissions.Paused));
                 }
 
                 _timeout.Start();

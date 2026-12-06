@@ -8,15 +8,16 @@ public sealed class CharaDataExtendedUpdateDto
 {
     private readonly CharaDataEditSession _session;
 
-    public CharaDataExtendedUpdateDto(CharaDataUpdateDto dto, CharaDataFullDto charaDataFullDto)
+    public CharaDataExtendedUpdateDto(CharaDataFullDto charaDataFullDto)
     {
-        ArgumentNullException.ThrowIfNull(dto);
         _session = new CharaDataEditSession(charaDataFullDto);
     }
 
     public string Id => _session.Id;
     public CharaDataChangeSet ChangeSet => _session.ChangeSet;
     public CharaDataUpdateDto BaseDto => _session.ToUpdateDto();
+    internal CharaDataUpdateDto CaptureDraft() => _session.CaptureDraft();
+    internal void Acknowledge(CharaDataFullDto saved, CharaDataUpdateDto submittedDraft) => _session.Acknowledge(saved, submittedDraft);
     public IEnumerable<UserData> UserList => _session.Users;
     public IEnumerable<GroupData> GroupList => _session.Groups;
     public IEnumerable<PoseEntry> PoseList => _session.Poses;
@@ -80,8 +81,6 @@ public sealed class CharaDataExtendedUpdateDto
     public void AddPose() => _session.AddPose();
 
     public void RemovePose(PoseEntry entry) => _session.RemovePose(entry);
-
-    public bool UpdatePoseList() => ChangeSet.Poses;
 
     public void SetExpiry(bool expiring) => _session.SetExpiry(expiring);
 

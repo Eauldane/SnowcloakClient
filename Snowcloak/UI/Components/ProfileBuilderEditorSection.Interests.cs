@@ -109,8 +109,14 @@ public sealed unsafe partial class ProfileBuilderEditorSection
                 ImGui.SameLine(); if (ImGui.SmallButton("Remove custom interest")) builder.Preferences.Remove(entry);
                 if (ImGui.BeginCombo("Explicit catalogue link", "Choose a match"))
                 {
-                    foreach (var definition in ProfilePreferenceCatalogue.Entries.Where(d => d.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)))
-                        if (ImGui.Selectable(definition.Name)) { entry.CatalogueId = definition.Id; break; }
+                    foreach (var definition in ProfilePreferenceCatalogue.Entries.Where(d => !byCatalogue.ContainsKey(d.Id)
+                        && d.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)))
+                        if (ImGui.Selectable(definition.Name))
+                        {
+                            entry.CatalogueId = definition.Id;
+                            byCatalogue.Add(definition.Id, entry);
+                            break;
+                        }
                     ImGui.EndCombo();
                 }
                 ImGui.Separator();

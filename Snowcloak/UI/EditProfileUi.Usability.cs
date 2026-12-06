@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using Snowcloak.API.Data.Enum;
+using Snowcloak.API.Dto.User;
 using Snowcloak.API.Profiles;
 using Snowcloak.Core.Profiles;
 
@@ -86,17 +87,46 @@ public sealed partial class EditProfileUi
                 _configService.Update(config => { var index = config.ProfileSavedSections.FindIndex(section => section.Id == saved.Id); if (index >= 0) config.ProfileSavedSections[index] = saved with { Name = name }; });
             if (ImGui.Button("Insert section"))
             {
-                try
+                if (saved.AudienceCaptured) InsertReusableSection(builder, saved);
+                else ImGui.OpenPopup("Section visibility");
+            }
+            if (ImGui.BeginPopup("Section visibility"))
+            {
+                var destination = builder.Version == 2 ? builder.Pages.Single(page => page.Id == _sectionPage).Audience : ProfileAudience.Public;
+                ImGui.TextUnformatted($"Stored visibility: {saved.Root.Audience}");
+                ImGui.TextUnformatted($"Destination visibility: {destination}");
+                if (ImGui.Button("Insert owner-only"))
                 {
-                    var inserted = ProfileSectionLibrary.Insert(builder, saved, builder.Version == 2 ? _sectionPage : null);
-                    _builderEditor.RememberExternalEdit(_session); _session.Builder = inserted; MarkDirty();
-                    SetStatus("Section inserted into your draft. Review visibility before publishing.");
+                    InsertReusableSection(builder, saved, ProfileAudience.Owner);
+                    ImGui.CloseCurrentPopup();
                 }
-                catch (ArgumentException error) { SetStatus(error.Message, true); }
+                if (ImGui.Button("Use stored visibility"))
+                {
+                    InsertReusableSection(builder, saved, saved.Root.Audience);
+                    ImGui.CloseCurrentPopup();
+                }
+                if (ImGui.Button("Cancel")) ImGui.CloseCurrentPopup();
+                ImGui.EndPopup();
             }
             ImGui.SameLine(); if (ImGui.Button("Delete from library")) _sectionDelete = saved.Id;
             if (_sectionDelete == saved.Id && ImGui.Button("Confirm delete saved section"))
             { _configService.Update(config => config.ProfileSavedSections.RemoveAll(section => section.Id == saved.Id)); _sectionDelete = null; }
         }
     }
+
+    private void InsertReusableSection(ProfileBuilderDto builder, ProfileSavedSection saved, ProfileAudience? legacyAudience = null)
+    {
+        try
+        {
+            var missingLinks = ProfileUsabilityPolicy.Walk([saved.Root]).Any(node => node.PageTargetId is { } target
+                && !builder.Pages.Any(page => page.Id == target));
+            var inserted = ProfileSectionLibrary.Insert(builder, saved, builder.Version == 2 ? _sectionPage : null, legacyAudience);
+            _builderEditor.RememberExternalEdit(_session);
+            _session.Builder = inserted;
+            MarkDirty();
+            SetStatus(missingLinks ? "Section inserted. Links to missing pages were omitted." : "Section inserted into your draft.");
+        }
+        catch (ArgumentException error) { SetStatus(error.Message, true); }
+    }
+
 }

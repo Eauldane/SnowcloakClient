@@ -13,6 +13,8 @@ public sealed class MetaInfoCache
     private readonly ConcurrentDictionary<string, CharaDataMetaInfoExtendedDto?> _cache = [];
     private readonly ConcurrentDictionary<string, DateTime> _downloadCooldowns = [];
     private readonly Lock _distributionLock = new();
+    private long _generation;
+    private readonly Dictionary<string, CharaDataMetaInfoExtendedDto> _shared = new(StringComparer.Ordinal);
 
     public MetaInfoCache(DalamudUtilService dalamudUtilService, CharaDataNearbyManager nearbyManager,
         CharaDataCharacterHandler characterHandler)
@@ -22,17 +24,75 @@ public sealed class MetaInfoCache
         _characterHandler = characterHandler;
     }
 
-    public bool TryGet(string key, out CharaDataMetaInfoExtendedDto? metaInfo) => _cache.TryGetValue(key, out metaInfo);
+    public bool TryGet(string key, out CharaDataMetaInfoExtendedDto? metaInfo)
+    {
+        lock (_distributionLock)
+        {
+            var found = _cache.TryGetValue(key, out metaInfo);
+            if (_shared.TryGetValue(key, out var shared))
+            {
+                if (metaInfo == null || shared.UpdatedDate > metaInfo.UpdatedDate) metaInfo = shared;
+                return true;
+            }
+            return found;
+        }
+    }
 
-    public void Store(CharaDataMetaInfoExtendedDto charaData) => _cache[charaData.FullId] = charaData;
+    public void ReplaceShared(IEnumerable<CharaDataMetaInfoExtendedDto> entries)
+    {
+        lock (_distributionLock)
+        {
+            _shared.Clear();
+            foreach (var entry in entries)
+            {
+                _shared[entry.FullId] = entry;
+                if (_cache.TryGetValue(entry.FullId, out var cached) && cached == null)
+                    _cache.Remove(entry.FullId, out _);
+            }
+            Distribute();
+        }
+    }
 
-    public void StoreFailure(string key) => _cache[key] = null;
+    public void StoreDownloaded(CharaDataMetaInfoExtendedDto entry)
+    {
+        lock (_distributionLock)
+        {
+            _cache[entry.FullId] = entry;
+            Distribute();
+        }
+    }
 
-    public void Remove(string fullId) => _cache.Remove(fullId, out _);
+    public void StoreFailure(string key)
+    {
+        lock (_distributionLock)
+        {
+            _shared.Remove(key);
+            _cache[key] = null;
+        }
+    }
 
-    public void Clear() => _cache.Clear();
+    public void Remove(string fullId)
+    {
+        lock (_distributionLock)
+        {
+            _cache.Remove(fullId, out _);
+            _shared.Remove(fullId);
+        }
+    }
 
-    public async Task<CharaDataMetaInfoExtendedDto> CacheOwn(CharaDataFullExtendedDto ownCharaData)
+    public void Clear()
+    {
+        lock (_distributionLock)
+        {
+            _generation++;
+            _cache.Clear();
+            _shared.Clear();
+            _downloadCooldowns.Clear();
+            Distribute();
+        }
+    }
+
+    public async Task<CharaDataMetaInfoExtendedDto> CacheOwn(CharaDataFullExtendedDto ownCharaData, Func<bool>? isCurrent = null)
     {
         var metaInfo = new CharaDataMetaInfoDto(ownCharaData.Id, ownCharaData.Uploader)
         {
@@ -42,14 +102,19 @@ public sealed class MetaInfoCache
             PoseData = ownCharaData.PoseData,
         };
 
-        return await CacheMeta(metaInfo, isOwnData: true).ConfigureAwait(false);
+        return await CacheMeta(metaInfo, isOwnData: true, isCurrent: isCurrent).ConfigureAwait(false);
     }
 
-    public async Task<CharaDataMetaInfoExtendedDto> CacheMeta(CharaDataMetaInfoDto metaInfo, bool isOwnData = false)
+    public async Task<CharaDataMetaInfoExtendedDto> CacheMeta(CharaDataMetaInfoDto metaInfo, bool isOwnData = false, Func<bool>? isCurrent = null)
     {
+        var generation = Volatile.Read(ref _generation);
         var extended = await CharaDataMetaInfoExtendedDto.Create(metaInfo, _dalamudUtilService, isOwnData).ConfigureAwait(false);
-        _cache[extended.FullId] = extended;
-        Distribute();
+        lock (_distributionLock)
+        {
+            if (generation != _generation || isCurrent?.Invoke() == false) return extended;
+            _cache[extended.FullId] = extended;
+            Distribute();
+        }
 
         return extended;
     }
@@ -59,6 +124,11 @@ public sealed class MetaInfoCache
         lock (_distributionLock)
         {
             var snapshot = _cache.ToDictionary();
+            foreach (var entry in _shared)
+            {
+                if (!snapshot.TryGetValue(entry.Key, out var cached) || cached == null || entry.Value.UpdatedDate > cached.UpdatedDate)
+                    snapshot[entry.Key] = entry.Value;
+            }
             _nearbyManager.UpdateSharedData(snapshot);
             _characterHandler.UpdateHandledData(snapshot);
         }

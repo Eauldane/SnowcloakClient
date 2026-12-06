@@ -1,6 +1,6 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Colors;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using ElezenTools.UI;
 using Snowcloak.API.Data.Comparer;
@@ -13,6 +13,7 @@ using Snowcloak.API.Dto.TemporaryAppearance;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.WebAPI;
 using Snowcloak.FileRepair;
+using System.Numerics;
 
 namespace Snowcloak.UI.Components;
 
@@ -54,19 +55,19 @@ public sealed class GeneralSettingsPanel
 
     public void Draw()
     {
-        _fontService.BigText("File recovery");
+
+        _fontService.SettingsHeading("File recovery");
         var helpRecover = _repair.Enabled;
         using (ImRaii.Disabled(string.IsNullOrEmpty(_api.UID)))
-            if (ImGui.Checkbox("Help recover missing files", ref helpRecover))
+            if (ImGui.Checkbox("Help other users recover missing files", ref helpRecover))
                 _repair.SetEnabled(helpRecover);
-        ElezenImgui.AttachTooltip(string.IsNullOrEmpty(_api.UID)
+        ElezenImgui.DrawHelpText(string.IsNullOrEmpty(_api.UID)
             ? "Connect to change this account's setting."
             : "Help other users restore mod backups by uploading missing files to the server.");
-        ImGui.Separator();
 
-        _fontService.BigText("Temporary party and alliance appearance");
+        _fontService.SettingsHeading("Party and alliance");
         var enabled = _configService.Current.EnableTemporaryPartyAllianceAppearance;
-        if (ImGui.Checkbox("Enable auto-party/alliance sync", ref enabled))
+        if (ImGui.Checkbox("Enable temporary party and alliance sync", ref enabled))
         {
             _configService.Update(config => config.EnableTemporaryPartyAllianceAppearance = enabled);
             if (!enabled)
@@ -107,6 +108,7 @@ public sealed class GeneralSettingsPanel
             ImGui.PopID();
         }
 
+        _fontService.SettingsHeading("Synced effects");
         var inbound = _configService.Current.GlobalInboundAppearanceCategories;
         var allowAnimations = inbound.HasFlag(AppearanceCategoryMask.Animation);
         var allowSounds = inbound.HasFlag(AppearanceCategoryMask.Sound);
@@ -124,20 +126,36 @@ public sealed class GeneralSettingsPanel
                 pair.ApplyLastReceivedData(forced: true);
         }
 
-        ImGui.Separator();
-        _fontService.BigText("Notes");
-        if (ElezenImgui.ShowIconButton(FontAwesomeIcon.StickyNote, "Export all your user notes to clipboard"))
+        _fontService.SettingsHeading("Notes");
+        var openPopupOnAddition = _configService.Current.OpenPopupOnAdd;
+        if (ImGui.Checkbox("Open notes after adding a pair", ref openPopupOnAddition))
+        {
+            _configService.Update(c => c.OpenPopupOnAdd = openPopupOnAddition);
+        }
+
+        var autofillNotes = _configService.Current.AutofillEmptyNotesFromCharaName;
+        if (ImGui.Checkbox("Fill empty notes with character names", ref autofillNotes))
+        {
+            _configService.Update(c => c.AutofillEmptyNotesFromCharaName = autofillNotes);
+        }
+        ElezenImgui.DrawHelpText("Pairs without a custom note set will auto-fill the first character name you see them online as.");
+
+        ImGuiHelpers.ScaledDummy(5f);
+        if (DrawNotesButton("Copy notes"))
         {
             ImGui.SetClipboardText(NotesStore.ExportNotes(_pairManager.DirectPairs
                 .UnionBy(_pairManager.GroupPairs.SelectMany(p => p.Value), p => p.UserData, UserDataComparer.Instance)
                 .ToList()));
         }
+        ElezenImgui.AttachTooltip("Copy all user notes to the clipboard.");
 
-        if (ElezenImgui.ShowIconButton(FontAwesomeIcon.FileImport, "Import notes from clipboard"))
+        ImGui.SameLine();
+        if (DrawNotesButton("Import notes"))
         {
             _notesSuccessfullyApplied = null;
             _notesSuccessfullyApplied = _notesStore.ApplyNotesFromClipboard(ImGui.GetClipboardText(), _overwriteExistingLabels);
         }
+        ElezenImgui.AttachTooltip("Import user notes from the clipboard.");
 
         ImGui.SameLine();
         ImGui.Checkbox("Overwrite existing notes", ref _overwriteExistingLabels);
@@ -151,28 +169,22 @@ public sealed class GeneralSettingsPanel
             ElezenImgui.ColouredWrappedText("Attempt to import notes from clipboard failed. Check formatting and try again", ImGuiColors.DalamudRed);
         }
 
-        var openPopupOnAddition = _configService.Current.OpenPopupOnAdd;
-        if (ImGui.Checkbox("Open Notes Popup on user addition", ref openPopupOnAddition))
-        {
-            _configService.Update(c => c.OpenPopupOnAdd = openPopupOnAddition);
-        }
-        ElezenImgui.DrawHelpText("This will open a popup that allows you to set the notes for a user after successfully adding them to your individual pairs.");
-
-        var autofillNotes = _configService.Current.AutofillEmptyNotesFromCharaName;
-        if (ImGui.Checkbox("Automatically update empty notes with player names", ref autofillNotes))
-        {
-            _configService.Update(c => c.AutofillEmptyNotesFromCharaName = autofillNotes);
-        }
-        ElezenImgui.DrawHelpText("Pairs without a custom note set will auto-fill the first character name you see them online as.");
-
-        ImGui.Separator();
-        _fontService.BigText("Venues");
+        _fontService.SettingsHeading("Venues");
         var autoJoinVenues = _configService.Current.AutoJoinVenueSyncshells;
-        if (ImGui.Checkbox("Show prompts to join venue syncshells when on their plots", ref autoJoinVenues))
+        if (ImGui.Checkbox("Show venue syncshell prompts on venue plots", ref autoJoinVenues))
         {
             _configService.Update(c => c.AutoJoinVenueSyncshells = autoJoinVenues);
         }
         ElezenImgui.DrawHelpText("Automatically detects venue housing plots and offers users an option to join them.");
+    }
+
+    private static bool DrawNotesButton(string label)
+    {
+        using var border = ImRaii.PushStyle(ImGuiStyleVar.FrameBorderSize, 1f);
+        using var rounding = ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 4f * ImGuiHelpers.GlobalScale);
+        using var background = ImRaii.PushColor(ImGuiCol.Button, SnowcloakColours.CompactPanelAlt);
+        using var outline = ImRaii.PushColor(ImGuiCol.Border, SnowcloakColours.CompactBorderSubtle);
+        return ImGui.Button(label, new Vector2(110f, 30f) * ImGuiHelpers.GlobalScale);
     }
 
     private static void SetCategory(ref AppearanceCategoryMask mask, AppearanceCategoryMask category, bool enabled)

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
@@ -12,6 +13,7 @@ using Snowcloak.API.Dto.Venue;
 using Snowcloak.API.Routes;
 using Snowcloak.Configuration.Models;
 using Snowcloak.Core.IO;
+using Snowcloak.Core.Venue;
 using Snowcloak.Services;
 using ElezenTools.Housing;
 using Snowcloak.Services.Mediator;
@@ -68,6 +70,9 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
     private readonly List<VenueRegistryEntryDto> _ownedVenues = [];
     private int _selectedOwnedVenueIndex = -1;
     private Guid? _selectedAdId;
+    private VenueAdvertisementDto? _loadedAd;
+    private int _loadedStartDayIndex;
+    private string _loadedStartTimeText = string.Empty;
     private string _adText = string.Empty;
     private string? _bannerFileHash;
     private int? _bannerWidth;
@@ -101,6 +106,37 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
     private string _deregisterConfirmationText = string.Empty;
 
     private sealed record BrowseAdEntry(VenueRegistryEntryDto Venue, VenueAdvertisementDto Advertisement);
+    private readonly ConcurrentQueue<Action> _editorUpdates = new();
+    private long _editorGeneration, _bannerRevision, _ownedRevision;
+    private sealed record EditorTarget(Guid? VenueId, Guid? AdId, long Generation, string Uid, string Server);
+    private sealed record ListingDraft(string Name, string Description, string Website, string Webhook, string Host, Vector3 Colour, bool Listed);
+    private sealed record AdDraft(string Text, string? Banner, int? Width, int? Height, int Day, string Time, bool Active);
+
+    private Guid? SelectedVenueId => _selectedOwnedVenueIndex >= 0 && _selectedOwnedVenueIndex < _ownedVenues.Count
+        ? _ownedVenues[_selectedOwnedVenueIndex].Id : null;
+    private EditorTarget CaptureEditorTarget() => new(SelectedVenueId, _selectedAdId, _editorGeneration,
+        _apiController.UID, _serverConfigurationManager.CurrentApiUrl);
+    private bool IsCurrentAccount(EditorTarget target) => string.Equals(target.Uid, _apiController.UID, StringComparison.Ordinal)
+        && string.Equals(target.Server, _serverConfigurationManager.CurrentApiUrl, StringComparison.Ordinal);
+    private bool IsCurrentEditor(EditorTarget target) => IsCurrentAccount(target)
+        && target.VenueId == SelectedVenueId && target.Generation == _editorGeneration;
+    private ListingDraft CaptureListingDraft() => new(_listingName, _listingDescription, _listingWebsite,
+        _listingWebhookUrl, _listingHost, _listingColour, _listingIsListed);
+    private AdDraft CaptureAdDraft() => new(_adText, _bannerFileHash, _bannerWidth, _bannerHeight,
+        _startDayIndex, _startTimeText, _adIsActive);
+    private void ConsumeEditorUpdates()
+    {
+        while (_editorUpdates.TryDequeue(out var update))
+            update();
+    }
+    private void QueueEditorStatus(EditorTarget target, string message, bool error)
+        => _editorUpdates.Enqueue(() =>
+        {
+            if (!IsCurrentEditor(target)) return;
+            _statusMessage = message;
+            _statusIsError = error;
+        });
+
 
     public VenueAdsWindow(ILogger<VenueAdsWindow> logger, SnowMediator mediator, UiFontService fontService,
         BbCodeRenderService bbCodeRenderService, TextureService textureService, ImageTransferService imageTransferService,
@@ -159,6 +195,7 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
 
     protected override void DrawInternal()
     {
+        ConsumeEditorUpdates();
         DrawHeader();
 
         using var tabs = ImRaii.TabBar("VenueAdsTabs");
@@ -603,13 +640,7 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
 
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.FileUpload, "Upload banner"))
         {
-            _fileDialogManager.OpenFileDialog("Select banner image", ".png", (success, file) =>
-            {
-                if (!success)
-                    return;
-
-                _ = Task.Run(async () => await HandleBannerSelectionAsync(file).ConfigureAwait(false));
-            });
+            OpenBannerPicker();
         }
         ElezenImgui.AttachTooltip("Upload a 720x300 PNG banner.");
 
@@ -639,10 +670,12 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
         if (_selectedAdId.HasValue)
         {
             ImGui.SameLine();
+            ImGui.BeginDisabled(_isSaving);
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Delete Ad"))
             {
                 _ = DeleteAdAsync();
             }
+            ImGui.EndDisabled();
         }
     }
 
@@ -739,7 +772,7 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
 
         var startUtc = DateTime.SpecifyKind(ad.StartsAt.Value, DateTimeKind.Utc);
         var nowUtc = DateTime.UtcNow;
-        return startUtc <= nowUtc && startUtc >= nowUtc.AddHours(-3);
+        return startUtc <= nowUtc && nowUtc <= VenueReminderSchedule.ResolveReminderEndUtc(startUtc, ad.EndsAt, TimeSpan.FromHours(3));
     }
 
     private async Task OpenVenueInfoAsync(VenueAdvertisementDto ad)
@@ -841,6 +874,7 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
         if (index < 0 || index >= _ownedVenues.Count)
             return;
 
+        _editorGeneration++;
         _selectedOwnedVenueIndex = index;
         var venue = _ownedVenues[index];
         LoadListingForEdit(venue);
@@ -868,7 +902,9 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
 
     private void ResetAdEditor()
     {
+        _editorGeneration++;
         _selectedAdId = null;
+        _loadedAd = null;
         _adText = string.Empty;
         _bannerFileHash = null;
         _bannerWidth = null;
@@ -879,9 +915,11 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
         _statusMessage = null;
     }
 
-    private void LoadAdForEdit(VenueAdvertisementDto ad)
+    private void LoadAdForEdit(VenueAdvertisementDto ad, bool newSelection = true)
     {
+        if (newSelection) _editorGeneration++;
         _selectedAdId = ad.Id;
+        _loadedAd = ad;
         _adText = ad.Text ?? string.Empty;
         _bannerFileHash = ad.BannerFileHash;
         _bannerWidth = ad.BannerWidth;
@@ -897,6 +935,8 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
             _startDayIndex = 0;
             _startTimeText = string.Empty;
         }
+        _loadedStartDayIndex = _startDayIndex;
+        _loadedStartTimeText = _startTimeText;
         _adIsActive = ad.IsActive;
         _statusMessage = null;
     }
@@ -926,6 +966,13 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
     {
         startLocal = null;
         errorMessage = null;
+
+        if (_loadedAd != null && _startDayIndex == _loadedStartDayIndex && _startTimeText == _loadedStartTimeText)
+        {
+            startLocal = _loadedAd.StartsAt.HasValue
+                ? DateTime.SpecifyKind(_loadedAd.StartsAt.Value, DateTimeKind.Utc).ToLocalTime() : null;
+            return true;
+        }
 
         var hasDay = _startDayIndex > 0;
         var hasTime = !string.IsNullOrWhiteSpace(_startTimeText);
@@ -957,8 +1004,40 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
         return true;
     }
 
-    private async Task HandleBannerSelectionAsync(string filePath)
+    private DateTime? ResolveAdEndUtc(DateTime? startUtc)
     {
+        if (_loadedAd?.EndsAt is not { } end)
+            return null;
+        if (_loadedAd.StartsAt == startUtc)
+            return end;
+        return startUtc.HasValue && _loadedAd.StartsAt.HasValue
+            ? startUtc.Value + (end - _loadedAd.StartsAt.Value) : null;
+    }
+
+    private void OpenBannerPicker()
+    {
+        var target = CaptureEditorTarget();
+        var bannerRevision = ++_bannerRevision;
+        _fileDialogManager.OpenFileDialog("Select banner image", ".png", (success, file) =>
+        {
+            if (!success)
+                return;
+
+            _editorUpdates.Enqueue(() =>
+            {
+                if (IsCurrentEditor(target) && bannerRevision == _bannerRevision)
+                    _ = HandleBannerSelectionAsync(file, target, bannerRevision);
+            });
+        });
+    }
+
+    private async Task HandleBannerSelectionAsync(string filePath, EditorTarget target, long bannerRevision)
+    {
+        void Apply(Action update) => _editorUpdates.Enqueue(() =>
+        {
+            if (IsCurrentEditor(target) && bannerRevision == _bannerRevision) update();
+        });
+        void Error(string message) => Apply(() => { _statusMessage = message; _statusIsError = true; });
         try
         {
             var fileBytes = await File.ReadAllBytesAsync(filePath).ConfigureAwait(false);
@@ -966,48 +1045,41 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
             var dimensions = PngHeaderReader.TryExtractDimensions(ms);
             if (dimensions.Width != BannerWidth || dimensions.Height != BannerHeight)
             {
-                _statusMessage = $"Banner must be exactly {BannerWidth}x{BannerHeight}.";
-                _statusIsError = true;
+                Error($"Banner must be exactly {BannerWidth}x{BannerHeight}.");
                 return;
             }
-
-            var extension = Path.GetExtension(filePath);
-            if (!string.Equals(extension, ".png", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Path.GetExtension(filePath), ".png", StringComparison.OrdinalIgnoreCase))
             {
-                _statusMessage = "Banner image must be a PNG file.";
-                _statusIsError = true;
+                Error("Banner image must be a PNG file.");
                 return;
             }
-
+            if (!IsCurrentAccount(target)) return;
             var reply = await _imageTransferService.UploadImageAsync(fileBytes, ImageKind.VenueBanner, CancellationToken.None).ConfigureAwait(false);
             if (reply == null || string.IsNullOrEmpty(reply.Hash))
             {
-                _statusMessage = "Failed to upload banner image.";
-                _statusIsError = true;
+                Error("Failed to upload banner image.");
                 return;
             }
-
-            _bannerFileHash = reply.Hash;
-            _bannerWidth = reply.Width;
-            _bannerHeight = reply.Height;
-            _statusMessage = $"Banner uploaded. Account image storage: {FormatImageQuota(reply.AccountUsageBytes, reply.AccountQuotaBytes)}. Remember to save the ad.";
-            _statusIsError = false;
+            Apply(() =>
+            {
+                _bannerFileHash = reply.Hash;
+                _bannerWidth = reply.Width;
+                _bannerHeight = reply.Height;
+                _statusMessage = $"Banner uploaded. Account image storage: {ImageQuotaFormatter.Format(reply.AccountUsageBytes, reply.AccountQuotaBytes)}. Remember to save the ad.";
+                _statusIsError = false;
+            });
         }
-        catch (ImageUploadException ex)
-        {
-            _statusMessage = ex.Message;
-            _statusIsError = true;
-        }
+        catch (ImageUploadException ex) { Error(ex.Message); }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to upload banner image");
-            _statusMessage = "Failed to upload banner image.";
-            _statusIsError = true;
+            Error("Failed to upload banner image.");
         }
     }
 
     private void ClearBanner()
     {
+        _bannerRevision++;
         _bannerFileHash = null;
         _bannerWidth = null;
         _bannerHeight = null;
@@ -1093,45 +1165,62 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
     
     private async Task RefreshOwnedAsync()
     {
-        if (_isLoadingOwned)
-            return;
-
+        if (_isLoadingOwned) return;
+        var target = CaptureEditorTarget();
+        var listingDraft = CaptureListingDraft();
+        var adDraft = CaptureAdDraft();
+        var revision = _ownedRevision;
         _isLoadingOwned = true;
         try
         {
             var response = await _apiController.VenueRegistryListOwned(new VenueRegistryListOwnedRequestDto(0, 50)
             {
-                IncludeAds = true,
-                IncludeUnlisted = true
+                IncludeAds = true, IncludeUnlisted = true
             }).ConfigureAwait(false);
-            _ownedVenues.Clear();
-            _ownedVenues.AddRange(response.Registries);
-            if (_selectedOwnedVenueIndex < 0 && _ownedVenues.Count > 0)
+            _editorUpdates.Enqueue(() =>
             {
-                SelectOwnedVenue(0);
-            }
-            else if (_selectedOwnedVenueIndex >= 0 && _selectedOwnedVenueIndex < _ownedVenues.Count)
-            {
-                SelectOwnedVenue(_selectedOwnedVenueIndex);
-            }
+                if (!IsCurrentAccount(target)) return;
+                if (revision != _ownedRevision)
+                {
+                    _refreshOwnedOnNextOpen = true;
+                    return;
+                }
+                var selectedId = SelectedVenueId;
+                var reload = IsCurrentEditor(target) && listingDraft == CaptureListingDraft() && adDraft == CaptureAdDraft();
+                _ownedVenues.Clear();
+                _ownedVenues.AddRange(response.Registries);
+                _ownedRevision++;
+                var selectedIndex = _ownedVenues.FindIndex(v => v.Id == selectedId);
+                if (selectedIndex >= 0)
+                {
+                    _selectedOwnedVenueIndex = selectedIndex;
+                    if (reload)
+                    {
+                        LoadListingForEdit(_ownedVenues[selectedIndex]);
+                        var ad = _ownedVenues[selectedIndex].Advertisements.FirstOrDefault(a => a.Id == target.AdId);
+                        if (ad != null) LoadAdForEdit(ad, false);
+                        else if (target.AdId.HasValue) ResetAdEditor();
+                    }
+                }
+                else if (_ownedVenues.Count > 0) SelectOwnedVenue(0);
+                else
+                {
+                    _selectedOwnedVenueIndex = -1;
+                    ResetAdEditor();
+                }
+            });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load managed venues");
-            _statusMessage = "Failed to load managed venues.";
-            _statusIsError = true;
+            QueueEditorStatus(target, "Failed to load managed venues.", true);
         }
-        finally
-        {
-            _isLoadingOwned = false;
-        }
+        finally { _editorUpdates.Enqueue(() => _isLoadingOwned = false); }
     }
 
     private async Task SaveAdAsync()
     {
-        if (_selectedOwnedVenueIndex < 0 || _selectedOwnedVenueIndex >= _ownedVenues.Count)
-            return;
-
+        if (_isSaving || SelectedVenueId is not { } venueId) return;
         var validation = ValidateAd();
         if (!string.IsNullOrWhiteSpace(validation))
         {
@@ -1139,146 +1228,160 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
             _statusIsError = true;
             return;
         }
-
+        if (!TryResolveStartDateTimeLocal(out var startLocal, out var dateError))
+        {
+            _statusMessage = dateError;
+            _statusIsError = true;
+            return;
+        }
+        var target = CaptureEditorTarget();
+        var draft = CaptureAdDraft();
+        var request = new VenueAdvertisementUpsertRequestDto(venueId, target.AdId)
+        {
+            Text = TrimToNull(_adText), BannerFileHash = _bannerFileHash,
+            StartsAt = startLocal?.ToUniversalTime(), EndsAt = ResolveAdEndUtc(startLocal?.ToUniversalTime()), IsActive = _adIsActive
+        };
         _isSaving = true;
         _statusMessage = null;
         _statusIsError = false;
-
         try
         {
-            var venue = _ownedVenues[_selectedOwnedVenueIndex];
-            if (!TryResolveStartDateTimeLocal(out var startLocal, out var dateError))
-            {
-                _statusMessage = dateError;
-                _statusIsError = true;
-                return;
-            }
-            var request = new VenueAdvertisementUpsertRequestDto(venue.Id, _selectedAdId)
-            {
-                Text = string.IsNullOrWhiteSpace(_adText) ? null : _adText.Trim(),
-                BannerFileHash = _bannerFileHash,
-                StartsAt = startLocal?.ToUniversalTime(),
-                IsActive = _adIsActive
-            };
-
             var response = await _apiController.VenueAdvertisementUpsert(request).ConfigureAwait(false);
-            if (!response.Success)
+            _editorUpdates.Enqueue(() =>
             {
-                _statusMessage = response.ErrorMessage ?? "Failed to save ad.";
-                _statusIsError = true;
-                return;
-            }
-
-            var action = response.WasUpdate ? "Ad updated successfully." : "Ad created successfully.";
-            _statusMessage = $"{action} Venue image storage: {FormatImageQuota(response.VenueImageUsageBytes, response.VenueImageQuotaBytes)}.";
-            _statusIsError = false;
-
-            await RefreshOwnedAsync().ConfigureAwait(false);
-            if (response.Advertisement != null)
-            {
-                _selectedAdId = response.Advertisement.Id;
-            }
+                if (!IsCurrentAccount(target)) return;
+                if (response.Success)
+                {
+                    var index = _ownedVenues.FindIndex(v => v.Id == venueId);
+                    if (index >= 0 && response.Advertisement is { } saved)
+                    {
+                        var ads = _ownedVenues[index].Advertisements;
+                        ads.RemoveAll(a => a.Id == saved.Id);
+                        ads.Add(saved);
+                        _ownedRevision++;
+                        if (IsCurrentEditor(target))
+                        {
+                            if (draft == CaptureAdDraft()) LoadAdForEdit(saved, false);
+                            else
+                            {
+                                _selectedAdId = saved.Id;
+                                _loadedAd = saved;
+                                _loadedStartDayIndex = draft.Day;
+                                _loadedStartTimeText = draft.Time;
+                            }
+                        }
+                    }
+                    _refreshBrowseOnNextOpen = true;
+                }
+                if (!IsCurrentEditor(target)) return;
+                _statusMessage = response.Success
+                    ? $"{FormatAdSaveStatus(response.DiscordAnnouncementQueued)} Venue image storage: {ImageQuotaFormatter.Format(response.VenueImageUsageBytes, response.VenueImageQuotaBytes)}."
+                    : response.ErrorMessage ?? "Failed to save ad.";
+                _statusIsError = !response.Success || response.DiscordAnnouncementQueued == false;
+            });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to save venue ad");
-            _statusMessage = "Failed to save venue ad.";
-            _statusIsError = true;
+            QueueEditorStatus(target, "Failed to save venue ad.", true);
         }
-        finally
-        {
-            _isSaving = false;
-        }
+        finally { _editorUpdates.Enqueue(() => _isSaving = false); }
     }
+
+    private static string FormatAdSaveStatus(bool? announcementQueued) => announcementQueued switch
+    {
+        true => "Ad saved. Discord announcement queued.",
+        false => "Ad saved. Discord announcement was not queued.",
+        null => "Ad saved.",
+    };
 
     private async Task DeleteAdAsync()
     {
-        if (_selectedOwnedVenueIndex < 0 || _selectedOwnedVenueIndex >= _ownedVenues.Count || !_selectedAdId.HasValue)
-            return;
-
+        if (_isSaving || SelectedVenueId is not { } venueId || _selectedAdId is not { } adId) return;
+        var target = CaptureEditorTarget();
+        var draft = CaptureAdDraft();
         _isSaving = true;
         _statusMessage = null;
         _statusIsError = false;
         try
         {
-            var venue = _ownedVenues[_selectedOwnedVenueIndex];
-            var request = new VenueAdvertisementDeleteRequestDto(venue.Id, _selectedAdId.Value);
-            var response = await _apiController.VenueAdvertisementDelete(request).ConfigureAwait(false);
-            if (!response.Success)
+            var response = await _apiController.VenueAdvertisementDelete(new(venueId, adId)).ConfigureAwait(false);
+            _editorUpdates.Enqueue(() =>
             {
-                _statusMessage = response.ErrorMessage ?? "Failed to delete ad.";
-                _statusIsError = true;
-                return;
-            }
-
-            _statusMessage = "Ad deleted.";
-            _statusIsError = false;
-            await RefreshOwnedAsync().ConfigureAwait(false);
-            ResetAdEditor();
+                if (!IsCurrentAccount(target)) return;
+                if (response.Success)
+                {
+                    _ownedVenues.FirstOrDefault(v => v.Id == venueId)?.Advertisements.RemoveAll(a => a.Id == adId);
+                    _ownedRevision++;
+                    _refreshBrowseOnNextOpen = true;
+                }
+                if (!IsCurrentEditor(target)) return;
+                if (response.Success)
+                {
+                    if (draft == CaptureAdDraft()) ResetAdEditor();
+                    else
+                    {
+                        _selectedAdId = null;
+                        _loadedAd = null;
+                        _editorGeneration++;
+                    }
+                }
+                _statusMessage = response.Success ? "Ad deleted." : response.ErrorMessage ?? "Failed to delete ad.";
+                _statusIsError = !response.Success;
+            });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to delete venue ad");
-            _statusMessage = "Failed to delete venue ad.";
-            _statusIsError = true;
+            QueueEditorStatus(target, "Failed to delete venue ad.", true);
         }
-        finally
-        {
-            _isSaving = false;
-        }
+        finally { _editorUpdates.Enqueue(() => _isSaving = false); }
     }
 
     private async Task SaveListingAsync()
     {
-        if (_selectedOwnedVenueIndex < 0 || _selectedOwnedVenueIndex >= _ownedVenues.Count)
-            return;
-
+        if (_isSavingListing || _isDeletingListing || SelectedVenueId is not { } venueId || string.IsNullOrWhiteSpace(_listingName)) return;
         var selected = _ownedVenues[_selectedOwnedVenueIndex];
-        var venueName = _listingName.Trim();
-        if (string.IsNullOrWhiteSpace(venueName))
-            return;
-
+        var target = CaptureEditorTarget();
+        var draft = CaptureListingDraft();
+        var request = new VenueRegistryUpsertRequestDto(selected.SyncshellGid, _listingName.Trim())
+        {
+            VenueDescription = TrimToNull(_listingDescription), VenueWebsite = TrimToNull(_listingWebsite),
+            VenueWebhookUrl = TrimToNull(_listingWebhookUrl), VenueHost = TrimToNull(_listingHost),
+            HexString = GetListingColourHex(), IsListed = _listingIsListed
+        };
         _isSavingListing = true;
         _statusMessage = null;
         _statusIsError = false;
         try
         {
-            var request = new VenueRegistryUpsertRequestDto(selected.SyncshellGid, venueName)
-            {
-                VenueDescription = TrimToNull(_listingDescription),
-                VenueWebsite = TrimToNull(_listingWebsite),
-                VenueWebhookUrl = TrimToNull(_listingWebhookUrl),
-                VenueHost = TrimToNull(_listingHost),
-                HexString = GetListingColourHex(),
-                IsListed = _listingIsListed
-            };
             var response = await _apiController.VenueRegistryUpsert(request).ConfigureAwait(false);
-            if (response.Success)
+            _editorUpdates.Enqueue(() =>
             {
-                _statusMessage = response.WasUpdate ? "Venue updated successfully." : "Venue submitted successfully.";
-                _statusIsError = false;
-                if (response.Registry != null)
+                if (!IsCurrentAccount(target)) return;
+                if (response.Success && response.Registry is { } saved)
                 {
-                    _ownedVenues[_selectedOwnedVenueIndex] = response.Registry;
-                    SelectOwnedVenue(_selectedOwnedVenueIndex);
+                    var index = _ownedVenues.FindIndex(v => v.Id == venueId);
+                    if (index >= 0)
+                    {
+                        var updated = saved with { Advertisements = _ownedVenues[index].Advertisements };
+                        _ownedVenues[index] = updated;
+                        _ownedRevision++;
+                        if (IsCurrentEditor(target) && draft == CaptureListingDraft()) LoadListingForEdit(updated);
+                    }
+                    _refreshBrowseOnNextOpen = true;
                 }
-            }
-            else
-            {
-                _statusMessage = string.IsNullOrWhiteSpace(response.ErrorMessage) ? "Failed to save venue." : response.ErrorMessage;
-                _statusIsError = true;
-            }
+                if (!IsCurrentEditor(target)) return;
+                _statusMessage = response.Success ? "Venue saved." : response.ErrorMessage ?? "Failed to save venue.";
+                _statusIsError = !response.Success;
+            });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to save venue listing");
-            _statusMessage = "Failed to save venue. Please try again.";
-            _statusIsError = true;
+            QueueEditorStatus(target, "Failed to save venue. Please try again.", true);
         }
-        finally
-        {
-            _isSavingListing = false;
-        }
+        finally { _editorUpdates.Enqueue(() => _isSavingListing = false); }
     }
 
     private void DrawDeregisterModal()
@@ -1320,51 +1423,51 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
 
     private async Task DeregisterVenueAsync(Guid registryId, string confirmationVenueName)
     {
-        if (registryId == Guid.Empty || string.IsNullOrWhiteSpace(confirmationVenueName))
-            return;
-
+        if (_isDeletingListing || _isSavingListing || registryId == Guid.Empty || string.IsNullOrWhiteSpace(confirmationVenueName)) return;
+        var target = CaptureEditorTarget();
         _isDeletingListing = true;
         _statusMessage = null;
         _statusIsError = false;
         try
         {
-            var response = await _apiController.VenueRegistryDelete(
-                new VenueRegistryDeleteRequestDto(registryId, confirmationVenueName)).ConfigureAwait(false);
-
-            if (!response.Success)
+            var response = await _apiController.VenueRegistryDelete(new(registryId, confirmationVenueName)).ConfigureAwait(false);
+            _editorUpdates.Enqueue(() =>
             {
-                _statusMessage = string.IsNullOrWhiteSpace(response.ErrorMessage) ? "Failed to de-register venue." : response.ErrorMessage;
-                _statusIsError = true;
-                return;
-            }
-
-            var removedIndex = _ownedVenues.FindIndex(v => v.Id == registryId);
-            if (removedIndex >= 0)
-                _ownedVenues.RemoveAt(removedIndex);
-
-            if (_ownedVenues.Count == 0)
-            {
-                _selectedOwnedVenueIndex = -1;
-                ResetAdEditor();
-            }
-            else
-            {
-                SelectOwnedVenue(Math.Min(removedIndex < 0 ? 0 : removedIndex, _ownedVenues.Count - 1));
-            }
-
-            _statusMessage = "Venue de-registered successfully.";
-            _statusIsError = false;
+                if (!IsCurrentAccount(target)) return;
+                if (!response.Success)
+                {
+                    if (IsCurrentEditor(target))
+                    {
+                        _statusMessage = response.ErrorMessage ?? "Failed to de-register venue.";
+                        _statusIsError = true;
+                    }
+                    return;
+                }
+                var selectedId = SelectedVenueId;
+                _ownedVenues.RemoveAll(v => v.Id == registryId);
+                _ownedRevision++;
+                _refreshBrowseOnNextOpen = true;
+                var selectedIndex = _ownedVenues.FindIndex(v => v.Id == selectedId);
+                if (selectedIndex >= 0) _selectedOwnedVenueIndex = selectedIndex;
+                else if (_ownedVenues.Count > 0) SelectOwnedVenue(0);
+                else
+                {
+                    _selectedOwnedVenueIndex = -1;
+                    ResetAdEditor();
+                }
+                if (selectedId == registryId)
+                {
+                    _statusMessage = "Venue de-registered successfully.";
+                    _statusIsError = false;
+                }
+            });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to de-register venue");
-            _statusMessage = "Failed to de-register venue. Please try again.";
-            _statusIsError = true;
+            QueueEditorStatus(target, "Failed to de-register venue. Please try again.", true);
         }
-        finally
-        {
-            _isDeletingListing = false;
-        }
+        finally { _editorUpdates.Enqueue(() => _isDeletingListing = false); }
     }
 
     private string BuildVenueEmbedUrl(Guid registryId)
@@ -1486,11 +1589,4 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
         return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
     }
 
-    private static string FormatMebibytes(long bytes)
-        => (bytes / 1024d / 1024d).ToString("0.#", CultureInfo.InvariantCulture);
-
-    private static string FormatImageQuota(long usageBytes, long quotaBytes)
-        => quotaBytes > 0
-            ? $"{FormatMebibytes(usageBytes)} of {FormatMebibytes(quotaBytes)} MiB"
-            : $"{FormatMebibytes(usageBytes)} MiB used";
 }

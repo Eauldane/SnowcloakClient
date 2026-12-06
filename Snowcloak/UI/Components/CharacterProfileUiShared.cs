@@ -6,7 +6,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using ElezenTools.UI;
 using Snowcloak.API.Dto.User;
-using Snowcloak.PlayerData.Moodles;
+using Snowcloak.Core.Appearance;
 using Snowcloak.UI;
 using System.Globalization;
 using System.Numerics;
@@ -217,22 +217,9 @@ public static class CharacterProfileUiShared
     private static IEnumerable<string> BuildProfileBadges(CharacterProfileDocumentDto document)
     {
         if (!string.IsNullOrWhiteSpace(document.RpStatus))
-            yield return FormatStatusBadge(document.RpStatus);
+            yield return document.RpStatus;
         if (!string.IsNullOrWhiteSpace(document.Approachability))
             yield return $"Approach: {document.Approachability.Trim()}";
-    }
-
-    private static string FormatStatusBadge(string value)
-    {
-        var trimmed = value.Trim();
-        var normalized = trimmed.ToLowerInvariant();
-        if (normalized.Contains("ooc", StringComparison.Ordinal)
-            || normalized.Contains("out of character", StringComparison.Ordinal))
-            return $"OOC: {trimmed}";
-        if (normalized.Contains("ic", StringComparison.Ordinal)
-            || normalized.Contains("in character", StringComparison.Ordinal))
-            return $"IC: {trimmed}";
-        return $"RP: {trimmed}";
     }
 
     private static string ResolveHeaderName(string? characterName, string fallbackName)

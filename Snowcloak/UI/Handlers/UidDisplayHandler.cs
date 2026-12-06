@@ -139,7 +139,6 @@ public class UidDisplayHandler
             {
                 state.EditUserComment = editUserComment;
                 _notesStore.SetNoteForUid(pair.UserData.UID, state.EditUserComment);
-                _notesStore.Save();
                 state.EditingNote = false;
             }
             else

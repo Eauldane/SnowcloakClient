@@ -1,4 +1,4 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data;
 using Snowcloak.API.Dto.Group;
 using Microsoft.AspNetCore.SignalR.Client;
 using Snowcloak.Configuration.Models;
@@ -12,13 +12,13 @@ public partial class ApiController
     public async Task GroupBanUser(GroupPairDto dto, string reason)
     {
         CheckConnection();
-        await _snowHub!.SendAsync(nameof(GroupBanUser), dto, reason).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(GroupBanUser), dto, reason).ConfigureAwait(false);
     }
 
     public async Task GroupChangeGroupPermissionState(GroupPermissionDto dto)
     {
         CheckConnection();
-        await _snowHub!.SendAsync(nameof(GroupChangeGroupPermissionState), dto).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(GroupChangeGroupPermissionState), dto).ConfigureAwait(false);
     }
 
     public Task GroupChangeIndividualPermissionState(GroupPairUserPermissionDto dto)
@@ -48,7 +48,7 @@ public partial class ApiController
     public async Task GroupClear(GroupDto group)
     {
         CheckConnection();
-        await _snowHub!.SendAsync(nameof(GroupClear), group).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(GroupClear), group).ConfigureAwait(false);
     }
 
     public async Task<GroupPasswordDto> GroupCreate()
@@ -139,7 +139,7 @@ public partial class ApiController
     public async Task GroupLeave(GroupDto group)
     {
         CheckConnection();
-        await _snowHub!.SendAsync(nameof(GroupLeave), group).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(GroupLeave), group).ConfigureAwait(false);
     }
 
     public async Task GroupRemoveUser(GroupPairDto groupPair)
@@ -157,7 +157,7 @@ public partial class ApiController
     public async Task GroupSetUserInfo(GroupPairUserInfoDto groupPair)
     {
         CheckConnection();
-        await _snowHub!.SendAsync(nameof(GroupSetUserInfo), groupPair).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(GroupSetUserInfo), groupPair).ConfigureAwait(false);
     }
 
     public async Task<int> GroupPrune(GroupDto group, int days, bool execute)
@@ -181,7 +181,7 @@ public partial class ApiController
     public async Task GroupUnbanUser(GroupPairDto groupPair)
     {
         CheckConnection();
-        await _snowHub!.SendAsync(nameof(GroupUnbanUser), groupPair).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(GroupUnbanUser), groupPair).ConfigureAwait(false);
     }
 
     private void CheckConnection()

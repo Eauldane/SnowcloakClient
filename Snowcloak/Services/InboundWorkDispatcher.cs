@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -7,7 +6,6 @@ using Snowcloak.Services.Mediator;
 namespace Snowcloak.Services;
 
 public enum InboundWorkDomain : byte { Presence, Permission, Appearance, Control }
-public enum InboundWorkKind : byte { State, Event, Barrier }
 
 public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedService
 {
@@ -21,9 +19,6 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
     private readonly CancellationTokenSource _stop = new();
     private Task[] _workers = [];
     private long _generation = 1;
-    private long _queuedItems;
-    private long _queuedBytes;
-    private long _oldestTimestamp;
 
     public InboundWorkDispatcher(ILogger<InboundWorkDispatcher> logger, SnowMediator mediator) : base(logger, mediator)
     {
@@ -38,10 +33,6 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
     }
 
     public long Generation => Volatile.Read(ref _generation);
-    public long QueuedItems => Interlocked.Read(ref _queuedItems);
-    public long QueuedBytes => Interlocked.Read(ref _queuedBytes);
-    public TimeSpan OldestAge => Volatile.Read(ref _oldestTimestamp) is var timestamp && timestamp != 0
-        ? Stopwatch.GetElapsedTime(timestamp) : TimeSpan.Zero;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -62,14 +53,14 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
         Mediator.UnsubscribeAll(this);
     }
 
-    public Task EnqueueAsync(string identity, InboundWorkDomain domain, InboundWorkKind kind,
-        int estimatedBytes, Func<Task> handler, long? sequence = null)
+    public Task EnqueueAsync(string identity, InboundWorkDomain domain,
+        int estimatedBytes, Func<Task> handler)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(identity);
         ArgumentNullException.ThrowIfNull(handler);
         var generation = Generation;
-        return EnqueueCoreAsync(new InboundWorkEnvelope(identity, domain, kind, generation, sequence,
-            Math.Clamp(estimatedBytes, 1, MaxBytes), handler, Stopwatch.GetTimestamp(),
+        return EnqueueCoreAsync(new InboundWorkEnvelope(identity, domain, generation,
+            Math.Clamp(estimatedBytes, 1, MaxBytes), handler,
             new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)));
     }
 
@@ -78,7 +69,6 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
         var bytePermits = Math.Max(1, (item.EstimatedBytes + ByteQuantum - 1) / ByteQuantum);
         await _itemBudget.WaitAsync(_stop.Token).ConfigureAwait(false);
         var acquiredBytes = 0;
-        var accounted = false;
         try
         {
             while (acquiredBytes < bytePermits)
@@ -86,19 +76,10 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
                 await _byteBudget.WaitAsync(_stop.Token).ConfigureAwait(false);
                 acquiredBytes++;
             }
-            Interlocked.Increment(ref _queuedItems);
-            Interlocked.Add(ref _queuedBytes, item.EstimatedBytes);
-            accounted = true;
-            Interlocked.CompareExchange(ref _oldestTimestamp, item.EnqueuedTimestamp, 0);
             await _shards[StableShard(item.Identity)].Writer.WriteAsync(item, _stop.Token).ConfigureAwait(false);
         }
         catch
         {
-            if (accounted)
-            {
-                Interlocked.Decrement(ref _queuedItems);
-                Interlocked.Add(ref _queuedBytes, -item.EstimatedBytes);
-            }
             _itemBudget.Release();
             if (acquiredBytes > 0) _byteBudget.Release(acquiredBytes);
             throw;
@@ -126,12 +107,8 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
                 }
                 finally
                 {
-                    Interlocked.Decrement(ref _queuedItems);
-                    Interlocked.Add(ref _queuedBytes, -item.EstimatedBytes);
                     _itemBudget.Release();
                     _byteBudget.Release(Math.Max(1, (item.EstimatedBytes + ByteQuantum - 1) / ByteQuantum));
-                    if (Interlocked.Read(ref _queuedItems) == 0)
-                        Interlocked.Exchange(ref _oldestTimestamp, 0);
                 }
             }
         }
@@ -151,7 +128,7 @@ public sealed class InboundWorkDispatcher : MediatorSubscriberBase, IHostedServi
         }
     }
 
-    private sealed record InboundWorkEnvelope(string Identity, InboundWorkDomain Domain, InboundWorkKind Kind,
-        long Generation, long? Sequence, int EstimatedBytes, Func<Task> Handler, long EnqueuedTimestamp,
+    private sealed record InboundWorkEnvelope(string Identity, InboundWorkDomain Domain,
+        long Generation, int EstimatedBytes, Func<Task> Handler,
         TaskCompletionSource Completion);
 }

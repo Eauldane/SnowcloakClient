@@ -1,3 +1,4 @@
+using Snowcloak.Core.Groups;
 using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
@@ -22,6 +23,7 @@ namespace Snowcloak.UI.Components;
 
 internal sealed class SyncshellCommunityManagementPanel
 {
+    private readonly GroupEventDraft _eventDraft = new(CreateDefaultEventStart());
     private static readonly Action<ILogger, Exception?> LogEventBannerUploadFailure = LoggerMessage.Define(
         LogLevel.Warning, new EventId(1, nameof(UploadEventBannerAsync)), "Could not upload event banner");
     private static readonly GroupDirectoryJoinPolicy[] JoinPolicies =
@@ -50,29 +52,9 @@ internal sealed class SyncshellCommunityManagementPanel
     private string _motdDraft = string.Empty;
     private string _communitySection = "Overview";
     private string _eventSection = "Schedule";
-    private Guid _eventId;
-    private string _eventTitleDraft = string.Empty;
-    private string _eventDescriptionDraft = string.Empty;
-    private string _eventStartDraft = CreateDefaultEventStart();
-    private int _eventDurationMinutes = 120;
-    private bool _eventReminderEnabled = true;
-    private string _eventPlotDraft = string.Empty;
-    private string _eventWorldDraft = string.Empty;
-    private string _eventHostsDraft = string.Empty;
-    private string _eventTagsDraft = string.Empty;
-    private string _eventWarningsDraft = string.Empty;
-    private int _eventCapacityDraft;
-    private string _eventBannerDraft = string.Empty;
     private bool _eventBannerUploading;
-    private bool _eventPublicDraft;
-    private ProfileContentRating _eventRatingDraft;
-    private bool _eventRecurringDraft;
-    private RpEventRecurrenceFrequency _eventFrequencyDraft = RpEventRecurrenceFrequency.Weekly;
-    private int _eventIntervalDraft = 1;
-    private int _eventDaysMaskDraft;
-    private string _eventUntilDraft = string.Empty;
-    private int _eventOccurrenceCountDraft;
     private bool _digestLoaded;
+    private string _digestLoadError = string.Empty;
     private bool _digestSavePending;
     private bool _digestEnabled;
     private string _digestWebhookDraft = string.Empty;
@@ -252,6 +234,7 @@ internal sealed class SyncshellCommunityManagementPanel
         ResetEventDraft();
         _eventSection = "Schedule";
         _digestLoaded = false;
+        _digestLoadError = string.Empty;
         _digestSavePending = false;
         _digestEnabled = false;
         _digestWebhookDraft = string.Empty;
@@ -399,95 +382,95 @@ internal sealed class SyncshellCommunityManagementPanel
 
     private void DrawEventEditor(GroupFullInfoDto group)
     {
-        ModernSection.Header(FontAwesomeIcon.CalendarPlus, _eventId == Guid.Empty ? "Create event" : "Edit event");
+        ModernSection.Header(FontAwesomeIcon.CalendarPlus, _eventDraft.Id == Guid.Empty ? "Create event" : "Edit event");
         ImGuiHelpers.ScaledDummy(4f);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##eventtitle", "Event title", ref _eventTitleDraft, 100);
+        ImGui.InputTextWithHint("##eventtitle", "Event title", ref _eventDraft.Title, 100);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextMultiline("##eventdescription", ref _eventDescriptionDraft, 1000, new Vector2(-1f, 70f * ImGuiHelpers.GlobalScale));
+        ImGui.InputTextMultiline("##eventdescription", ref _eventDraft.Description, 1000, new Vector2(-1f, 70f * ImGuiHelpers.GlobalScale));
         ImGui.SetNextItemWidth(210f * ImGuiHelpers.GlobalScale);
-        ImGui.InputTextWithHint("##eventstart", "Local start date and time", ref _eventStartDraft, 64);
+        ImGui.InputTextWithHint("##eventstart", "Local start date and time", ref _eventDraft.Start, 64);
         ImGui.SameLine();
         ImGui.SetNextItemWidth(130f * ImGuiHelpers.GlobalScale);
-        ImGui.InputInt("Duration (min)", ref _eventDurationMinutes, 15, 60);
-        _eventDurationMinutes = Math.Clamp(_eventDurationMinutes, 15, 10080);
+        ImGui.InputInt("Duration (min)", ref _eventDraft.DurationMinutes, 15, 60);
+        _eventDraft.DurationMinutes = Math.Clamp(_eventDraft.DurationMinutes, 15, 10080);
 
         ModernSection.SoftSeparator();
         ModernSection.Header(FontAwesomeIcon.MapMarkerAlt, "Location and attendance");
         ImGuiHelpers.ScaledDummy(4f);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##eventplot", "Plot / location", ref _eventPlotDraft, 100);
+        ImGui.InputTextWithHint("##eventplot", "Plot / location", ref _eventDraft.Plot, 100);
         DrawEventWorldPicker();
         ImGui.SameLine();
         ImGui.SetNextItemWidth(130f * ImGuiHelpers.GlobalScale);
-        ImGui.InputInt("Attendance limit", ref _eventCapacityDraft);
-        _eventCapacityDraft = Math.Max(0, _eventCapacityDraft);
+        ImGui.InputInt("Attendance limit", ref _eventDraft.Capacity);
+        _eventDraft.Capacity = Math.Max(0, _eventDraft.Capacity);
         ElezenImgui.AttachTooltip("Optional. Leave this at 0 when there is no limit on the number of attendees.");
         ImGui.SameLine();
-        ImGui.Checkbox("Built-in reminder", ref _eventReminderEnabled);
+        ImGui.Checkbox("Built-in reminder", ref _eventDraft.ReminderEnabled);
         ElezenImgui.AttachTooltip("Send attendees a Snowcloak reminder before the event begins.");
 
         ModernSection.SoftSeparator();
         ModernSection.Header(FontAwesomeIcon.Globe, "Directory and recurrence");
         ImGuiHelpers.ScaledDummy(4f);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##eventhosts", "Hosts, comma-separated", ref _eventHostsDraft, 300);
+        ImGui.InputTextWithHint("##eventhosts", "Hosts, comma-separated", ref _eventDraft.Hosts, 300);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##eventtags", "Theme tags, comma-separated", ref _eventTagsDraft, 512);
+        ImGui.InputTextWithHint("##eventtags", "Theme tags, comma-separated", ref _eventDraft.Tags, 512);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##eventwarnings", "Content warnings, comma-separated", ref _eventWarningsDraft, 512);
+        ImGui.InputTextWithHint("##eventwarnings", "Content warnings, comma-separated", ref _eventDraft.Warnings, 512);
         DrawEventBannerEditor();
 
-        ImGui.Checkbox("Public RP directory listing", ref _eventPublicDraft);
+        ImGui.Checkbox("Public RP directory listing", ref _eventDraft.IsPublic);
         ElezenImgui.AttachTooltip("Public events allow eligible players to join this syncshell without a password.");
         ImGui.SameLine();
-        DrawEnumCombo("##eventrating", ref _eventRatingDraft);
+        DrawEnumCombo("##eventrating", ref _eventDraft.Rating);
         ImGui.SameLine();
-        ImGui.Checkbox("Recurring", ref _eventRecurringDraft);
-        if (_eventRecurringDraft)
+        ImGui.Checkbox("Recurring", ref _eventDraft.Recurring);
+        if (_eventDraft.Recurring)
         {
-            DrawEnumCombo("##eventfrequency", ref _eventFrequencyDraft);
+            DrawEnumCombo("##eventfrequency", ref _eventDraft.Frequency);
             ImGui.SameLine();
             ImGui.SetNextItemWidth(100f * ImGuiHelpers.GlobalScale);
-            ImGui.InputInt("Interval", ref _eventIntervalDraft);
-            _eventIntervalDraft = Math.Clamp(_eventIntervalDraft, 1, 52);
-            if (_eventFrequencyDraft == RpEventRecurrenceFrequency.Weekly)
+            ImGui.InputInt("Interval", ref _eventDraft.Interval);
+            _eventDraft.Interval = Math.Clamp(_eventDraft.Interval, 1, 52);
+            if (_eventDraft.Frequency == RpEventRecurrenceFrequency.Weekly)
             {
                 string[] days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
                 foreach (var (day, index) in days.Select((day, index) => (day, index)))
                 {
-                    var selected = (_eventDaysMaskDraft & (1 << index)) != 0;
+                    var selected = (_eventDraft.DaysMask & (1 << index)) != 0;
                     if (ImGui.Checkbox(day + "##admin-event-day", ref selected))
                     {
-                        if (selected) _eventDaysMaskDraft |= 1 << index;
-                        else _eventDaysMaskDraft &= ~(1 << index);
+                        if (selected) _eventDraft.DaysMask |= 1 << index;
+                        else _eventDraft.DaysMask &= ~(1 << index);
                     }
                     if (index < days.Length - 1) ImGui.SameLine();
                 }
             }
             ImGui.SetNextItemWidth(210f * ImGuiHelpers.GlobalScale);
-            ImGui.InputTextWithHint("##eventuntil", "Optional local end date", ref _eventUntilDraft, 64);
+            ImGui.InputTextWithHint("##eventuntil", "Optional local end date", ref _eventDraft.Until, 64);
             ImGui.SameLine();
             ImGui.SetNextItemWidth(130f * ImGuiHelpers.GlobalScale);
-            ImGui.InputInt("Occurrences", ref _eventOccurrenceCountDraft);
-            _eventOccurrenceCountDraft = Math.Clamp(_eventOccurrenceCountDraft, 0, 365);
+            ImGui.InputInt("Occurrences", ref _eventDraft.OccurrenceCount);
+            _eventDraft.OccurrenceCount = Math.Clamp(_eventDraft.OccurrenceCount, 0, 365);
         }
 
-        var hasValidStart = DateTime.TryParse(_eventStartDraft, CultureInfo.CurrentCulture, DateTimeStyles.AssumeLocal, out var parsedStart);
-        var hasValidUntil = !_eventRecurringDraft
-                            || string.IsNullOrWhiteSpace(_eventUntilDraft)
-                            || DateTime.TryParse(_eventUntilDraft, CultureInfo.CurrentCulture, DateTimeStyles.AssumeLocal, out var parsedUntil)
+        var hasValidStart = DateTime.TryParse(_eventDraft.Start, CultureInfo.CurrentCulture, DateTimeStyles.AssumeLocal, out var parsedStart);
+        var hasValidUntil = !_eventDraft.Recurring
+                            || string.IsNullOrWhiteSpace(_eventDraft.Until)
+                            || DateTime.TryParse(_eventDraft.Until, CultureInfo.CurrentCulture, DateTimeStyles.AssumeLocal, out var parsedUntil)
                             && parsedUntil > parsedStart;
-        using (ImRaii.Disabled(string.IsNullOrWhiteSpace(_eventTitleDraft) || !hasValidStart || !hasValidUntil
+        using (ImRaii.Disabled(string.IsNullOrWhiteSpace(_eventDraft.Title) || !hasValidStart || !hasValidUntil
                                || _eventSaveOperation.IsRunning || _eventBannerUploading))
         {
-            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, _eventId == Guid.Empty ? "Create event" : "Save event") && hasValidStart)
+            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, _eventDraft.Id == Guid.Empty ? "Create event" : "Save event") && hasValidStart)
             {
                 SaveEvent(group, parsedStart);
             }
         }
         DrawOperationStatus(_eventSaveOperation, "Saving...");
-        if (_eventId != Guid.Empty)
+        if (_eventDraft.Id != Guid.Empty)
         {
             ImGui.SameLine();
             using (ImRaii.Disabled(_eventBannerUploading))
@@ -501,7 +484,7 @@ internal sealed class SyncshellCommunityManagementPanel
 
     private void DrawEventWorldPicker()
     {
-        var selectedWorld = uint.TryParse(_eventWorldDraft, NumberStyles.None, CultureInfo.InvariantCulture, out var worldId)
+        var selectedWorld = uint.TryParse(_eventDraft.World, NumberStyles.None, CultureInfo.InvariantCulture, out var worldId)
             ? worldId
             : 0;
         var selectedWorldName = selectedWorld == 0
@@ -513,7 +496,7 @@ internal sealed class SyncshellCommunityManagementPanel
         {
             if (ImGui.Selectable("Any world", selectedWorld == 0))
             {
-                _eventWorldDraft = string.Empty;
+                _eventDraft.World = string.Empty;
             }
 
             foreach (var region in _dalamudUtilService.WorldRegions)
@@ -523,7 +506,7 @@ internal sealed class SyncshellCommunityManagementPanel
                 {
                     if (ImGui.Selectable(world.Name, world.Id == selectedWorld))
                     {
-                        _eventWorldDraft = world.Id.ToString(CultureInfo.InvariantCulture);
+                        _eventDraft.World = world.Id.ToString(CultureInfo.InvariantCulture);
                     }
                 }
             }
@@ -549,17 +532,17 @@ internal sealed class SyncshellCommunityManagementPanel
         }
         ElezenImgui.AttachTooltip("Upload a 720x300 PNG banner.");
         ImGui.SameLine();
-        using (ImRaii.Disabled(_eventBannerUploading || string.IsNullOrWhiteSpace(_eventBannerDraft)))
+        using (ImRaii.Disabled(_eventBannerUploading || string.IsNullOrWhiteSpace(_eventDraft.Banner)))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Clear banner"))
-                _eventBannerDraft = string.Empty;
+                _eventDraft.Banner = string.Empty;
         }
         if (_eventBannerUploading)
         {
             ImGui.SameLine();
             ImGui.TextColored(ImGuiColors.DalamudYellow, "Uploading...");
         }
-        else if (!string.IsNullOrWhiteSpace(_eventBannerDraft))
+        else if (!string.IsNullOrWhiteSpace(_eventDraft.Banner))
         {
             ImGui.SameLine();
             ImGui.TextColored(SnowcloakColours.CompactTextMuted, "Banner selected");
@@ -590,8 +573,8 @@ internal sealed class SyncshellCommunityManagementPanel
             if (!string.Equals(groupId, _activeGid, StringComparison.Ordinal))
                 return;
 
-            _eventBannerDraft = reply.Hash;
-            SetCommunityStatus($"Banner uploaded. Image storage: {FormatImageQuota(reply.AccountUsageBytes, reply.AccountQuotaBytes)}. Save the event to publish it.",
+            _eventDraft.Banner = reply.Hash;
+            SetCommunityStatus($"Banner uploaded. Image storage: {ImageQuotaFormatter.Format(reply.AccountUsageBytes, reply.AccountQuotaBytes)}. Save the event to publish it.",
                 ImGuiColors.HealerGreen);
         }
         catch (ImageUploadException ex)
@@ -633,11 +616,19 @@ internal sealed class SyncshellCommunityManagementPanel
     private void DrawDigestEditor(GroupFullInfoDto group)
     {
         ModernSection.Header(FontAwesomeIcon.Bell, "Daily Discord digest");
-        if (!_digestLoaded && _digestOperation.IsRunning)
+        ElezenImgui.ColouredWrappedText("Includes private events. Moderated events are excluded.", ImGuiColors.DalamudGrey);
+        if (!_digestLoaded)
         {
-            ElezenImgui.ColouredWrappedText("Loading digest settings...", ImGuiColors.DalamudYellow);
+            if (_digestOperation.IsRunning)
+                ElezenImgui.ColouredWrappedText("Loading digest settings...", ImGuiColors.DalamudYellow);
+            else
+            {
+                ElezenImgui.ColouredWrappedText(_digestLoadError, ImGuiColors.DalamudRed);
+                if (ImGui.Button("Retry digest settings")) StartDigestLoad(group);
+            }
             return;
         }
+        using var digestDisabled = ImRaii.Disabled(_digestOperation.IsRunning);
 
         ImGui.Checkbox("Enabled##admin-digest", ref _digestEnabled);
         ImGui.SetNextItemWidth(-1f);
@@ -673,88 +664,19 @@ internal sealed class SyncshellCommunityManagementPanel
 
     private void SaveEvent(GroupFullInfoDto group, DateTime parsedStart)
     {
-        var startsAtUtc = parsedStart.ToUniversalTime();
-        var untilUtc = DateTime.TryParse(_eventUntilDraft, CultureInfo.CurrentCulture, DateTimeStyles.AssumeLocal, out var parsedUntil)
-            ? parsedUntil.ToUniversalTime()
-            : (DateTime?)null;
-        var worldId = uint.TryParse(_eventWorldDraft, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedWorld) && parsedWorld > 0
-            ? parsedWorld
-            : (uint?)null;
-        var shellEvent = new GroupEventDto(_eventId == Guid.Empty ? Guid.NewGuid() : _eventId, _eventTitleDraft.Trim(), startsAtUtc)
-        {
-            Description = string.IsNullOrWhiteSpace(_eventDescriptionDraft) ? null : _eventDescriptionDraft.Trim(),
-            EndsAtUtc = startsAtUtc.AddMinutes(_eventDurationMinutes),
-            ReminderEnabled = _eventReminderEnabled,
-            Plot = string.IsNullOrWhiteSpace(_eventPlotDraft) ? null : _eventPlotDraft.Trim(),
-            WorldId = worldId,
-            Hosts = ParseEventValues(_eventHostsDraft),
-            ThemeTags = ParseEventValues(_eventTagsDraft),
-            ContentWarnings = ParseEventValues(_eventWarningsDraft),
-            Capacity = _eventCapacityDraft > 0 ? _eventCapacityDraft : null,
-            BannerImageHash = string.IsNullOrWhiteSpace(_eventBannerDraft) ? null : _eventBannerDraft.Trim(),
-            IsPublic = _eventPublicDraft,
-            ContentRating = _eventRatingDraft,
-            Recurrence = _eventRecurringDraft ? new GroupEventRecurrenceDto
-            {
-                Frequency = _eventFrequencyDraft,
-                Interval = _eventIntervalDraft,
-                DaysOfWeekMask = _eventFrequencyDraft == RpEventRecurrenceFrequency.Weekly ? _eventDaysMaskDraft : 0,
-                UntilUtc = untilUtc,
-                OccurrenceCount = _eventOccurrenceCountDraft > 0 ? _eventOccurrenceCountDraft : null,
-            } : null,
-        };
+        var shellEvent = _eventDraft.ToDto(parsedStart);
         _communityStatus = string.Empty;
         _ = _eventSaveOperation.Run(() => _apiController.GroupUpsertEvent(new GroupEventUpsertDto(group.Group, shellEvent)));
     }
 
     private void LoadEventDraft(GroupEventDto shellEvent)
     {
-        _eventId = shellEvent.Id;
-        _eventTitleDraft = shellEvent.Title;
-        _eventDescriptionDraft = shellEvent.Description ?? string.Empty;
-        _eventStartDraft = shellEvent.StartsAtUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
-        _eventDurationMinutes = Math.Max(15, (int)(shellEvent.EndsAtUtc.GetValueOrDefault(shellEvent.StartsAtUtc.AddHours(2)) - shellEvent.StartsAtUtc).TotalMinutes);
-        _eventReminderEnabled = shellEvent.ReminderEnabled;
-        _eventPlotDraft = shellEvent.Plot ?? string.Empty;
-        _eventWorldDraft = shellEvent.WorldId?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
-        _eventHostsDraft = string.Join(", ", shellEvent.Hosts);
-        _eventTagsDraft = string.Join(", ", shellEvent.ThemeTags);
-        _eventWarningsDraft = string.Join(", ", shellEvent.ContentWarnings);
-        _eventCapacityDraft = shellEvent.Capacity ?? 0;
-        _eventBannerDraft = shellEvent.BannerImageHash ?? string.Empty;
-        _eventPublicDraft = shellEvent.IsPublic;
-        _eventRatingDraft = shellEvent.ContentRating;
-        _eventRecurringDraft = shellEvent.Recurrence != null;
-        _eventFrequencyDraft = shellEvent.Recurrence?.Frequency ?? RpEventRecurrenceFrequency.Weekly;
-        _eventIntervalDraft = shellEvent.Recurrence?.Interval ?? 1;
-        _eventDaysMaskDraft = shellEvent.Recurrence?.DaysOfWeekMask ?? 0;
-        _eventUntilDraft = shellEvent.Recurrence?.UntilUtc?.ToLocalTime().ToString("g", CultureInfo.CurrentCulture) ?? string.Empty;
-        _eventOccurrenceCountDraft = shellEvent.Recurrence?.OccurrenceCount ?? 0;
+        _eventDraft.Load(shellEvent);
     }
 
     private void ResetEventDraft()
     {
-        _eventId = Guid.Empty;
-        _eventTitleDraft = string.Empty;
-        _eventDescriptionDraft = string.Empty;
-        _eventStartDraft = CreateDefaultEventStart();
-        _eventDurationMinutes = 120;
-        _eventReminderEnabled = true;
-        _eventPlotDraft = string.Empty;
-        _eventWorldDraft = string.Empty;
-        _eventHostsDraft = string.Empty;
-        _eventTagsDraft = string.Empty;
-        _eventWarningsDraft = string.Empty;
-        _eventCapacityDraft = 0;
-        _eventBannerDraft = string.Empty;
-        _eventPublicDraft = false;
-        _eventRatingDraft = ProfileContentRating.General;
-        _eventRecurringDraft = false;
-        _eventFrequencyDraft = RpEventRecurrenceFrequency.Weekly;
-        _eventIntervalDraft = 1;
-        _eventDaysMaskDraft = 0;
-        _eventUntilDraft = string.Empty;
-        _eventOccurrenceCountDraft = 0;
+        _eventDraft.Reset(CreateDefaultEventStart());
     }
 
     private static string FormatRecurrence(GroupEventRecurrenceDto recurrence)
@@ -920,7 +842,7 @@ internal sealed class SyncshellCommunityManagementPanel
 
     private void EnsureDigestLoaded(GroupFullInfoDto group)
     {
-        if (_digestLoaded || _digestOperation.IsRunning)
+        if (_digestLoaded || _digestOperation.IsRunning || _digestLoadError.Length > 0)
             return;
         StartDigestLoad(group);
     }
@@ -941,7 +863,9 @@ internal sealed class SyncshellCommunityManagementPanel
 
     private void StartDigestLoad(GroupFullInfoDto group)
     {
+        if (_digestLoadError.Length > 0) _communityStatus = string.Empty;
         _digestLoaded = false;
+        _digestLoadError = string.Empty;
         _digestSavePending = false;
         _digestOperation.Reset();
         _ = _digestOperation.Run(() => _apiController.RpEventDigestGet(new GroupDto(group.Group)));
@@ -983,7 +907,8 @@ internal sealed class SyncshellCommunityManagementPanel
         if (_digestOperation.Faulted)
         {
             SetCommunityStatus(_digestOperation.Error ?? "Unable to update the Discord digest.", ImGuiColors.DalamudRed);
-            _digestLoaded = true;
+            _digestLoaded = _digestSavePending;
+            if (!_digestSavePending) _digestLoadError = _digestOperation.Error ?? "Unable to load the Discord digest.";
         }
         else
         {
@@ -1115,20 +1040,7 @@ internal sealed class SyncshellCommunityManagementPanel
             .ToList();
     }
 
-    private static List<string> ParseEventValues(string values)
-        => values.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(16)
-            .ToList();
 
-    private static string FormatImageQuota(long usageBytes, long quotaBytes)
-    {
-        var usage = (usageBytes / 1024d / 1024d).ToString("0.#", CultureInfo.InvariantCulture);
-        if (quotaBytes <= 0)
-            return $"{usage} MiB used";
-        var quota = (quotaBytes / 1024d / 1024d).ToString("0.#", CultureInfo.InvariantCulture);
-        return $"{usage} of {quota} MiB";
-    }
 
     private static string FormatJoinPolicy(GroupDirectoryJoinPolicy policy)
     {

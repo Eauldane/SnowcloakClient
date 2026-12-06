@@ -24,7 +24,8 @@ public sealed class VenueReminderService : IHostedService, IDisposable
     private readonly IChatGui _chatGui;
     private readonly Lock _syncRoot = new();
     private readonly CancellationTokenSource _cancellationTokenSource = new();
-    private readonly Dictionary<Guid, DateTime> _sentReminderByAd = [];
+    private sealed record SentReminder(DateTime StartsAtUtc, DateTime EndsAtUtc);
+    private readonly Dictionary<Guid, SentReminder> _sentReminderByAd = [];
     private Task? _runTask;
 
     public VenueReminderService(ILogger<VenueReminderService> logger, ApiController apiController,
@@ -278,51 +279,62 @@ public sealed class VenueReminderService : IHostedService, IDisposable
         if (eventBookmarks.Count == 0 && venueBookmarks.Count == 0)
             return;
 
-        var response = await _apiController.VenueRegistryList(new VenueRegistryListRequestDto(0, 50)
-        {
-            IncludeAds = true,
-            IncludeUnlisted = false
-        }).ConfigureAwait(false);
-
+        var remainingVenues = bookmarks.Select(bookmark => bookmark.VenueId).Where(id => id != Guid.Empty).ToHashSet();
+        var hasUnknownVenue = bookmarks.Any(bookmark => bookmark.VenueId == Guid.Empty);
         var nowUtc = DateTime.UtcNow;
         CleanupSentReminderTracker(nowUtc);
-
-        foreach (var venue in response.Registries)
+        const int pageSize = 50;
+        var skip = 0;
+        while (true)
         {
-            if (venue.Advertisements == null)
-                continue;
-
-            foreach (var ad in venue.Advertisements)
+            _cancellationTokenSource.Token.ThrowIfCancellationRequested();
+            var response = await _apiController.VenueRegistryList(new VenueRegistryListRequestDto(skip, pageSize)
             {
-                if (!ad.IsActive || !ad.StartsAt.HasValue || ad.Id == Guid.Empty)
+                IncludeAds = true,
+                IncludeUnlisted = false
+            }).ConfigureAwait(false);
+
+            foreach (var venue in response.Registries)
+            {
+                remainingVenues.Remove(venue.Id);
+                if (venue.Advertisements == null)
                     continue;
 
-                var eventBookmarked = eventBookmarks.Contains(ad.Id);
-                var venueBookmarked = venueBookmarks.Contains(venue.Id);
-                if (!eventBookmarked && !venueBookmarked)
-                    continue;
+                foreach (var ad in venue.Advertisements)
+                {
+                    if (!ad.IsActive || !ad.StartsAt.HasValue || ad.Id == Guid.Empty)
+                        continue;
 
-                var startsUtc = DateTime.SpecifyKind(ad.StartsAt.Value, DateTimeKind.Utc);
-                if (!VenueReminderSchedule.IsWithinReminderWindow(nowUtc, startsUtc, ad.EndsAt, ReminderWindow, DefaultRunningWindow))
-                    continue;
+                    var eventBookmarked = eventBookmarks.Contains(ad.Id);
+                    var venueBookmarked = venueBookmarks.Contains(venue.Id);
+                    if (!eventBookmarked && !venueBookmarked)
+                        continue;
 
-                if (!TryTrackReminder(ad.Id, startsUtc))
-                    continue;
+                    var startsUtc = DateTime.SpecifyKind(ad.StartsAt.Value, DateTimeKind.Utc);
+                    if (!VenueReminderSchedule.IsWithinReminderWindow(nowUtc, startsUtc, ad.EndsAt, ReminderWindow, DefaultRunningWindow))
+                        continue;
 
-                PrintReminder(venue, ad, startsUtc, nowUtc, eventBookmarked, venueBookmarked);
+                    var endsUtc = VenueReminderSchedule.ResolveReminderEndUtc(startsUtc, ad.EndsAt, DefaultRunningWindow);
+                    if (!TryTrackReminder(ad.Id, startsUtc, endsUtc))
+                        continue;
+
+                    PrintReminder(venue, ad, startsUtc, nowUtc, eventBookmarked, venueBookmarked);
+                }
             }
+
+            if (response.Registries.Count < pageSize || !hasUnknownVenue && remainingVenues.Count == 0)
+                break;
+            skip += response.Registries.Count;
         }
     }
 
-    private bool TryTrackReminder(Guid adId, DateTime startUtc)
+    private bool TryTrackReminder(Guid adId, DateTime startUtc, DateTime endUtc)
     {
         lock (_syncRoot)
         {
-            if (_sentReminderByAd.TryGetValue(adId, out var existingReminder) && existingReminder == startUtc)
-                return false;
-
-            _sentReminderByAd[adId] = startUtc;
-            return true;
+            var alreadySent = _sentReminderByAd.TryGetValue(adId, out var existingReminder) && existingReminder.StartsAtUtc == startUtc;
+            _sentReminderByAd[adId] = new SentReminder(startUtc, endUtc);
+            return !alreadySent;
         }
     }
 
@@ -331,7 +343,7 @@ public sealed class VenueReminderService : IHostedService, IDisposable
         lock (_syncRoot)
         {
             var staleKeys = _sentReminderByAd
-                .Where(kvp => kvp.Value < nowUtc.Subtract(SentReminderRetention))
+                .Where(kvp => kvp.Value.EndsAtUtc < nowUtc.Subtract(SentReminderRetention))
                 .Select(kvp => kvp.Key)
                 .ToList();
 

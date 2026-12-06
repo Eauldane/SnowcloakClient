@@ -8,7 +8,6 @@ using Snowcloak.Configuration;
 using Snowcloak.PlayerData.Pairs;
 using Snowcloak.Utils;
 using Snowcloak.WebAPI;
-using System.Text;
 
 namespace Snowcloak.Services;
 
@@ -48,7 +47,7 @@ public sealed class GameChatVanityColourService : IDisposable
             return;
         }
 
-        if (!TryResolveVanityForGameChatSender(chatMessage.Sender, chatMessage.Message, out var foregroundHex, out var glowHex)
+        if (!TryResolveVanityForGameChatSender(chatMessage.Sender, out var foregroundHex, out var glowHex)
             || !ElezenStrings.TryBuildColours(foregroundHex, glowHex, out var colours))
         {
             return;
@@ -61,108 +60,75 @@ public sealed class GameChatVanityColourService : IDisposable
         }
     }
 
-    private bool TryResolveVanityForGameChatSender(SeString sender, SeString message, out string? foregroundHex, out string? glowHex)
+    private bool TryResolveVanityForGameChatSender(SeString sender, out string? foregroundHex, out string? glowHex)
     {
         foregroundHex = null;
         glowHex = null;
+        var players = sender.Payloads.OfType<PlayerPayload>()
+            .DistinctBy(player => (player.PlayerName, player.World.RowId)).ToArray();
+        var local = _dalamudUtil.GetCurrentCharacterIdentity();
+        var pairs = _pairManager.GetOnlineUserPairs();
 
-        foreach (var senderIdent in EnumerateSenderIdents(sender, message))
+        if (players.Length != 0)
         {
-            var pairByIdent = _pairManager.GetOnlineUserPairs()
-                .FirstOrDefault(pair => string.Equals(pair.Ident, senderIdent, StringComparison.Ordinal));
-            if (pairByIdent == null)
+            if (players.Length != 1)
             {
-                continue;
+                return false;
             }
 
-            foregroundHex = pairByIdent.UserData.DisplayColour;
-            glowHex = pairByIdent.UserData.DisplayGlowColour;
-            if (!string.IsNullOrWhiteSpace(foregroundHex) || !string.IsNullOrWhiteSpace(glowHex))
+            var player = players[0];
+            if (local.IsValid && player.World.RowId == local.HomeWorldId
+                && string.Equals(player.PlayerName, local.Name, StringComparison.Ordinal))
             {
+                foregroundHex = _apiController.DisplayColour;
+                glowHex = _apiController.DisplayGlowColour;
                 return true;
             }
+
+            if (string.IsNullOrWhiteSpace(player.PlayerName) || player.World.RowId == 0
+                || !_dalamudUtil.TryGetIdentByNameWorld(player.PlayerName, player.World.RowId, out var ident))
+            {
+                return false;
+            }
+
+            var matchesByIdent = pairs.Where(pair => string.Equals(pair.Ident, ident, StringComparison.Ordinal)).Take(2).ToArray();
+            if (matchesByIdent.Length != 1)
+            {
+                return false;
+            }
+
+            foregroundHex = matchesByIdent[0].UserData.DisplayColour;
+            glowHex = matchesByIdent[0].UserData.DisplayGlowColour;
+            return true;
         }
 
-        var normalizedSenders = EnumerateSenderNameCandidates(sender, message);
-        if (normalizedSenders.Count == 0)
+        var name = NormalizeChatSenderName(sender.TextValue);
+        if (name.Length == 0)
         {
             return false;
         }
 
-        var localName = NormalizeChatSenderName(_dalamudUtil.GetPlayerName());
-        if (normalizedSenders.Any(normalizedSender => IsSenderNameMatch(normalizedSender, localName)))
+        var matches = 0;
+        if (local.IsValid && string.Equals(name, NormalizeChatSenderName(local.Name), StringComparison.OrdinalIgnoreCase))
         {
+            matches++;
             foregroundHex = _apiController.DisplayColour;
             glowHex = _apiController.DisplayGlowColour;
-            if (!string.IsNullOrWhiteSpace(foregroundHex) || !string.IsNullOrWhiteSpace(glowHex))
-            {
-                return true;
-            }
         }
 
-        foreach (var pair in _pairManager.GetOnlineUserPairs())
+        foreach (var pair in pairs)
         {
-            var pairName = NormalizeChatSenderName(pair.GetPlayerName());
-            if (!normalizedSenders.Any(normalizedSender => IsSenderNameMatch(normalizedSender, pairName)))
+            if (!string.Equals(name, NormalizeChatSenderName(pair.GetPlayerName()), StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
+            matches++;
             foregroundHex = pair.UserData.DisplayColour;
             glowHex = pair.UserData.DisplayGlowColour;
-            if (!string.IsNullOrWhiteSpace(foregroundHex) || !string.IsNullOrWhiteSpace(glowHex))
-            {
-                return true;
-            }
         }
 
-        return false;
-    }
-
-    private IEnumerable<string> EnumerateSenderIdents(SeString sender, SeString message)
-    {
-        HashSet<string> yielded = new(StringComparer.Ordinal);
-        foreach (var playerPayload in EnumeratePlayerPayloads(sender, message))
-        {
-            if (TryResolveIdentFromPlayerPayload(playerPayload, out var ident) && yielded.Add(ident))
-            {
-                yield return ident;
-            }
-        }
-    }
-
-    private bool TryResolveIdentFromPlayerPayload(PlayerPayload playerPayload, out string ident)
-    {
-        ident = string.Empty;
-        var playerName = playerPayload.PlayerName?.Trim();
-        if (string.IsNullOrWhiteSpace(playerName) || playerPayload.World.RowId == 0)
-        {
-            return false;
-        }
-
-        return _dalamudUtil.TryGetIdentByNameWorld(playerName, playerPayload.World.RowId, out ident);
-    }
-
-    private static List<string> EnumerateSenderNameCandidates(SeString sender, SeString message)
-    {
-        HashSet<string> normalizedSenderNames = new(StringComparer.OrdinalIgnoreCase);
-        AddNormalizedSender(normalizedSenderNames, sender.TextValue);
-        foreach (var playerPayload in EnumeratePlayerPayloads(sender, message))
-        {
-            AddNormalizedSender(normalizedSenderNames, playerPayload.PlayerName);
-            AddNormalizedSender(normalizedSenderNames, playerPayload.DisplayedName);
-        }
-
-        return normalizedSenderNames.ToList();
-    }
-
-    private static void AddNormalizedSender(HashSet<string> normalizedSenderNames, string? rawName)
-    {
-        var normalized = NormalizeChatSenderName(rawName);
-        if (!string.IsNullOrWhiteSpace(normalized))
-        {
-            normalizedSenderNames.Add(normalized);
-        }
+        return matches == 1;
     }
 
     private static SeString? BuildVanityColouredSender(SeString sender, ElezenStrings.Colour colours)
@@ -179,31 +145,6 @@ public sealed class GameChatVanityColourService : IDisposable
         builder.Append(sender);
         builder.Append(ElezenStrings.BuildColourEndString(colours));
         return builder.Build();
-    }
-
-    private static IEnumerable<PlayerPayload> EnumeratePlayerPayloads(SeString sender, SeString message)
-    {
-        foreach (var senderPayload in sender.Payloads.OfType<PlayerPayload>())
-        {
-            yield return senderPayload;
-        }
-
-        foreach (var messagePayload in message.Payloads.OfType<PlayerPayload>())
-        {
-            yield return messagePayload;
-        }
-    }
-
-    private static bool IsSenderNameMatch(string normalizedSender, string normalizedCandidate)
-    {
-        if (string.IsNullOrWhiteSpace(normalizedSender) || string.IsNullOrWhiteSpace(normalizedCandidate))
-        {
-            return false;
-        }
-
-        return normalizedSender.Equals(normalizedCandidate, StringComparison.OrdinalIgnoreCase)
-               || normalizedSender.Contains(normalizedCandidate, StringComparison.OrdinalIgnoreCase)
-               || normalizedCandidate.Contains(normalizedSender, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string NormalizeChatSenderName(string? rawSender)
@@ -223,27 +164,6 @@ public sealed class GameChatVanityColourService : IDisposable
             sender = sender[3..];
         }
 
-        var worldSeparator = sender.IndexOf('@', StringComparison.Ordinal);
-        if (worldSeparator >= 0)
-        {
-            sender = sender[..worldSeparator];
-        }
-
-        sender = sender.Trim(' ', '<', '>', '[', ']', '(', ')');
-        if (sender.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        StringBuilder normalized = new(sender.Length);
-        foreach (var character in sender)
-        {
-            if (char.IsLetterOrDigit(character) || char.IsWhiteSpace(character) || character is '\'' or '-' or '.')
-            {
-                normalized.Append(char.ToUpperInvariant(character));
-            }
-        }
-
-        return normalized.ToString().Trim();
+        return sender.Trim(' ', '<', '>', '[', ']', '(', ')');
     }
 }

@@ -12,6 +12,7 @@ internal sealed class SessionResumeState
     private readonly Lock _lock = new();
     private bool _buffering;
     private long? _pendingSnapshotSequence;
+    private long _snapshotSequence;
     private int _generation;
 
     public string SessionId { get; private set; } = string.Empty;
@@ -21,6 +22,8 @@ internal sealed class SessionResumeState
     {
         lock (_lock)
         {
+            _generation++;
+            _inFlight.Clear();
             _buffering = true;
         }
     }
@@ -56,6 +59,7 @@ internal sealed class SessionResumeState
                 LastSequence = Math.Max(LastSequence, _pendingSnapshotSequence.Value);
                 _pendingSnapshotSequence = null;
             }
+            _snapshotSequence = Math.Max(_snapshotSequence, LastSequence);
         }
     }
 
@@ -80,7 +84,7 @@ internal sealed class SessionResumeState
         }
     }
 
-    public Task RouteAsync(ISequencedSessionEvent payload, Func<Task> handler)
+    public Task RouteAsync(ISequencedSessionEvent payload, Func<Task> handler, bool coveredByPairSnapshot = true)
     {
         if (payload.SessionSequence <= 0)
         {
@@ -91,7 +95,7 @@ internal sealed class SessionResumeState
         int generation;
         lock (_lock)
         {
-            if (_seen.Contains(payload.SessionSequence))
+            if ((coveredByPairSnapshot && payload.SessionSequence <= _snapshotSequence) || _seen.Contains(payload.SessionSequence))
             {
                 return Task.CompletedTask;
             }
@@ -118,11 +122,15 @@ internal sealed class SessionResumeState
 
     public async Task CompleteAsync(SessionResumeResponseDto response, Func<SessionReplayEventDto, Task> replay)
     {
+        int generation;
+        lock (_lock) generation = _generation;
         foreach (var entry in response.Events.OrderBy(item => item.Sequence))
         {
             lock (_lock)
             {
-                if (_seen.Contains(entry.Sequence))
+                if (generation != _generation) throw new OperationCanceledException("Session changed during replay.");
+                if (_seen.Contains(entry.Sequence) || (entry.Sequence <= _snapshotSequence
+                    && entry.Kind is not SessionEventKind.RoomMemberJoined and not SessionEventKind.RoomMemberLeft))
                 {
                     continue;
                 }
@@ -131,6 +139,7 @@ internal sealed class SessionResumeState
             await replay(entry).ConfigureAwait(false);
             lock (_lock)
             {
+                if (generation != _generation) throw new OperationCanceledException("Session changed during replay.");
                 if (!_seen.Contains(entry.Sequence))
                 {
                     Record(entry.Sequence);
@@ -143,6 +152,7 @@ internal sealed class SessionResumeState
             KeyValuePair<long, Func<Task>> pending;
             lock (_lock)
             {
+                if (generation != _generation) throw new OperationCanceledException("Session changed during replay.");
                 if (_buffer.Count == 0)
                 {
                     _buffering = false;
@@ -161,6 +171,7 @@ internal sealed class SessionResumeState
             await pending.Value().ConfigureAwait(false);
             lock (_lock)
             {
+                if (generation != _generation) throw new OperationCanceledException("Session changed during replay.");
                 if (!_seen.Contains(pending.Key))
                 {
                     Record(pending.Key);
@@ -190,7 +201,7 @@ internal sealed class SessionResumeState
             await handler().ConfigureAwait(false);
             lock (_lock)
             {
-                _inFlight.Remove(sequence);
+                if (generation == _generation) _inFlight.Remove(sequence);
                 if (generation == _generation && !_seen.Contains(sequence))
                 {
                     Record(sequence);
@@ -202,7 +213,7 @@ internal sealed class SessionResumeState
         {
             lock (_lock)
             {
-                _inFlight.Remove(sequence);
+                if (generation == _generation) _inFlight.Remove(sequence);
             }
             completion.SetException(ex);
         }
@@ -214,6 +225,7 @@ internal sealed class SessionResumeState
         SessionId = sessionId;
         LastSequence = 0;
         _pendingSnapshotSequence = null;
+        _snapshotSequence = 0;
         _buffer.Clear();
         _inFlight.Clear();
         _recent.Clear();

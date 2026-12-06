@@ -37,29 +37,32 @@ public sealed class CharaDataManager : DisposableMediatorSubscriberBase, IAsyncD
         _sharedStore = sharedStore;
         _applicationService = applicationService;
         _mcdfService = mcdfService;
-        snowMediator.Subscribe<ConnectedMessage>(this, (msg) =>
+        snowMediator.Subscribe<ConnectedMessage>(this, msg => _ = HandleConnected(msg));
+        snowMediator.Subscribe<DisconnectedMessage>(this, _ =>
         {
             _connectCts.Cancel();
-            ResetState();
-            _ownStore.MaxCreatableCharaData = msg.Connection.ServerInfo.MaxCharaData;
-            if (_configService.Current.DownloadMcdDataOnConnection)
-            {
-                var scope = _connectCts.Begin();
-                var loads = Task.WhenAll(_ownStore.GetAllData(scope.Token), _sharedStore.GetAllSharedData(scope.Token));
-                _ = loads.ContinueWith(_ => scope.Dispose(), TaskScheduler.Default);
-            }
-        });
-        snowMediator.Subscribe<DisconnectedMessage>(this, (msg) =>
-        {
-            ResetState();
+            _ownStore.Disconnect();
+            _sharedStore.Reset();
+            _metaInfoCache.Clear();
         });
     }
 
-    private void ResetState()
+    private async Task HandleConnected(ConnectedMessage message)
     {
-        _ownStore.Reset();
+        _connectCts.Cancel();
+        using var scope = _connectCts.Begin();
+        _ownStore.Disconnect();
         _sharedStore.Reset();
         _metaInfoCache.Clear();
+        try
+        {
+            if (!await _ownStore.Connect(scope.Token).ConfigureAwait(false)) return;
+            _ownStore.MaxCreatableCharaData = message.Connection.ServerInfo.MaxCharaData;
+            if (_configService.Current.DownloadMcdDataOnConnection)
+                await Task.WhenAll(_ownStore.GetAllData(scope.Token), _sharedStore.GetAllSharedData(scope.Token)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Logger.LogWarning(ex, "Could not load character data after connecting"); }
     }
 
     public AsyncOp AttachingPose => _applicationService.AttachingPose;
@@ -68,8 +71,17 @@ public sealed class CharaDataManager : DisposableMediatorSubscriberBase, IAsyncD
     public AsyncOp DataApplication => _applicationService.DataApplication;
     public AsyncOp<(string Output, bool Success)> DataCreation => _ownStore.DataCreation;
     public AsyncOp<(string Result, bool Success)> MetaInfoDownload => _sharedStore.MetaInfoDownload;
+    public bool CanCreateCharaDataEntry => _ownStore.CanCreateEntry;
+    public bool CharaCreationOnCooldown => _ownStore.CreationOnCooldown;
+    public int ServerCharaDataCount => _ownStore.ServerEntryCount;
+    public bool OwnDataConnected => _ownStore.IsConnected;
     public bool OwnDataDownloading => _ownStore.Download.IsRunning;
+    public bool OwnDataDownloadFailed => _ownStore.Download.Faulted;
+    public bool IsMissingDraft(string id) => _ownStore.IsMissingDraft(id);
+    public void DiscardMissingDraft(string id) => _ownStore.DiscardMissingDraft(id);
     public bool OwnDataOnCooldown => _ownStore.Cooldown.IsActive;
+    public long SharedDataRevision => _sharedStore.Revision;
+    public bool SharedDataDownloadFailed => _sharedStore.Download.Faulted;
     public bool SharedDataDownloading => _sharedStore.Download.IsRunning;
     public bool SharedDataOnCooldown => _sharedStore.Cooldown.IsActive;
     public IEnumerable<HandledCharaDataEntry> HandledCharaData => _characterHandler.HandledCharaData;
@@ -77,17 +89,19 @@ public sealed class CharaDataManager : DisposableMediatorSubscriberBase, IAsyncD
     public CharaDataMetaInfoExtendedDto? LastDownloadedMetaInfo => _sharedStore.LastDownloadedMetaInfo;
     public Task<(MareCharaFileHeader LoadedFile, long ExpectedLength)>? LoadedMcdfHeader => _mcdfService.LoadedMcdfHeader;
     public int MaxCreatableCharaData => _ownStore.MaxCreatableCharaData;
+    public AsyncOp McdfExport => _mcdfService.Export;
     public AsyncOp McdfApplication => _mcdfService.McdfApplication;
     public IDictionary<string, CharaDataFullExtendedDto> OwnCharaData => _ownStore.OwnCharaData;
     public IDictionary<UserData, List<CharaDataMetaInfoExtendedDto>> SharedWithYouData => _sharedStore.SharedWithYouData;
     public ValueProgress<string>? UploadProgress => _ownStore.UploadProgress;
     public AsyncOp<(string Output, bool Success)> Upload => _ownStore.Upload;
-    public bool BrioAvailable => _ipcManager.Brio.APIAvailable;
+    public bool GposeActorsAvailable => _ipcManager.Domains.GposeActorsAvailable;
+    public bool GposeAvailable => _ipcManager.Domains.OptionalAvailable(Snowcloak.API.CommonSync.SyncDomain.GposePose) && _ipcManager.Domains.OptionalAvailable(Snowcloak.API.CommonSync.SyncDomain.GposeWorld);
 
     public bool IsBusy => _applicationService.IsBusy || _mcdfService.IsBusy
         || _ownStore.Download.IsRunning || _ownStore.DataCreation.IsRunning
         || _ownStore.CharaUpdate.IsRunning || _ownStore.Upload.IsRunning
-        || _sharedStore.Download.IsRunning || _sharedStore.MetaInfoDownload.IsRunning;
+        || _sharedStore.Download.IsRunning || _sharedStore.IsMetadataDownloading;
 
     public Task ApplyCharaData(CharaDataDownloadDto dataDownloadDto, string charaName) => _applicationService.ApplyCharaData(dataDownloadDto, charaName);
 
@@ -101,7 +115,7 @@ public sealed class CharaDataManager : DisposableMediatorSubscriberBase, IAsyncD
 
     public Task ApplyWorldDataToTarget(PoseEntry pose, string targetName) => _applicationService.ApplyWorldDataToTarget(pose, targetName);
 
-    public void AttachWorldData(PoseEntry pose, CharaDataExtendedUpdateDto updateDto) => _applicationService.AttachWorldData(pose, updateDto);
+    public void AttachWorldData(PoseEntry pose) => _applicationService.AttachWorldData(pose);
 
     public Task<(bool CanApply, string TargetName)> CanApplyInGpose() => _applicationService.CanApplyInGpose();
 
@@ -122,6 +136,8 @@ public sealed class CharaDataManager : DisposableMediatorSubscriberBase, IAsyncD
     public CharaDataExtendedUpdateDto? GetUpdateDto(string id) => _ownStore.GetUpdateDto(id);
 
     public bool IsInTimeout(string key) => _metaInfoCache.IsInTimeout(key);
+
+    public Task ApplyMcdfFileAsync(string filePath, string charaName, nint? expectedAddress = null) => _mcdfService.ApplyFileAsync(filePath, charaName, expectedAddress);
 
     public void LoadMcdf(string filePath) => _mcdfService.LoadMcdf(filePath);
 
@@ -152,7 +168,7 @@ public sealed class CharaDataManager : DisposableMediatorSubscriberBase, IAsyncD
 
     internal void ApplyDataToSelf(CharaDataFullExtendedDto dataDto) => _applicationService.ApplyDataToSelf(dataDto);
 
-    internal void AttachPoseData(PoseEntry pose, CharaDataExtendedUpdateDto updateDto) => _applicationService.AttachPoseData(pose, updateDto);
+    internal void AttachPoseData(PoseEntry pose) => _applicationService.AttachPoseData(pose);
 
     internal void McdfSpawnApplyToGposeTarget() => _mcdfService.McdfSpawnApplyToGposeTarget();
 

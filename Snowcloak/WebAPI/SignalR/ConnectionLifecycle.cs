@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Services.Events;
 using Snowcloak.Services.Mediator;
@@ -6,21 +6,6 @@ using Snowcloak.Utils;
 using Snowcloak.WebAPI.SignalR.Utils;
 
 namespace Snowcloak.WebAPI.SignalR;
-
-internal enum ConnectionLifecyclePhase
-{
-    Disconnected,
-    Authenticating,
-    Connecting,
-    SyncingState,
-    Degraded,
-    Resuming,
-    Resynced,
-    Connected,
-    Unauthorized,
-    VersionMismatch,
-    RateLimited
-}
 
 internal sealed class ConnectionLifecycle : IDisposable
 {
@@ -41,13 +26,12 @@ internal sealed class ConnectionLifecycle : IDisposable
         _mediator = mediator;
         ConnectionToken = CancellationToken.None;
         State = ServerState.Offline;
-        Phase = ConnectionLifecyclePhase.Disconnected;
     }
 
     public CancellationToken ConnectionToken { get; private set; }
     public HubConnection? Hub { get; private set; }
+    public string? ServiceUri => Hub == null ? null : _hubFactory.ServiceUri;
     public bool HooksRegistered { get; private set; }
-    public ConnectionLifecyclePhase Phase { get; private set; }
     public ServerState State { get; private set; }
 
     public void CancelConnectionToken()
@@ -81,34 +65,10 @@ internal sealed class ConnectionLifecycle : IDisposable
         HooksRegistered = true;
     }
 
-    public void MovePhase(ConnectionLifecyclePhase phase)
-    {
-        if (Phase == phase)
-        {
-            return;
-        }
-
-        _logger.LogDebug("New connection phase: {phase}, prev phase: {previous}", phase, Phase);
-        Phase = phase;
-    }
-
     public void MoveTo(ServerState state)
     {
         _logger.LogDebug("New ServerState: {value}, prev ServerState: {previous}", state, State);
         State = state;
-
-        Phase = state switch
-        {
-            ServerState.Connected => ConnectionLifecyclePhase.Connected,
-            ServerState.Unauthorized => ConnectionLifecyclePhase.Unauthorized,
-            ServerState.VersionMisMatch => ConnectionLifecyclePhase.VersionMismatch,
-            ServerState.RateLimited => ConnectionLifecyclePhase.RateLimited,
-            ServerState.Connecting => Phase is ConnectionLifecyclePhase.Authenticating or ConnectionLifecyclePhase.SyncingState ? Phase : ConnectionLifecyclePhase.Connecting,
-            ServerState.Reconnecting => ConnectionLifecyclePhase.Connecting,
-            ServerState.Degraded => ConnectionLifecyclePhase.Degraded,
-            ServerState.Resuming => ConnectionLifecyclePhase.Resuming,
-            _ => ConnectionLifecyclePhase.Disconnected
-        };
     }
 
     public CancellationToken RenewConnectionToken()

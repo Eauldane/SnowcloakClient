@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using Blake3;
+using Snowcloak.Configuration;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -21,18 +23,22 @@ public sealed partial class ImageTransferService : IDisposable
     private readonly ConcurrentDictionary<string, ImageFetchFailure> _fetchFailures = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _inFlight = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly CancellationToken _disposeToken;
+    private readonly string _draftImageDirectory;
 
-    public ImageTransferService(ILogger<ImageTransferService> logger, FileTransferOrchestrator orchestrator)
+    public ImageTransferService(ILogger<ImageTransferService> logger, FileTransferOrchestrator orchestrator, SnowcloakConfigService configService)
     {
         _logger = logger;
         _orchestrator = orchestrator;
+        _disposeToken = _disposeCts.Token;
+        _draftImageDirectory = Path.Combine(configService.ConfigurationDirectory, "rp-profile-draft-images");
     }
 
     public async Task<ImageUploadReplyDto?> UploadImageAsync(byte[] imageData, ImageKind kind, CancellationToken token)
     {
         if (!_orchestrator.IsInitialized) throw new InvalidOperationException("File transfer is not initialised.");
 
-        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeToken);
         requestCts.CancelAfter(ImageRequestTimeout);
         var requestToken = requestCts.Token;
         using var content = new ByteArrayContent(imageData);
@@ -50,8 +56,13 @@ public sealed partial class ImageTransferService : IDisposable
         if (reply != null && !string.IsNullOrEmpty(reply.Hash))
         {
             var normalized = reply.Hash.ToUpperInvariant();
-            _cache[normalized] = imageData;
+            if (normalized.Length != 64 || !normalized.All(char.IsAsciiHexDigit))
+                throw new ImageUploadException("The image service returned an invalid image hash.");
             _fetchFailures.TryRemove(normalized, out _);
+            if (MatchesHash(imageData, normalized))
+                _cache[normalized] = imageData;
+            else if (!_cache.ContainsKey(normalized))
+                await FetchAndCacheAsync(normalized, requestToken).ConfigureAwait(false);
         }
 
         return reply;
@@ -76,7 +87,7 @@ public sealed partial class ImageTransferService : IDisposable
     public bool TryGetImage(string? hash, out byte[] bytes)
     {
         bytes = [];
-        if (string.IsNullOrWhiteSpace(hash))
+        if (string.IsNullOrWhiteSpace(hash) || hash.Length != 64 || !hash.All(char.IsAsciiHexDigit))
         {
             return false;
         }
@@ -98,45 +109,103 @@ public sealed partial class ImageTransferService : IDisposable
         return false;
     }
 
+    public async Task SaveDraftImageSourceAsync(string hash, byte[] source, CancellationToken token)
+    {
+        if (hash.Length != 64 || !hash.All(char.IsAsciiHexDigit))
+            throw new ArgumentException("The image service returned an bad hash.", nameof(hash));
+        var normalized = hash.ToUpperInvariant();
+        await WriteDraftFileAsync(Path.Combine(_draftImageDirectory, normalized + ".png"), source, token).ConfigureAwait(false);
+        if (_cache.TryGetValue(normalized, out var stored))
+            await TrySaveDraftPreviewAsync(normalized, stored, token).ConfigureAwait(false);
+    }
+
     private void TriggerFetch(string hash)
     {
-        if (!_orchestrator.IsInitialized || !_inFlight.TryAdd(hash, 0))
-        {
+        if (_disposeToken.IsCancellationRequested || !_inFlight.TryAdd(hash, 0))
             return;
-        }
-
         _ = Task.Run(async () =>
         {
-            try
-            {
-                var downloaded = await DownloadAsync(hash, _disposeCts.Token).ConfigureAwait(false);
-                if (downloaded is { Length: > 0 })
-                {
-                    _cache[hash] = downloaded;
-                    _fetchFailures.TryRemove(hash, out _);
-                }
-                else
-                {
-                    RecordFetchFailure(hash);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Could not download image {hash}", hash);
-                RecordFetchFailure(hash);
-            }
-            finally
-            {
-                _inFlight.TryRemove(hash, out _);
-            }
+            try { await FetchAndCacheAsync(hash, _disposeToken).ConfigureAwait(false); }
+            finally { _inFlight.TryRemove(hash, out _); }
         });
     }
+
+    private async Task FetchAndCacheAsync(string hash, CancellationToken token)
+    {
+        try
+        {
+            var bytes = await ReadDraftPreviewAsync(hash, token).ConfigureAwait(false);
+            var downloaded = bytes == null;
+            bytes ??= await DownloadAsync(hash, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (bytes is { Length: > 0 })
+            {
+                _cache[hash] = bytes;
+                _fetchFailures.TryRemove(hash, out _);
+                if (downloaded) await TrySaveDraftPreviewAsync(hash, bytes, token).ConfigureAwait(false);
+            }
+            else
+                RecordFetchFailure(hash);
+        }
+        catch (Exception ex)
+        {
+            if (_disposeToken.IsCancellationRequested) return;
+            _logger.LogWarning(ex, "Could not download image {hash}", hash);
+            RecordFetchFailure(hash);
+        }
+    }
+
+    private async Task<byte[]?> ReadDraftPreviewAsync(string hash, CancellationToken token)
+    {
+        foreach (var suffix in new[] { ".preview.png", ".png" })
+        {
+            var path = Path.Combine(_draftImageDirectory, hash + suffix);
+            try
+            {
+                if (!File.Exists(path) || new FileInfo(path).Length > 8 * 1024 * 1024) continue;
+                var bytes = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+                if (MatchesHash(bytes, hash)) return bytes;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Could not read draft image preview {hash}", hash);
+            }
+        }
+        return null;
+    }
+
+    private async Task TrySaveDraftPreviewAsync(string hash, byte[] stored, CancellationToken token)
+    {
+        var source = Path.Combine(_draftImageDirectory, hash + ".png");
+        var preview = Path.Combine(_draftImageDirectory, hash + ".preview.png");
+        if (!File.Exists(source) && !File.Exists(preview)) return;
+        try { await WriteDraftFileAsync(preview, stored, token).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Could not save draft image preview {hash}", hash);
+        }
+    }
+
+    private static async Task WriteDraftFileAsync(string path, byte[] bytes, CancellationToken token)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllBytesAsync(temporary, bytes, token).ConfigureAwait(false);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    private static bool MatchesHash(byte[] bytes, string hash)
+        => string.Equals(Hasher.Hash(bytes).ToString(), hash, StringComparison.OrdinalIgnoreCase);
 
     private async Task<byte[]?> DownloadAsync(string hash, CancellationToken token)
     {
         if (!_orchestrator.IsInitialized) return null;
 
-        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(token, _disposeToken);
         requestCts.CancelAfter(ImageRequestTimeout);
         var requestToken = requestCts.Token;
         using var response = await _orchestrator.SendRequestAsync(HttpMethod.Get,
@@ -147,7 +216,9 @@ public sealed partial class ImageTransferService : IDisposable
             return null;
         }
 
-        return await response.Content.ReadAsByteArrayAsync(requestToken).ConfigureAwait(false);
+        var bytes = await response.Content.ReadAsByteArrayAsync(requestToken).ConfigureAwait(false);
+        if (!MatchesHash(bytes, hash)) throw new InvalidDataException("The downloaded image may be corrupted.");
+        return bytes;
     }
 
     private void RecordFetchFailure(string hash)

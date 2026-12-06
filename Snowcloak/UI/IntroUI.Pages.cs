@@ -19,11 +19,10 @@ public partial class IntroUi
     private void DrawWelcomePage()
     {
         DrawSetupPageHeader("Welcome to Snowcloak",
-            "Snowcloak shares your current Penumbra-based appearance with people you pair with. First, check that the required plugins are ready.");
+            "Select your Appearance and Resource providers to continue.");
 
-        CharaDataHubCard.Warning("Modifications applied outside Penumbra cannot be shared and may make characters look incomplete. Move anything you want to share into Penumbra.");
         ImGuiHelpers.ScaledDummy(5);
-        if (!_pluginAvailabilityPanel.Draw(intro: true)) return;
+        if (!_pluginAvailabilityPanel.DrawIntro()) return;
         ImGui.Separator();
         if (DrawSetupPrimaryAction("toAgreement", "Continue", stickToBottom: true))
         {
@@ -115,7 +114,7 @@ public partial class IntroUi
                                     "from other sources.");
             ElezenImgui.WrappedText("- Content you choose to provide: Profile text and images, venue listings, event details, chat and roleplay messages, reports, moderation " +
                                     "information, and data supplied through enabled third-party plugin integrations who transmit data through Snowcloak.");
-            ElezenImgui.WrappedText("- Appearance-sharing information: active Penumbra-based appearance manifests and the files necessary to provide that appearance to paired " +
+            ElezenImgui.WrappedText("- Appearance-sharing information: active appearance manifests and the files necessary to provide that appearance to paired " +
                                     "users.");
             ElezenImgui.WrappedText("- Optional connected-account information: If you choose to link Patreon, we process identifiers, tokens, and pledge-status information needed to " +
                                     "provide that integration.");
@@ -184,22 +183,23 @@ public partial class IntroUi
         DrawSetupPageHeader("File Storage Setup",
             "Choose an empty local folder for Snowcloak downloads, then run the initial scan.");
 
-        if (!_storageSettingsPanel.HasValidPenumbraModPath)
+        ImGui.TextColored(SnowcloakColours.OnlineBlue, "STORAGE LOCATION");
+        ElezenImgui.WrappedText("Use a new empty folder outside your game and mod library. Snowcloak manages its contents automatically.");
+        _storageSettingsPanel.DrawCacheDirectorySetting(showLocationGuidance: false, stackedLayout: true);
+
+        var storageScanUnavailableReason = _cacheMonitor.StorageScanUnavailableReason;
+        ImGui.Separator();
+        ImGui.TextColored(SnowcloakColours.OnlineBlue, "INITIAL SCAN");
+        if (storageScanUnavailableReason != null)
         {
-            CharaDataHubCard.Error("Penumbra does not have a valid mod directory. Configure one in Penumbra before continuing.");
+            CharaDataHubCard.Error(storageScanUnavailableReason);
         }
         else
         {
-            ImGui.TextColored(SnowcloakColours.OnlineBlue, "STORAGE LOCATION");
-            ElezenImgui.WrappedText("Use a new empty folder outside your game and Penumbra folders. Snowcloak manages its contents automatically.");
-            _storageSettingsPanel.DrawCacheDirectorySetting(showLocationGuidance: false, stackedLayout: true);
-
-            ImGui.Separator();
-            ImGui.TextColored(SnowcloakColours.OnlineBlue, "INITIAL SCAN");
             ElezenImgui.WrappedText("The first scan avoids downloading files you already have. It may take a while for large mod libraries.");
         }
 
-        if (!_cacheMonitor.IsScanRunning && !string.IsNullOrEmpty(_configService.Current.CacheFolder) && _storageSettingsPanel.HasValidPenumbraModPath && Directory.Exists(_configService.Current.CacheFolder))
+        if (storageScanUnavailableReason == null && !_cacheMonitor.IsScanRunning && Directory.Exists(_configService.Current.CacheFolder))
         {
             if (DrawSetupPrimaryAction("startScan", "Start initial scan"))
             {
@@ -354,7 +354,8 @@ public partial class IntroUi
         ImGui.BeginDisabled(_standaloneKeyFlow.IsRunning || _accountFlow.IsRunning || _standaloneKeyFlow.Succeeded || _secretKey.Length > 0);
         if (ImGui.Button("Create standalone key", new Vector2(-1, 0)))
         {
-            _standaloneKeyFlow.Begin(_registerService.RegisterAccount,
+            var server = _serverConfigurationManager.CurrentServer;
+            _standaloneKeyFlow.Begin(token => _registerService.RegisterAccount(server, token),
                 "New standalone key created. Copy and store it securely before connecting.",
                 reply => _secretKey = NormalizeSecretKey(reply.SecretKey ?? string.Empty), "Registration failed");
         }

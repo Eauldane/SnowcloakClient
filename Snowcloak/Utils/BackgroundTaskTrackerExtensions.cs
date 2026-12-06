@@ -30,6 +30,7 @@ public static class BackgroundTaskTrackerExtensions
 
     private static void StopSynchronouslyCore(BackgroundTaskTracker tracker, ILogger logger, TimeSpan timeout, string operationName, ReadOnlySpan<Task?> additionalTasks)
     {
+        tracker.StopAccepting();
         try
         {
             using var timeoutCts = new CancellationTokenSource(timeout);

@@ -25,6 +25,7 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
     private readonly ILogger<CrowdPriorityController> _logger;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly IServiceScopeFactory _serviceScopeFactory;
+    private bool _wasActive;
     private DateTime _lastEvaluationUtc = DateTime.MinValue;
     private HashSet<uint> _partyMemberIds = [];
     private CrowdPrioritySnapshot _snapshot = new(false, 0, 0, 0, 0, 0, new(false, false, false));
@@ -55,7 +56,13 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
 
     public CrowdPrioritySnapshot GetSnapshot()
     {
-        return Volatile.Read(ref _snapshot);
+        lock (_sync)
+        {
+            var config = _playerPerformanceConfigService.Current;
+            if (!config.CrowdPriorityModeEnabled || !HasAnyThresholdEnabled(config))
+                PublishSnapshot(config, EnumerateAllGroupPairs().Where(pair => pair.IsVisible && !pair.IsPaused).ToList());
+            return Volatile.Read(ref _snapshot);
+        }
     }
 
     public void Reevaluate(bool force = false)
@@ -70,17 +77,20 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
             _lastEvaluationUtc = DateTime.UtcNow;
 
             var config = _playerPerformanceConfigService.Current;
-            var allGroupPairs = EnumerateAllGroupPairs();
-            var visibleShellPairs = allGroupPairs
-                .Where(pair => pair.IsVisible && !pair.IsPaused)
-                .ToList();
-
             if (!config.CrowdPriorityModeEnabled || !HasAnyThresholdEnabled(config))
             {
-                ClearAllAutoPauses(allGroupPairs);
-                PublishSnapshot(config, visibleShellPairs);
+                if (_wasActive)
+                {
+                    ClearAllAutoPauses(EnumerateAllGroupPairs());
+                    _wasActive = false;
+                    Volatile.Write(ref _snapshot, new CrowdPrioritySnapshot(config.CrowdPriorityModeEnabled, 0, 0, 0, 0, 0, new(false, false, false)));
+                }
                 return;
             }
+            _wasActive = true;
+            UpdatePartyMemberCache();
+            var allGroupPairs = EnumerateAllGroupPairs();
+            var visibleShellPairs = allGroupPairs.Where(pair => pair.IsVisible && !pair.IsPaused).ToList();
 
             var activeCandidates = visibleShellPairs
                 .Where(pair => !pair.HasBlockingReasonsOtherThanCrowdPriority())
@@ -109,7 +119,7 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
             var initialActiveTriangleCount = activeTriangleCount;
             var initialThresholdState = GetThresholdState(config, activeCount, activeVramBytes, activeTriangleCount);
 
-            var keepPairs = new HashSet<Pair>(activeCandidates);
+            var heldPairs = new Dictionary<Pair, CrowdPriorityClassification>();
             if (initialThresholdState.AnyExceeded)
             {
                 foreach (var candidate in CreateRemovalOrder(config, activeCandidates))
@@ -119,7 +129,7 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
                         break;
                     }
 
-                    if (!keepPairs.Remove(candidate.Pair))
+                    if (!heldPairs.TryAdd(candidate.Pair, candidate.Classification))
                     {
                         continue;
                     }
@@ -132,9 +142,8 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
 
             foreach (var pair in activeCandidates)
             {
-                if (!keepPairs.Contains(pair))
+                if (heldPairs.TryGetValue(pair, out var classification))
                 {
-                    var classification = Classify(pair, _partyMemberIds);
                     pair.SetAutoPaused(
                         AutoPauseReason.CrowdPriority,
                         BuildTooltip(pair, classification, config, initialThresholdState, activeCandidates.Count,
@@ -154,6 +163,7 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
     {
         lock (_sync)
         {
+            _wasActive = false;
             var allGroupPairs = EnumerateAllGroupPairs();
             ClearAllAutoPauses(allGroupPairs);
             PublishSnapshot(_playerPerformanceConfigService.Current,
@@ -169,7 +179,6 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
 
     private void Tick()
     {
-        UpdatePartyMemberCache();
         Reevaluate(force: true);
     }
 
@@ -187,7 +196,7 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
                 var estimatedTriangleCount = GetEstimatedVisibleTriangleCount(pair);
                 return new CrowdPriorityCandidate(
                     pair,
-                    Classify(pair, _partyMemberIds),
+                    AppearancePriority.Classify(pair, _partyMemberIds),
                     estimatedVramBytes,
                     estimatedTriangleCount,
                     PerformanceBudgetPolicy.CalculateCrowdBurden(thresholds, estimatedVramBytes, estimatedTriangleCount));
@@ -309,36 +318,6 @@ public sealed partial class CrowdPriorityController : DisposableMediatorSubscrib
             new CrowdBudgetUsage(activeCount, activeVramBytes, activeTriangleCount));
 
         return new CrowdPriorityThresholdState(state.VisibleMembersExceeded, state.VramExceeded, state.TrianglesExceeded);
-    }
-
-    private static CrowdPriorityClassification Classify(Pair pair, HashSet<uint> partyMemberIds)
-    {
-        if (pair.UserPair != null)
-        {
-            return new CrowdPriorityClassification(CrowdPriorityTier.DirectPair, "direct pair");
-        }
-
-        if (partyMemberIds.Contains(pair.PlayerCharacterId))
-        {
-            return new CrowdPriorityClassification(CrowdPriorityTier.PartyMember, "party member");
-        }
-
-        if (pair.GroupPair.Keys.Any(group => string.Equals(group.OwnerUID, pair.UserData.UID, StringComparison.Ordinal)))
-        {
-            return new CrowdPriorityClassification(CrowdPriorityTier.SyncshellOwner, "syncshell owner");
-        }
-
-        if (pair.GroupPair.Values.Any(groupPair => groupPair.GroupPairStatusInfo.IsModerator()))
-        {
-            return new CrowdPriorityClassification(CrowdPriorityTier.SyncshellModerator, "syncshell moderator");
-        }
-
-        if (pair.GroupPair.Values.Any(groupPair => groupPair.GroupPairStatusInfo.IsPinned()))
-        {
-            return new CrowdPriorityClassification(CrowdPriorityTier.PinnedSyncshellMember, "pinned syncshell member");
-        }
-
-        return new CrowdPriorityClassification(CrowdPriorityTier.SyncshellMember, "syncshell member");
     }
 
     private static string BuildTooltip(Pair pair, CrowdPriorityClassification classification, PlayerPerformanceConfig config,

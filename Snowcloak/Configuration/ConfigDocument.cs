@@ -1,6 +1,5 @@
 using Snowcloak.Configuration.Configurations;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace Snowcloak.Configuration;
 
@@ -32,8 +31,6 @@ public abstract class ConfigDocument<T> : IConfigDocument where T : ISnowcloakCo
 
     public abstract string FileName { get; }
 
-    protected virtual IReadOnlyList<IConfigMigration> Migrations => [];
-
     public string ConfigurationDirectory => _store.ConfigurationDirectory;
 
     public T Current => _current;
@@ -46,24 +43,10 @@ public abstract class ConfigDocument<T> : IConfigDocument where T : ISnowcloakCo
         _store.Commit(this, () => mutate(_current));
     }
 
+    public void SaveNow() => _store.Flush(this);
+
     object IConfigDocument.LoadFromText(string text)
-    {
-        var migrations = Migrations;
-        if (migrations.Count == 0)
-            return JsonSerializer.Deserialize<T>(text) ?? new T();
-
-        if (JsonNode.Parse(text) is not JsonObject node)
-            throw new InvalidDataException("Config root is not a JSON object.");
-
-        foreach (var migration in migrations.OrderBy(m => m.FromVersion))
-        {
-            var version = node["Version"]?.GetValue<int>() ?? 0;
-            if (version == migration.FromVersion)
-                node = migration.Apply(node);
-        }
-
-        return node.Deserialize<T>() ?? new T();
-    }
+        => JsonSerializer.Deserialize<T>(text) ?? new T();
 
     object IConfigDocument.CreateDefault() => new T();
 

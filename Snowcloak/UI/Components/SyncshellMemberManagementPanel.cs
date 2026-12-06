@@ -81,29 +81,32 @@ internal sealed class SyncshellMemberManagementPanel
         ImGui.Separator();
         ImGuiHelpers.ScaledDummy(2f);
 
-        if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
+        using (ImRaii.Disabled(_prunePreviewOperation.IsRunning || _pruneOperation.IsRunning))
         {
-            _pruneOperation.Reset();
-            _ = _prunePreviewOperation.Run(() => _apiController.GroupPrune(new(group.Group), _pruneDays, execute: false));
-        }
-        ElezenImgui.AttachTooltip(string.Format(CultureInfo.CurrentCulture, "This will start the prune process for this Syncshell of inactive users that have not logged in the past {0} days.", _pruneDays)
-                                      + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
-                                      + ElezenImgui.TooltipSeparator + "Note: pruning excludes pinned users and moderators of this Syncshell.");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(150);
-        if (ImGui.BeginCombo("Days of inactivity", string.Format(CultureInfo.CurrentCulture, "{0} days", _pruneDays)))
-        {
-            foreach (var days in new[] { 7, 14, 30, 90 })
+            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Unlink, "Check for Inactive Users"))
             {
-                if (ImGui.Selectable(string.Format(CultureInfo.CurrentCulture, "{0} days", days), _pruneDays == days))
-                {
-                    _pruneDays = days;
-                    _prunePreviewOperation.Reset();
-                    _pruneOperation.Reset();
-                }
+                _pruneOperation.Reset();
+                _ = _prunePreviewOperation.Run(() => _apiController.GroupPrune(new(group.Group), _pruneDays, execute: false));
             }
+            ElezenImgui.AttachTooltip(string.Format(CultureInfo.CurrentCulture, "This will start the prune process for this Syncshell of inactive users that have not logged in the past {0} days.", _pruneDays)
+                                          + Environment.NewLine + "You will be able to review the amount of inactive users before executing the prune."
+                                          + ElezenImgui.TooltipSeparator + "Note: pruning excludes pinned users and moderators of this Syncshell.");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(150);
+            if (ImGui.BeginCombo("Days of inactivity", string.Format(CultureInfo.CurrentCulture, "{0} days", _pruneDays)))
+            {
+                foreach (var days in new[] { 7, 14, 30, 90 })
+                {
+                    if (ImGui.Selectable(string.Format(CultureInfo.CurrentCulture, "{0} days", days), _pruneDays == days))
+                    {
+                        _pruneDays = days;
+                        _prunePreviewOperation.Reset();
+                        _pruneOperation.Reset();
+                    }
+                }
 
-            ImGui.EndCombo();
+                ImGui.EndCombo();
+            }
         }
 
         DrawPruneStatus(group);

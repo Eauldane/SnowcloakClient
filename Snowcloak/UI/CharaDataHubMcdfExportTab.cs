@@ -3,6 +3,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using ElezenTools.UI;
 using Snowcloak.Configuration;
 using Snowcloak.Services.CharaData;
@@ -42,19 +43,20 @@ internal sealed class CharaDataHubMcdfExportTab
             ImGui.Indent();
 
             ImGui.InputTextWithHint("Export Descriptor", "This description will be shown on loading the data", ref _exportDescription, 255);
+            using var exporting = ImRaii.Disabled(_charaDataManager.McdfExport.IsRunning);
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, "Export Character as MCDF"))
             {
                 string defaultFileName = string.IsNullOrEmpty(_exportDescription)
                     ? "export.mcdf"
                     : string.Join('_', $"{_exportDescription}.mcdf".Split(Path.GetInvalidFileNameChars()));
+                var description = _exportDescription;
                 _fileDialogManager.SaveFileDialog("Export Character to file", ".mcdf", defaultFileName, ".mcdf", (success, path) =>
                 {
                     if (!success) return;
 
                     _configService.Update(c => c.LastSavedCharaDataLocation = Path.GetDirectoryName(path) ?? string.Empty);
 
-                    _charaDataManager.SaveMareCharaFile(_exportDescription, path);
-                    _exportDescription = string.Empty;
+                    _charaDataManager.SaveMareCharaFile(description, path);
                 }, Directory.Exists(_configService.Current.LastSavedCharaDataLocation) ? _configService.Current.LastSavedCharaDataLocation : null);
             }
             ElezenImgui.ColouredWrappedText("Note: For best results make sure you have everything you want to be shared as well as the correct character appearance" +
@@ -62,5 +64,11 @@ internal sealed class CharaDataHubMcdfExportTab
 
             ImGui.Unindent();
         }
+        if (_charaDataManager.McdfExport.IsRunning)
+            CharaDataHubCard.Info("Exporting MCDF...");
+        else if (_charaDataManager.McdfExport.Faulted)
+            CharaDataHubCard.Error("Could not export MCDF. " + _charaDataManager.McdfExport.Error);
+        else if (_charaDataManager.McdfExport.IsCompleted)
+            CharaDataHubCard.Info("MCDF exported.");
     }
 }

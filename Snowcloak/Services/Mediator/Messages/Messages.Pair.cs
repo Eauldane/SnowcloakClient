@@ -18,8 +18,6 @@ public record PauseMessage(UserData UserData) : MessageBase;
 public record TargetPairMessage(Pair Pair) : MessageBase;
 public record HoldPairApplicationMessage(string UID, string Source) : KeyedMessage(UID);
 public record UnholdPairApplicationMessage(string UID, string Source) : KeyedMessage(UID);
-public record HoldPairDownloadsMessage(string UID, string Source) : KeyedMessage(UID);
-public record UnholdPairDownloadsMessage(string UID, string Source) : KeyedMessage(UID);
 public record PairDataReceivedMessage(string UID, CharacterData CharacterData) : KeyedMessage(UID);
 public record PairDataAppliedMessage(string UID, CharacterData? CharacterData) : KeyedMessage(UID);
 public record PairApplicationCompletedMessage(string UID, CharacterData CharacterData) : KeyedMessage(UID);

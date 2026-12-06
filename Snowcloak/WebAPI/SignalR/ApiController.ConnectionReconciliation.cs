@@ -7,39 +7,54 @@ namespace Snowcloak.WebAPI;
 
 public partial class ApiController
 {
-    private async Task ReconcileConnectionState(bool resumed)
+    private async Task ReconcileConnectionState()
     {
         _chatPairStateReady = false;
+        _pairManager.SuspendSynchronisation();
         var timer = Stopwatch.StartNew();
         long listMilliseconds;
         long memberMilliseconds = 0;
-        var onlineTask = UserGetOnlinePairs();
-        if (resumed)
+        var generation = _inboundDispatcher.Generation;
+        await _pairCallbackGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            var online = await onlineTask.ConfigureAwait(false);
-            listMilliseconds = timer.ElapsedMilliseconds;
-            timer.Restart();
-            _pairManager.ReconcileOnlineState(online);
+            while (true)
+            {
+                var revision = Volatile.Read(ref _pairEventRevision);
+                var onlineTask = UserGetOnlinePairs();
+                var userPairsTask = UserGetPairedClients();
+                var groupsTask = GroupsGetAll();
+                await Task.WhenAll(onlineTask, userPairsTask, groupsTask).ConfigureAwait(false);
+                var groups = await groupsTask.ConfigureAwait(false);
+                listMilliseconds = timer.ElapsedMilliseconds;
+                timer.Restart();
+                var groupUsers = await Task.WhenAll(groups.Select(GroupsGetUsersInGroup)).ConfigureAwait(false);
+                memberMilliseconds = timer.ElapsedMilliseconds;
+                lock (_connectionStateLock)
+                {
+                    if (generation != _inboundDispatcher.Generation)
+                        throw new OperationCanceledException("Connection changed during pair reconciliation.");
+                    if (revision != Volatile.Read(ref _pairEventRevision)) continue;
+                    _pairManager.ReconcileServerState(userPairsTask.Result, groups,
+                        groupUsers.SelectMany(users => users).ToList(), onlineTask.Result);
+                    _snapshotEventRevision = revision;
+                    _sessionResumeState.CommitFullResync();
+                }
+                timer.Restart();
+                break;
+            }
         }
-        else
-        {
-            var userPairsTask = UserGetPairedClients();
-            var groupsTask = GroupsGetAll();
-            await Task.WhenAll(onlineTask, userPairsTask, groupsTask).ConfigureAwait(false);
-            var groups = await groupsTask.ConfigureAwait(false);
-            listMilliseconds = timer.ElapsedMilliseconds;
-            timer.Restart();
-            var groupUsers = await Task.WhenAll(groups.Select(GroupsGetUsersInGroup)).ConfigureAwait(false);
-            memberMilliseconds = timer.ElapsedMilliseconds;
-            timer.Restart();
-            _pairManager.ReconcileServerState(await userPairsTask.ConfigureAwait(false), groups,
-                groupUsers.SelectMany(users => users).ToList(), await onlineTask.ConfigureAwait(false));
-            _sessionResumeState.CommitFullResync();
-        }
+        finally { _pairCallbackGate.Release(); }
 
         var pairMilliseconds = timer.ElapsedMilliseconds;
         timer.Restart();
-        _chatPairStateReady = true;
+        lock (_connectionStateLock)
+        {
+            if (generation != _inboundDispatcher.Generation)
+                throw new OperationCanceledException("Connection changed during pair reconciliation.");
+            _chatPairStateReady = true;
+            _pairManager.ResumeSynchronisation();
+        }
         Mediator.Publish(new ChatPairStateReadyMessage());
         Logger.LogInformation("Chat bootstrap ready: lists={ListMs}ms, group members={MemberMs}ms, local pairs={PairMs}ms, ready dispatch={DispatchMs}ms",
             listMilliseconds, memberMilliseconds, pairMilliseconds, timer.ElapsedMilliseconds);

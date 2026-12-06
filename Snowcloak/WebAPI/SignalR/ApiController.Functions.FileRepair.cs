@@ -4,6 +4,21 @@ using Snowcloak.API.Protocol;
 namespace Snowcloak.WebAPI;
 public partial class ApiController
 {
+    internal sealed class FileRepairRequester(HubConnection hub, Func<bool> isCurrent)
+    {
+        public bool IsCurrent => isCurrent();
+        public Task<List<FileRepairStatus>> StartAsync(FileRepairRequest request) => hub.InvokeAsync<List<FileRepairStatus>>("FileRepairStart", request, CancellationToken.None);
+        public Task<List<FileRepairStatus>> StatusAsync(Guid operation, string[] hashes) => hub.InvokeAsync<List<FileRepairStatus>>("FileRepairStatus", operation, hashes, CancellationToken.None);
+        public Task HeartbeatAsync(Guid operation) => hub.InvokeAsync("FileRepairHeartbeat", operation, CancellationToken.None);
+        public Task CancelAsync(Guid operation) => hub.InvokeAsync("FileRepairCancel", operation, CancellationToken.None);
+    }
+    internal FileRepairRequester CaptureFileRepairRequester()
+    {
+        var hub = _snowHub ?? throw new InvalidOperationException("File repair is not connected.");
+        var token = _connectionLifecycle.ConnectionToken;
+        return new(hub, () => !token.IsCancellationRequested && ReferenceEquals(hub, _snowHub));
+    }
+
     public event Func<FileRepairProbe[], Task>? FileRepairProbeReceived;
     public event Func<FileRepairAssignment, Task>? FileRepairAssignmentReceived;
     public event Action<FileRepairStatus>? FileRepairStatusReceived;
@@ -16,6 +31,8 @@ public partial class ApiController
     public Task FileRepairHeartbeat(Guid operation, CancellationToken ct) => _snowHub!.InvokeAsync("FileRepairHeartbeat", operation, ct);
     public Task FileRepairCancel(Guid operation, CancellationToken ct) => _snowHub!.InvokeAsync("FileRepairCancel", operation, ct);
     public Task FileRepairReply(List<FileRepairOffer> offers, CancellationToken ct) => _snowHub!.InvokeAsync("FileRepairOffer", offers, ct);
+    public Task<List<FileRepairAssignment>> FileRepairOfferAssignments(List<FileRepairOffer> offers) => FileRepairOfferAssignments(offers, _connectionLifecycle.ConnectionToken);
+    public Task<List<FileRepairAssignment>> FileRepairOfferAssignments(List<FileRepairOffer> offers, CancellationToken ct) => _snowHub!.InvokeAsync<List<FileRepairAssignment>>("FileRepairOfferAssignments", offers, ct);
     public Task FileRepairProgress(FileRepairAssignment assignment, long bytes, bool failed, CancellationToken ct) => _snowHub!.InvokeAsync("FileRepairProgress", assignment, bytes, failed, ct);
 
     Task Snowcloak.API.SignalR.IFileRepairApi.FileRepairRegister(bool enabled) => FileRepairRegister(enabled, _connectionLifecycle.ConnectionToken);

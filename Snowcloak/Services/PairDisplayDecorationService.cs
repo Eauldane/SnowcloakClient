@@ -158,9 +158,9 @@ public sealed partial class PairDisplayDecorationService : DisposableMediatorSub
 
         var roleplayers = _roleplay.VisibleCards
             .Where(item => item.Value is { Paused: false } && item.Value.ExpiresAtUtc > DateTimeOffset.UtcNow)
-            .Select(item => (Player: _dalamudUtil.FindPlayerByNameHash(item.Key), item.Key))
+            .Select(item => (Player: _dalamudUtil.FindPlayerByNameHash(item.Key), Card: item.Value))
             .Where(item => item.Player.EntityId != 0)
-            .ToDictionary(item => (ulong)item.Player.EntityId, item => item.Key);
+            .ToDictionary(item => (ulong)item.Player.EntityId, item => item.Card);
 
         var partyMembers = new HashSet<nint>();
         for (var i = 0; i < _partyList.Count; i++)
@@ -197,11 +197,10 @@ public sealed partial class PairDisplayDecorationService : DisposableMediatorSub
                     : null;
                 TryApplyDecoration(handler, options, PairDisplayDecorationMapper.CreatePairingCandidateSubject(), marker);
             }
-            else if (roleplayers.ContainsKey(handler.GameObjectId))
+            else if (roleplayers.TryGetValue(handler.GameObjectId, out var roleplayCard))
             {
                 var empty = new SeStringBuilder().Build();
-                var card = _roleplay.VisibleCards[roleplayers[handler.GameObjectId]];
-                NameplateDecorationWriter.Apply(handler, empty, empty, "  - RP: " + RpAvailabilityLabel(card.State));
+                NameplateDecorationWriter.Apply(handler, empty, empty, "  - RP: " + RpAvailabilityLabel(roleplayCard.State));
                 _isModified = true;
             }
         }

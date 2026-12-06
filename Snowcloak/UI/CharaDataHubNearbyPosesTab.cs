@@ -152,11 +152,11 @@ internal sealed class CharaDataHubNearbyPosesTab
                 if (circleOffsetY < 0) circleOffsetY = 0;
                 ImGui.SetCursorPos(new Vector2(circleOriginX, pos.Y));
                 ImGui.Dummy(new Vector2(circleDiameter, circleDiameter));
-                ElezenImgui.AttachTooltip("Click to open corresponding map and set map marker" + ElezenImgui.TooltipSeparator
+                ElezenImgui.AttachTooltip((pose.Key.Map.HasValue ? "Click to open map and set marker." : "Map unavailable.") + ElezenImgui.TooltipSeparator
                     + pose.Key.WorldDataDescriptor);
-                if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
+                if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && pose.Key.Map is { } map)
                 {
-                    PlayerInteractionService.SetMarkerAndOpenMap(pose.Key.Position, pose.Key.Map);
+                    PlayerInteractionService.SetMarkerAndOpenMap(pose.Key.Position, map);
                 }
                 ImGui.SetCursorPos(posAfterGroup);
                 if (_dalamudUtilService.IsInGpose)

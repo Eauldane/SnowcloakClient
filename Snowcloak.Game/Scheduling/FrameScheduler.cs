@@ -114,7 +114,11 @@ public sealed class FrameScheduler : IFrameScheduler, IHostedService
         }
     }
 
-    private void OnFrameworkUpdate(IFramework framework) => _profiler.Run("Tick", RunFrame);
+    private void OnFrameworkUpdate(IFramework framework)
+    {
+        if (_profiler.IsEnabled) _profiler.Run("Tick", RunFrame);
+        else RunFrame();
+    }
 
     private void RunFrame()
     {
@@ -141,10 +145,12 @@ public sealed class FrameScheduler : IFrameScheduler, IHostedService
                 continue;
 
             var startMs = _clock.Elapsed.TotalMilliseconds;
-            var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+            var profiling = _profiler.IsEnabled;
+            var allocatedBefore = profiling ? GC.GetAllocatedBytesForCurrentThread() : 0;
             try
             {
-                _profiler.Run(registration.Name, registration.Tick);
+                if (profiling) _profiler.Run(registration.Name, registration.Tick);
+                else registration.Tick();
             }
             catch (Exception ex)
             {
@@ -152,8 +158,8 @@ public sealed class FrameScheduler : IFrameScheduler, IHostedService
             }
 
             var elapsedMs = _clock.Elapsed.TotalMilliseconds - startMs;
-            var allocatedBytes = Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocatedBefore);
-            _profiler.RecordAllocation(registration.Name, allocatedBytes);
+            if (profiling)
+                _profiler.RecordAllocation(registration.Name, Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - allocatedBefore));
             lock (_gate)
             {
                 _budget.Record(elapsedMs);

@@ -1,6 +1,5 @@
 using Snowcloak.Configuration.Configurations;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace Snowcloak.Configuration;
 
@@ -30,8 +29,6 @@ public abstract class StateDocument<T> : IStateDocument where T : ISnowcloakConf
 
     public virtual IReadOnlyList<string> LegacyFileNames => [FileName];
 
-    protected virtual IReadOnlyList<IConfigMigration> Migrations => [];
-
     public string ConfigurationDirectory => _store.ConfigurationDirectory;
 
     public T Current => _current;
@@ -45,23 +42,7 @@ public abstract class StateDocument<T> : IStateDocument where T : ISnowcloakConf
     }
 
     public object LoadFromText(string text)
-    {
-        var migrations = Migrations;
-        if (migrations.Count == 0)
-            return JsonSerializer.Deserialize<T>(text) ?? throw new InvalidDataException("State document is null.");
-
-        if (JsonNode.Parse(text) is not JsonObject node)
-            throw new InvalidDataException("State document root is not a JSON object.");
-
-        foreach (var migration in migrations.OrderBy(m => m.FromVersion))
-        {
-            var version = node["Version"]?.GetValue<int>() ?? 0;
-            if (version == migration.FromVersion)
-                node = migration.Apply(node);
-        }
-
-        return node.Deserialize<T>() ?? throw new InvalidDataException("State document is null.");
-    }
+        => JsonSerializer.Deserialize<T>(text) ?? throw new InvalidDataException("State document is null.");
 
     public object CreateDefault() => new T();
 

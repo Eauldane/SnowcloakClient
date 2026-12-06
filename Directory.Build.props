@@ -33,4 +33,8 @@
     </PackageReference>
   </ItemGroup>
 
+  <PropertyGroup>
+    <LocalSnowcloakCommonSpecPackageSource>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../Snowcloak.CommonSpec/artifacts/packages'))</LocalSnowcloakCommonSpecPackageSource>
+    <RestoreAdditionalProjectSources Condition="Exists('$(LocalSnowcloakCommonSpecPackageSource)')">$(RestoreAdditionalProjectSources);$(LocalSnowcloakCommonSpecPackageSource)</RestoreAdditionalProjectSources>
+  </PropertyGroup>
 </Project>

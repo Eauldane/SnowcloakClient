@@ -37,6 +37,7 @@ internal static class UiServiceRegistration
         collection.AddScoped<AdvancedSettingsPanel>();
         collection.AddScoped<GeneralSettingsPanel>();
         collection.AddScoped<InterfaceSettingsPanel>();
+        collection.AddScoped<BlockingSettingsPanel>();
         collection.AddScoped<NotificationSettingsPanel>();
         collection.AddScoped<PerformanceSettingsPanel>();
         collection.AddScoped<PluginIntegrationsSettingsPanel>();

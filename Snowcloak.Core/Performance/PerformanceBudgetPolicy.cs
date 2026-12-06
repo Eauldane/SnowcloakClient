@@ -217,11 +217,6 @@ public static class PerformanceBudgetPolicy
             result = result with { CrowdTriangleThresholdThousands = RecommendedTrianglesThresholdThousands };
         }
 
-        if (!result.CrowdPriorityModeEnabled)
-        {
-            result = result with { CrowdPriorityModeEnabled = true };
-        }
-
         if (result.Version != targetVersion)
         {
             result = result with { Version = targetVersion };

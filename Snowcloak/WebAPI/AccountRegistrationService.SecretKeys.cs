@@ -1,6 +1,7 @@
 using Snowcloak.API.Dto.Account;
 using Snowcloak.Configuration.Models;
 using Snowcloak.Core.Accounts;
+using Snowcloak.Core.PlayerData;
 using System.Globalization;
 using System.Net.Http.Json;
 
@@ -18,7 +19,7 @@ public sealed partial class AccountRegistrationService
             return new AccountOperationResult
             {
                 Success = false,
-                ErrorMessage = "The selected secret key is not a valid 64-character hexadecimal key."
+                ErrorMessage = "The selected secret key is not a valid hexadecimal key."
             };
         }
 
@@ -58,15 +59,6 @@ public sealed partial class AccountRegistrationService
         };
     }
 
-    private static AccountOperationResult CreateAccountKeyDownloadFailure()
-    {
-        return new AccountOperationResult
-        {
-            Success = false,
-            ErrorMessage = "Unable to download the account secret keys. Try again before using account sign-in."
-        };
-    }
-
     private void MarkCurrentServerAccountLinked(Guid? userAccountId)
     {
         var currentServer = _serverManager.CurrentServer;
@@ -80,20 +72,19 @@ public sealed partial class AccountRegistrationService
         _serverManager.Save();
     }
 
-    private async Task StoreRegisteredSecretKeyAsync(RegisterReplyDto reply, bool assignCurrentCharacter)
+    private int StoreRegisteredSecretKey(ServerStorage server, RegisterReplyDto reply)
     {
         if (string.IsNullOrWhiteSpace(reply.SecretKey))
         {
-            return;
+            throw new InvalidOperationException("Registration returned no secret key.");
         }
 
         var key = NormalizeSecretKey(reply.SecretKey);
         if (!IsValidSecretKey(key))
         {
-            return;
+            throw new InvalidOperationException("Registration returned an invalid secret key.");
         }
 
-        var server = _serverManager.CurrentServer;
         var keyIdx = FindSecretKeyIndex(server, key);
         if (keyIdx == null)
         {
@@ -103,20 +94,14 @@ public sealed partial class AccountRegistrationService
                 FriendlyName = string.Format(CultureInfo.InvariantCulture, "{0} (registered {1:yyyy-MM-dd})", reply.UID, DateTime.Now),
                 Key = key
             });
+            _serverManager.Save();
         }
-
-        _serverManager.Save();
-        if (assignCurrentCharacter)
-        {
-            await AssignCurrentCharacterToSecretKeyAsync(server, keyIdx.Value).ConfigureAwait(false);
-        }
-
-        _serverManager.Save();
+        return keyIdx.Value;
     }
 
-    private async Task<AccountSecretKeyImportResult> StoreAccountSecretKeysAsync(IEnumerable<AccountSecretKeyDto> keys, string? preferredUid, bool assignCurrentCharacter)
+    private AccountSecretKeyImportResult StoreAccountSecretKeys(ServerStorage server, IEnumerable<AccountSecretKeyDto> keys,
+        string? preferredUid, CharacterIdentity? character = null)
     {
-        var server = _serverManager.CurrentServer;
         var normalizedPreferredUid = string.IsNullOrWhiteSpace(preferredUid) ? string.Empty : preferredUid.Trim().ToUpperInvariant();
         int? assignmentKeyIdx = null;
         var assignmentRank = int.MinValue;
@@ -159,23 +144,17 @@ public sealed partial class AccountRegistrationService
         if (newKeyCount > 0)
             _serverManager.Save();
 
-        if (assignCurrentCharacter && assignmentKeyIdx.HasValue)
+        if (character.HasValue && assignmentKeyIdx.HasValue)
         {
-            await AssignCurrentCharacterToSecretKeyAsync(server, assignmentKeyIdx.Value).ConfigureAwait(false);
+            _serverManager.AssignCharacterToSecretKey(server, character.Value, assignmentKeyIdx.Value, save: false);
         }
 
-        if (newKeyCount > 0 || assignCurrentCharacter)
+        if (character.HasValue && assignmentKeyIdx.HasValue)
         {
             _serverManager.Save();
         }
 
         return new AccountSecretKeyImportResult(totalKeyCount, newKeyCount);
-    }
-
-    private async Task AssignCurrentCharacterToSecretKeyAsync(ServerStorage server, int secretKeyIdx)
-    {
-        var character = await _dalamudUtilService.GetCurrentCharacterIdentityAsync().ConfigureAwait(false);
-        _serverManager.AssignCharacterToSecretKey(server, character, secretKeyIdx, save: false);
     }
 
     private static string[] GetLocalSecretKeys(ServerStorage server)
@@ -202,7 +181,10 @@ public sealed partial class AccountRegistrationService
 
     private static int GetNextSecretKeyIndex(ServerStorage server)
     {
-        return server.SecretKeys.Count != 0 ? server.SecretKeys.Max(p => p.Key) + 1 : 0;
+        var index = 0;
+        while (server.SecretKeys.ContainsKey(index))
+            index = checked(index + 1);
+        return index;
     }
 
     private static string BuildAccountSecretKeyName(AccountSecretKeyDto key)

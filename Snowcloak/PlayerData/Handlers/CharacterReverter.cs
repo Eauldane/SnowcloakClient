@@ -67,6 +67,7 @@ internal sealed class CharacterReverter
             || !string.IsNullOrEmpty(_appliedState.CachedData?.HeelsData)
             || !string.IsNullOrEmpty(_appliedState.CachedData?.HonorificData)
             || !string.IsNullOrEmpty(_appliedState.CachedData?.MoodlesData)
+            || (_appliedState.CachedData?.StatusDisplaysData.Count ?? 0) > 0
             || !string.IsNullOrEmpty(_appliedState.CachedData?.PetNamesData);
     }
 
@@ -100,6 +101,14 @@ internal sealed class CharacterReverter
         }
 
         Logger.LogDebug("Clearing player-scoped optional data for {alias}/{name}", Pair.UserData.AliasOrUID, _handler.PlayerName);
+        token.ThrowIfCancellationRequested();
+        await _ipcManager.Domains.ReleaseOptionalAsync(Pair.UserData.UID).ConfigureAwait(false);
+
+        if (_appliedState.CachedData?.CommonSyncVersion >= 2)
+        {
+            _appliedState.HasPlayerScopedOptionalDataApplied = false; _appliedState.LastPlayerScopedOptionalAddress = nint.Zero;
+            return;
+        }
 
         token.ThrowIfCancellationRequested();
         if (_appliedState.CustomizeIds.TryGetValue(ObjectKind.Player, out var customizeId))
@@ -127,7 +136,6 @@ internal sealed class CharacterReverter
         token.ThrowIfCancellationRequested();
         await RunLiveCleanupAsync(address, () => _ipcManager.PetNames.ClearPlayerData(address)).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        await RunLiveCleanupAsync(address, () => _ipcManager.Moodles.RevertStatusAsync(address)).ConfigureAwait(false);
 
         _appliedState.HasPlayerScopedOptionalDataApplied = false;
         _appliedState.LastPlayerScopedOptionalAddress = nint.Zero;
@@ -158,6 +166,7 @@ internal sealed class CharacterReverter
             using var scope = Logger.BeginScope("{ApplicationId}", applicationId);
             _applicationFlight.Cancel();
             _downloadFlight.Cancel();
+            await _ipcManager.Domains.ReleaseAsync(Pair.UserData.UID).ConfigureAwait(false);
 
             Logger.LogDebug("Removing Temp Collection for {name} ({user})", name, Pair.UserPair);
             var hadPenumbraCollection = _handler.PenumbraCollection != Guid.Empty;
@@ -174,7 +183,7 @@ internal sealed class CharacterReverter
                 if (address == nint.Zero)
                 {
                     Logger.LogDebug("Restoring Glamourer for {name} ({user})", name, Pair.UserPair);
-                    await Service.RunOnFrameworkAsync(() => _dalamudUtil.CanReadCharacterObjects
+                    await Service.RunOnFrameworkAsync(() => _appliedState.CachedData?.CommonSyncVersion is not (>= 1) && _dalamudUtil.CanReadCharacterObjects
                         ? _ipcManager.Glamourer.RevertByNameAsync(Logger, name, applicationId)
                         : Task.CompletedTask).ConfigureAwait(false);
                 }
@@ -229,6 +238,9 @@ internal sealed class CharacterReverter
             kinds.Add(ObjectKind.Player);
             kinds.UnionWith(cachedData.FileReplacements.Keys);
             kinds.UnionWith(cachedData.GlamourerData.Keys);
+            kinds.UnionWith(cachedData.AppearanceData.Keys);
+            kinds.UnionWith(cachedData.ResourceData.Keys);
+            kinds.UnionWith(cachedData.StatusDisplaysData.Keys);
             kinds.UnionWith(cachedData.CustomizePlusData.Keys);
         }
         else if (hadPenumbraCollection)
@@ -248,6 +260,12 @@ internal sealed class CharacterReverter
 
         Logger.LogDebug("Reverting all Customization for {alias}/{name} {objectKind}", Pair.UserData.AliasOrUID, name, objectKind);
 
+        if (_appliedState.CachedData?.CommonSyncVersion >= 2)
+        {
+            if (objectKind == ObjectKind.Player) await ClearPlayerScopedOptionalDataAsync(address, cancelToken).ConfigureAwait(false);
+            return;
+        }
+
         if (_appliedState.CustomizeIds.TryGetValue(objectKind, out var customizeId))
         {
             _appliedState.CustomizeIds.Remove(objectKind);
@@ -258,9 +276,9 @@ internal sealed class CharacterReverter
             using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Player, () => GetLiveRevertAddress(ObjectKind.Player, cancelToken), isWatched: false).ConfigureAwait(false);
             tempHandler.CompareNameAndThrow(name);
             Logger.LogDebug("Restoring Customization and Equipment for {alias}/{name}", Pair.UserData.AliasOrUID, name);
-            await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+            if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
             tempHandler.CompareNameAndThrow(name);
-            await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+            if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
             tempHandler.CompareNameAndThrow(name);
             Logger.LogDebug("Restoring Heels for {alias}/{name}", Pair.UserData.AliasOrUID, name);
             await RunLiveCleanupAsync(address, () => _ipcManager.Heels.RestoreOffsetForPlayerAsync(address)).ConfigureAwait(false);
@@ -273,7 +291,7 @@ internal sealed class CharacterReverter
             Logger.LogDebug("Restoring Pet Nicknames for {alias}/{name}", Pair.UserData.AliasOrUID, name);
             await RunLiveCleanupAsync(address, () => _ipcManager.PetNames.ClearPlayerData(address)).ConfigureAwait(false);
             Logger.LogDebug("Restoring Moodles for {alias}/{name}", Pair.UserData.AliasOrUID, name);
-            await RunLiveCleanupAsync(address, () => _ipcManager.Moodles.RevertStatusAsync(address)).ConfigureAwait(false);
+            await _ipcManager.Domains.ReleaseOptionalAsync(Pair.UserData.UID).ConfigureAwait(false);
             _appliedState.HasPlayerScopedOptionalDataApplied = false;
             _appliedState.LastPlayerScopedOptionalAddress = nint.Zero;
         }
@@ -284,8 +302,8 @@ internal sealed class CharacterReverter
             {
                 await RunLiveCleanupAsync(address, () => _ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
                 using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => GetLiveRevertAddress(objectKind, cancelToken), isWatched: false).ConfigureAwait(false);
-                await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
-                await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
             }
         }
         else if (objectKind == ObjectKind.Pet)
@@ -295,8 +313,8 @@ internal sealed class CharacterReverter
             {
                 await RunLiveCleanupAsync(address, () => _ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
                 using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Pet, () => GetLiveRevertAddress(objectKind, cancelToken), isWatched: false).ConfigureAwait(false);
-                await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
-                await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
             }
         }
         else if (objectKind == ObjectKind.Companion)
@@ -306,8 +324,8 @@ internal sealed class CharacterReverter
             {
                 await RunLiveCleanupAsync(address, () => _ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
                 using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Companion, () => GetLiveRevertAddress(objectKind, cancelToken), isWatched: false).ConfigureAwait(false);
-                await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
-                await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
             }
         }
     }

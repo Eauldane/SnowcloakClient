@@ -11,8 +11,13 @@ public sealed class FrameSchedulerProfiler : IFrameTickProfiler
         _performanceCollector = performanceCollector;
     }
 
+    public bool IsEnabled => _performanceCollector.IsEnabled;
+
     public void Run(string counterName, Action action)
-        => _performanceCollector.LogPerformance(this, $"{counterName}", action);
+    {
+        if (IsEnabled) _performanceCollector.LogPerformance(this, $"{counterName}", action);
+        else action();
+    }
 
     public void RecordAllocation(string counterName, long allocatedBytes)
         => _performanceCollector.RecordAllocation($"FrameScheduler=>{counterName}", allocatedBytes);

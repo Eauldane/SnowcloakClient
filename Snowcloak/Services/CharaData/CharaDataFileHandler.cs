@@ -1,4 +1,5 @@
-﻿using Dalamud.Game.ClientState.Objects.SubKinds;
+using ElezenTools.Services;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.API.Dto.CharaData;
@@ -22,7 +23,6 @@ public sealed partial class CharaDataFileHandler : IDisposable
     private readonly ILogger<CharaDataFileHandler> _logger;
     private readonly MareCharaFileDataFactory _mareCharaFileDataFactory;
     private readonly SnapshotBuilder _snapshotBuilder;
-    private int _globalFileCounter;
 
     public CharaDataFileHandler(ILogger<CharaDataFileHandler> logger, FileDownloadManagerFactory fileDownloadManagerFactory, FileUploadManager fileUploadManager, FileCacheManager fileCacheManager,
             DalamudUtilService dalamudUtilService, GameObjectHandlerFactory gameObjectHandlerFactory, SnapshotBuilder snapshotBuilder)
@@ -140,15 +140,18 @@ public sealed partial class CharaDataFileHandler : IDisposable
 
     public Task<(MareCharaFileHeader loadedCharaFile, long expectedLength)> LoadCharaFileHeader(string filePath)
     {
-        try
+        return Task.Run(() =>
         {
-            var result = McdfIo.ReadHeader(filePath, _logger);
-            return Task.FromResult((result.Header, result.ExpectedLength));
-        }
-        catch (Exception ex)
-        {
-            throw new InvalidDataException($"Could not parse MCDF header of file {filePath}.", ex);
-        }
+            try
+            {
+                var result = McdfIo.ReadHeader(filePath, _logger);
+                return (result.Header, result.ExpectedLength);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("Could not read the selected MCDF file.", ex);
+            }
+        });
     }
 
     internal Dictionary<string, string> McdfExtractFiles(MareCharaFileHeader? charaFileHeader, long expectedLength, ICollection<string> extractedFiles)
@@ -158,22 +161,22 @@ public sealed partial class CharaDataFileHandler : IDisposable
         return McdfIo.ExtractFiles(
             charaFileHeader,
             expectedLength,
-            () => Path.Combine(_fileCacheManager.CacheFolder, "mare_" + _globalFileCounter++ + ".tmp"),
+            () => Path.Combine(_fileCacheManager.CacheFolder, "mare_" + Guid.NewGuid().ToString("N") + ".tmp"),
             extractedFiles,
             _logger);
     }
 
-    internal async Task UpdateCharaDataAsync(CharaDataExtendedUpdateDto updateDto)
+    internal async Task UpdateCharaDataAsync(CharaDataExtendedUpdateDto updateDto, Func<bool>? isCurrent = null)
     {
         ArgumentNullException.ThrowIfNull(updateDto);
 
         var data = await CreatePlayerData().ConfigureAwait(false);
+        var savedAppearance = data == null ? null : Snowcloak.Core.CharaData.SavedAppearance.Write(data);
 
-        if (data != null)
+        await Service.RunOnFrameworkAsync(() =>
         {
-            var hasGlamourerData = data.GlamourerData.TryGetValue(ObjectKind.Player, out var playerDataString);
-            if (!hasGlamourerData) updateDto.GlamourerData = null;
-            else updateDto.GlamourerData = playerDataString;
+            if (data == null || isCurrent?.Invoke() == false) return;
+            updateDto.GlamourerData = savedAppearance;
 
             var hasCustomizeData = data.CustomizePlusData.TryGetValue(ObjectKind.Player, out var customizeDataString);
             if (!hasCustomizeData) updateDto.CustomizeData = null;
@@ -192,7 +195,7 @@ public sealed partial class CharaDataFileHandler : IDisposable
                 updateDto.SetFileGamePaths(fileReplacements!.Where(u => string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.Hash, path)));
                 updateDto.SetFileSwaps(fileReplacements!.Where(u => !string.IsNullOrEmpty(u.FileSwapPath)).SelectMany(u => u.GamePaths, (file, path) => new GamePathEntry(file.FileSwapPath, path)));
             }
-        }
+        }).ConfigureAwait(false);
     }
 
     internal async Task SaveCharaFileAsync(string description, string filePath)
@@ -200,7 +203,7 @@ public sealed partial class CharaDataFileHandler : IDisposable
         try
         {
             var data = await CreatePlayerData().ConfigureAwait(false);
-            if (data == null) return;
+            if (data == null) throw new InvalidOperationException("Character appearance is unavailable. Retry the export.");
 
             var mareCharaFileData = _mareCharaFileDataFactory.Create(description, data);
             MareCharaFileHeader header = new(MareCharaFileHeader.CurrentVersion, mareCharaFileData);
@@ -217,6 +220,7 @@ public sealed partial class CharaDataFileHandler : IDisposable
         catch (Exception ex)
         {
             LogFailureSavingMareCharaFile(_logger, ex);
+            throw;
         }
     }
 

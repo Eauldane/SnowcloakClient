@@ -83,7 +83,8 @@ public sealed record ChatEntry(
     ChatEntryKind Kind = ChatEntryKind.Message,
     RpChatMode RpMode = RpChatMode.Standard,
     RoomDiceRollDto? DiceRoll = null,
-    RoomTurnStateDto? TurnState = null);
+    RoomTurnStateDto? TurnState = null,
+    string? SceneSpeakerName = null);
 
 public sealed class ChatMessageSentEventArgs(ConversationKey key, ChatEntry entry) : EventArgs
 {

@@ -7,7 +7,7 @@ using Snowcloak.Utils;
 
 namespace Snowcloak.FileCache;
 
-public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IAsyncDisposable
+public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IAsyncDisposable
 {
     private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly SnowcloakConfigService _configService;
@@ -41,11 +41,26 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IAsyncDispo
 
         Mediator.Subscribe<PenumbraInitializedMessage>(this, (_) =>
         {
+            if (_ipcManager.Domains.UsesNativeResources) return;
             StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
             StartSnowWatcher(configService.Current.CacheFolder);
             StartSubstWatcher(_fileDbManager.SubstFolder);
             InvokeScan();
         });
+        Mediator.Subscribe<IpcStatusChangedMessage>(this, msg =>
+        {
+            if (msg.Status.Name != "Penumbra" || !msg.Status.IsAvailable || _ipcManager.Domains.UsesNativeResources || PenumbraWatcher != null) return;
+            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
+            InvokeScan();
+        });
+        Mediator.Subscribe<CommonSyncProviderSelectionChangedMessage>(this, _ =>
+        {
+            ClearNativeResourceWatchers();
+            StartPenumbraWatcher(_ipcManager.Penumbra.ModDirectory);
+            InvokeScan();
+        });
+        Mediator.Subscribe<NativeResourceSourcesMessage>(this, UpdateNativeResourceWatchers);
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearNativeResourceWatchers());
         Mediator.Subscribe<HaltScanMessage>(this, (msg) => _pauseGate.Hold(msg.Source));
         Mediator.Subscribe<ResumeScanMessage>(this, (msg) => _pauseGate.Release(msg.Source));
         Mediator.Subscribe<DalamudLoginMessage>(this, (_) =>
@@ -85,6 +100,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IAsyncDispo
     public long TotalFilesStorage => _scanner.TotalFilesStorage;
     public long CurrentFileProgress => _scanner.CurrentFileProgress;
     public bool IsScanRunning => _scanner.IsScanRunning;
+    public string? StorageScanUnavailableReason => _scanner.StorageScanUnavailableReason;
 
     public bool IsScanHalted => _pauseGate.IsPaused;
     public string DescribeHaltSources() => _pauseGate.Describe();
@@ -97,11 +113,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IAsyncDispo
     {
         PenumbraWatcher?.Dispose();
         PenumbraWatcher = null;
-        if (string.IsNullOrEmpty(penumbraPath))
-        {
-            Logger.LogWarning("Penumbra is not connected or the path is not set, cannot start FSW for Penumbra.");
-            return;
-        }
+        if (_ipcManager.Domains.UsesNativeResources || !Directory.Exists(penumbraPath)) return;
 
         Logger.LogDebug("Initializing Penumbra FSW on {path}", penumbraPath);
         PenumbraWatcher = new CacheFolderWatcher(penumbraPath, includeSubdirectories: true, watchModifications: true,
@@ -153,6 +165,7 @@ public sealed class CacheMonitor : DisposableMediatorSubscriberBase, IAsyncDispo
 
     public void StopMonitoring()
     {
+        ClearNativeResourceWatchers();
         Logger.LogInformation("Stopping monitoring of Penumbra and Snowcloak storage folders");
         SnowWatcher?.Dispose();
         SubstWatcher?.Dispose();

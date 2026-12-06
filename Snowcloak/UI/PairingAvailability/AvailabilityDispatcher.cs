@@ -139,6 +139,7 @@ public sealed class AvailabilityDispatcher : IDispatcher
         catch (Exception ex)
         {
             LogAvailabilityIntentFailed(_logger, ex);
+            _mediator.Publish(new NotificationMessage("Action failed", ex.Message, NotificationType.Error));
         }
     }
 }

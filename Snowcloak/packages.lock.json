@@ -2,11 +2,11 @@
   "version": 1,
   "dependencies": {
     "net10.0-windows7.0": {
-      "Blake3": {
+      "Blake3.Native": {
         "type": "Direct",
-        "requested": "[2.2.1, )",
-        "resolved": "2.2.1",
-        "contentHash": "HfNW2Iiy4hCaVDVGFEyk0mks+M5HSU3O8O517LyYkI6FFuj2jpvNlag4kGQFDSRmJi4/axgOei8k02NKq/uoDg=="
+        "requested": "[3.0.2, )",
+        "resolved": "3.0.2",
+        "contentHash": "Yq4rCmvgPsjJhB4reD98RwxFWq51BvnSrnNlcFq8aA+6da6atTJTdgAhxN4UqcwpDsa8wBqbgGf/52thhbSEjA=="
       },
       "Brio.API": {
         "type": "Direct",
@@ -28,18 +28,18 @@
       },
       "ElezenTools": {
         "type": "Direct",
-        "requested": "[15.56.0, )",
-        "resolved": "15.56.0",
-        "contentHash": "lzN0aWWYPNjG1Und4kfkXN+5gOy2wQCWoTUdri/x0c99HhZRwIlWj0xokcLl4Qsb6rDBaoZ6k1lG7uyeoLTuZA==",
+        "requested": "[15.568.0-dev.2, )",
+        "resolved": "15.568.0-dev.2",
+        "contentHash": "Doygl1WeW39YAkYA1MCSxPBaUBCscvMM84YSXEqZcOl0peSYEnJYZ8NQOyFz/Fxt4dbLm5z6QYh0QFcKz1B2kQ==",
         "dependencies": {
           "Microsoft.Extensions.Logging": "10.0.9"
         }
       },
       "ElezenTools.Core": {
         "type": "Direct",
-        "requested": "[15.56.0, )",
-        "resolved": "15.56.0",
-        "contentHash": "Q4dQk0ShVxmvCfIIgBD3DuV6WayS3gHgZpTSX4Zelz3XeXEl9BbCncV60tTZgDmuXU42jUYJ0CBlNPyCv7mrRQ==",
+        "requested": "[15.568.0-dev.2, )",
+        "resolved": "15.568.0-dev.2",
+        "contentHash": "YYIALAEIOVHrQM4XiNmqhErOkuzgEhB7b8PXcY4Q4nS+Yj9eOLUTAOifm4zaMhhjXDyLCt56EPm9uM0dRWA2fQ==",
         "dependencies": {
           "Microsoft.Extensions.Logging.Abstractions": "10.0.9"
         }
@@ -93,20 +93,31 @@
       },
       "MessagePack": {
         "type": "Direct",
-        "requested": "[3.1.12, )",
-        "resolved": "3.1.12",
-        "contentHash": "m1QEsd59gUj82ji5tEQbZiyjV6y0F7cYfGVhil6pAlNZpyzR7ze9TucMu4lPpi8cZAV8aNl3D9/T9J1HbFz15Q==",
+        "requested": "[4.0.0, )",
+        "resolved": "4.0.0",
+        "contentHash": "19yf1A4OnyYMhcen5HCf5dK9nSmLgblyNt2QHDfVhugev99CnH7aC3/CZAxxGMqckSTZPHktQfhI1JzVja71ag==",
         "dependencies": {
-          "MessagePack.Annotations": "3.1.12",
-          "MessagePackAnalyzer": "3.1.12",
-          "Microsoft.NET.StringTools": "17.11.4"
+          "SerializerFoundation": "1.4.2"
         }
       },
       "MessagePack.Annotations": {
         "type": "Direct",
-        "requested": "[3.1.12, )",
-        "resolved": "3.1.12",
-        "contentHash": "LdI67sY7F3KK+JsrG02+DP1XFkowaZSoyfL2M88hjm1MOOsjf8amBLAJolV+zxoPUZf3uGbKzq1cMQD8PlpSpA=="
+        "requested": "[4.0.0, )",
+        "resolved": "4.0.0",
+        "contentHash": "jUgAUc0loikiMcHVpqRuOeaPtFwUIw6qfMfV4Bp0xHtkKiup7RYDU1biKZLvs0FfiEeUOhcHN5A1yNLNOyvcFw==",
+        "dependencies": {
+          "MessagePack": "4.0.0"
+        }
+      },
+      "MessagePack.SignalR": {
+        "type": "Direct",
+        "requested": "[4.0.0, )",
+        "resolved": "4.0.0",
+        "contentHash": "/SopamIToTYEGcN5vsuKqc5vsHaxXRoQWprUltiJRQqyzPC01vpj5MusGefiACYbygDFxNZ1wE+/VlKpVH+9Lw==",
+        "dependencies": {
+          "MessagePack": "4.0.0",
+          "Microsoft.AspNetCore.SignalR.Common": "10.0.13"
+        }
       },
       "Meziantou.Analyzer": {
         "type": "Direct",
@@ -122,16 +133,6 @@
         "dependencies": {
           "Microsoft.AspNetCore.Http.Connections.Client": "10.0.15",
           "Microsoft.AspNetCore.SignalR.Client.Core": "10.0.15"
-        }
-      },
-      "Microsoft.AspNetCore.SignalR.Protocols.MessagePack": {
-        "type": "Direct",
-        "requested": "[10.0.15, )",
-        "resolved": "10.0.15",
-        "contentHash": "6J4lJ4/+W3g96XXhlK92rtt5GlHO/dFOz7ibl/uRyPc/dMsWzIwhX5LgHXgTot51Gwla0yx8lKb2Oj6Y+0SdxA==",
-        "dependencies": {
-          "MessagePack": "2.5.303",
-          "Microsoft.AspNetCore.SignalR.Common": "10.0.15"
         }
       },
       "Microsoft.Data.Sqlite": {
@@ -206,24 +207,35 @@
       },
       "Snowcloak.API": {
         "type": "Direct",
-        "requested": "[5.2.2.2, )",
-        "resolved": "5.2.2.2",
-        "contentHash": "eQXYgACZS6mT7NWw2qL5p0NJ+/zdy20Td5p/AdvlIH0mzse+CxcfPzy31erzba8QQHF4iariBdwa/usdfhw2Og==",
+        "requested": "[6.0.0, )",
+        "resolved": "6.0.0",
+        "contentHash": "uVPBB89LyuDcWHZzfJ1aPjZ7k0xgs4L70txdCiiZb+gCYhQrfsYLegI8KWXmpTzsc+n40EDaB4GXptaqBGV1ag==",
         "dependencies": {
-          "Blake3": "2.2.1",
-          "MessagePack": "3.1.12",
-          "MessagePack.Annotations": "3.1.12"
+          "Blake3.Native": "3.0.2",
+          "MessagePack": "4.0.0",
+          "MessagePack.Annotations": "4.0.0",
+          "Snowcloak.CommonSpec": "0.3.0-dev.6"
         }
       },
       "Snowcloak.CacheFile": {
         "type": "Direct",
-        "requested": "[5.0.0, )",
-        "resolved": "5.0.0",
-        "contentHash": "Y4/hbi9O/mn19mAo8VryhwrXlKnQ1anqwoDZNS7Ns3XWaVG/FJV0BozcvnwpX+2XN4pnPeyJczhUVU6mhe843A==",
+        "requested": "[6.0.0-dev.4, )",
+        "resolved": "6.0.0-dev.4",
+        "contentHash": "axmZ7STgYx3pO3cuoLdbMKpoAT7nkPxJzfmgxVqsz+SLsaHUue9yhBWpdCF6ST6MM8IVi6shjdb9vnXnjMFbKw==",
         "dependencies": {
-          "Blake3": "2.2.1",
+          "Blake3.Native": "3.0.2",
           "K4os.Compression.LZ4.Streams": "1.3.8",
-          "ZstdSharp.Port": "0.8.8"
+          "ZstdSharp.Port": "0.9.1"
+        }
+      },
+      "Snowcloak.CommonSpec": {
+        "type": "Direct",
+        "requested": "[1.0.1-dev.1, )",
+        "resolved": "1.0.1-dev.1",
+        "contentHash": "unValtg6Pzt9enVbEacpKJ8k3liWfn9ogXb8t9fDuQ+Y+W/JbCwqfvBIcKtrZA1QXOGJFolKD3ECsJBHZwFLyA==",
+        "dependencies": {
+          "Blake3.Native": "3.0.2",
+          "MessagePack": "4.0.0-rc.1"
         }
       },
       "Snowcloak.Ipc": {
@@ -234,9 +246,9 @@
       },
       "SonarAnalyzer.CSharp": {
         "type": "Direct",
-        "requested": "[10.36.0.15337, )",
-        "resolved": "10.36.0.15337",
-        "contentHash": "jGLAZUjheSURfe0T/dJYGUrMOrLt1fxaInpChq75YJvrywsxFoUKK/EM6PSfTjkt4pbaq2ywIQjgQzhrmmj5Ow=="
+        "requested": "[10.38.0.16364, )",
+        "resolved": "10.38.0.16364",
+        "contentHash": "lbXCnpHwv0jJ0eqmkQ4IPxdS3ZQg82m0lTTLA3KZlds+m2rwziTBYwnjGAbM+nrmq/vdZoHV6dY52PeT2kJhOw=="
       },
       "SQLitePCLRaw.bundle_e_sqlite3": {
         "type": "Direct",
@@ -250,12 +262,12 @@
       },
       "System.IdentityModel.Tokens.Jwt": {
         "type": "Direct",
-        "requested": "[8.23.0, )",
-        "resolved": "8.23.0",
-        "contentHash": "mUuRjk0KKvF3dlF7CKcnjHn/4TFaWRDGjDRtn1rACitoIflv96apfLD9KPDisyCEuc/0ierocnHCvIXBvCL4Sw==",
+        "requested": "[8.25.0, )",
+        "resolved": "8.25.0",
+        "contentHash": "U+k7OUddECAW1A+6WK4qMMTMIc6oXPlEEgJwT4xFJ9xYzQF56UI/UgWIsBAzWLE8WoNdpyx/mDclkEMjUh9fJg==",
         "dependencies": {
-          "Microsoft.IdentityModel.JsonWebTokens": "8.23.0",
-          "Microsoft.IdentityModel.Tokens": "8.23.0"
+          "Microsoft.IdentityModel.JsonWebTokens": "8.25.0",
+          "Microsoft.IdentityModel.Tokens": "8.25.0"
         }
       },
       "Vortice.DXGI": {
@@ -270,9 +282,14 @@
       },
       "ZstdSharp.Port": {
         "type": "Direct",
-        "requested": "[0.8.8, )",
-        "resolved": "0.8.8",
-        "contentHash": "UIDFkA5DC3en3tOJ3Mof11yBx9kUQLsaeo/oFdvN6Bbkr9E9+VCqfIadHci8cu+I51K2Sl7XYWVl2R/mA75NBQ=="
+        "requested": "[0.9.1, )",
+        "resolved": "0.9.1",
+        "contentHash": "aPp8RlT857yr/2KcUs1VxeSGnsdyJVoUwxcQWl1EWlt540GJ7C8ufR+nRwUX/4M5DQScwL3FkcJxw0cE7UKrAg=="
+      },
+      "HtmlAgilityPack": {
+        "type": "Transitive",
+        "resolved": "1.13.1",
+        "contentHash": "wkKKu0oltLJQRBf862+O0yqBAvo+RVisLXFFTlThWCuw1gjATkna1ZKQBcwHUyJUUZhkPUvyxFJcyqXSAvNkag=="
       },
       "K4os.Compression.LZ4": {
         "type": "Transitive",
@@ -283,11 +300,6 @@
         "type": "Transitive",
         "resolved": "1.0.8",
         "contentHash": "Wp2F7BamQ2Q/7Hk834nV9vRQapgcr8kgv9Jvfm8J3D0IhDqZMMl+a2yxUq5ltJitvXvQfB8W6K4F4fCbw/P6YQ=="
-      },
-      "MessagePackAnalyzer": {
-        "type": "Transitive",
-        "resolved": "3.1.12",
-        "contentHash": "iNSNatPh6bafRUbkQKlClExjpPpd8hiZgfZsodGf7bheIlkizGbMzsJ2mPui8jOHRe4Ky9eg5ou/fFzI7CT3fg=="
       },
       "Microsoft.AspNetCore.Connections.Abstractions": {
         "type": "Transitive",
@@ -618,39 +630,39 @@
       },
       "Microsoft.IdentityModel.Abstractions": {
         "type": "Transitive",
-        "resolved": "8.23.0",
-        "contentHash": "JjiBkKj12OKvuWr+kB5sQwb7fmWW5bi03Mq/rd2Fu/7YwZ1RWQO9KhI9lBxki4o1VvY0wzqny8c7nwx1uuZzVg=="
+        "resolved": "8.25.0",
+        "contentHash": "Su5wiPvKLl+KdDKA1X7+Wz7LvFGA+h2c9xoJ1MmeHZ7VET81gn1eTSfgHDYz2FuAMJAAmd03/Nr+Xo//x9oWYw=="
       },
       "Microsoft.IdentityModel.JsonWebTokens": {
         "type": "Transitive",
-        "resolved": "8.23.0",
-        "contentHash": "ePEm+mv5iswzckE3mygh52uFUeQpVlHa1B10nS4jpEyNV5tL1mLgRS9U5sMaRlhsPRsZ1DJP0+FhxSrOIfMGIg==",
+        "resolved": "8.25.0",
+        "contentHash": "++8ZR14h98rpr1RLQ2tInp5WQ3l5jYr8FKm2qsl9V4Mjmgsd0oqazo42gWZg280xaXdTkMGBfHNWND14fp/yjg==",
         "dependencies": {
-          "Microsoft.IdentityModel.Tokens": "8.23.0"
+          "Microsoft.IdentityModel.Tokens": "8.25.0"
         }
       },
       "Microsoft.IdentityModel.Logging": {
         "type": "Transitive",
-        "resolved": "8.23.0",
-        "contentHash": "wSXXOoV4b4hhRcC492jyNBZkO0LWrcWtWP5Cl5ujrON3vTMlufXDT39gTZfBhFAZCV2XJtNU6DLHMDR6E9YpUg==",
+        "resolved": "8.25.0",
+        "contentHash": "0mvUTes3Ep4GJJV1lEd/IMn8Ymd55YHI4F6KtF9dOYEDVuj8csCoF2PioiiiX8Ng6PFcL9iH1hXBE1C9zVaLhA==",
         "dependencies": {
-          "Microsoft.IdentityModel.Abstractions": "8.23.0"
+          "Microsoft.IdentityModel.Abstractions": "8.25.0"
         }
       },
       "Microsoft.IdentityModel.Tokens": {
         "type": "Transitive",
-        "resolved": "8.23.0",
-        "contentHash": "PUowLq8gqICt+oepHWmKBOJmnVmWoQ5dOVn2CgwFMBZZOAEMHgCQLWs8ONYdsjAyjhDHaFy+AAx0OMG/oV06Zw==",
+        "resolved": "8.25.0",
+        "contentHash": "mW6KmgkJlnD6TpHeRzaevgHdpCMsHAqA3/u6E7f/LBMvuzwDzxfvVpp/M0UOZxcF0ozL/6ZuzeMvngqCi9Bdxg==",
         "dependencies": {
           "Microsoft.Bcl.Cryptography": "10.0.2",
           "Microsoft.Extensions.Logging.Abstractions": "8.0.0",
-          "Microsoft.IdentityModel.Logging": "8.23.0"
+          "Microsoft.IdentityModel.Logging": "8.25.0"
         }
       },
-      "Microsoft.NET.StringTools": {
+      "SerializerFoundation": {
         "type": "Transitive",
-        "resolved": "17.11.4",
-        "contentHash": "mudqUHhNpeqIdJoUx2YDWZO/I9uEDYVowan89R6wsomfnUJQk6HteoQTlNjZDixhT2B4IXMkMtgZtoceIjLRmA=="
+        "resolved": "1.4.2",
+        "contentHash": "EA0K1OxHMO04Av1UTkuSEOkS2ZEAThACSZKz6HTY5tzCAUOBMAB+mBFLdEhz8VU6FRZ5CSqarsLl04HWBgTmjA=="
       },
       "SharpGen.Runtime": {
         "type": "Transitive",
@@ -724,9 +736,12 @@
       "snowcloak.core": {
         "type": "Project",
         "dependencies": {
-          "ElezenTools.Core": "[15.56.0, )",
+          "ElezenTools.Core": "[15.568.0-dev.2, )",
+          "HtmlAgilityPack": "[1.13.1, )",
+          "MemoryPack": "[1.22.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
-          "Snowcloak.API": "[5.2.2.2, )"
+          "Snowcloak.API": "[6.0.1-dev.27, )",
+          "Snowcloak.CommonSpec": "[1.0.1-dev.1, )"
         }
       },
       "snowcloak.game": {
@@ -743,17 +758,17 @@
           "Microsoft.Data.Sqlite": "[10.0.15, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )",
-          "Snowcloak.CacheFile": "[5.0.0, )",
+          "Snowcloak.CacheFile": "[6.0.0-dev.4, )",
           "Snowcloak.Core": "[1.0.0, )"
         }
       }
     },
     "net10.0-windows7.0/win-x64": {
-      "Blake3": {
+      "Blake3.Native": {
         "type": "Direct",
-        "requested": "[2.2.1, )",
-        "resolved": "2.2.1",
-        "contentHash": "HfNW2Iiy4hCaVDVGFEyk0mks+M5HSU3O8O517LyYkI6FFuj2jpvNlag4kGQFDSRmJi4/axgOei8k02NKq/uoDg=="
+        "requested": "[3.0.2, )",
+        "resolved": "3.0.2",
+        "contentHash": "Yq4rCmvgPsjJhB4reD98RwxFWq51BvnSrnNlcFq8aA+6da6atTJTdgAhxN4UqcwpDsa8wBqbgGf/52thhbSEjA=="
       },
       "SQLite": {
         "type": "Transitive",

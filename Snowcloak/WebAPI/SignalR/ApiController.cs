@@ -1,4 +1,5 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data.Enum;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Extensions;
 using Snowcloak.API.Dto;
 using Snowcloak.API.Dto.User;
@@ -116,6 +117,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
     public bool HexAllowed => _connectionContext.HexAllowed;
     public string? VanityId => _connectionContext.VanityId;
     public bool IsConnected => ServerState == ServerState.Connected;
+    public string? ConnectedServiceUri => IsConnected ? _connectionLifecycle.ServiceUri : null;
     private volatile bool _chatPairStateReady;
     public bool ChatPairStateReady => IsConnected && _chatPairStateReady;
 
@@ -195,6 +197,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
         Mediator.Publish(new EventMessage(new Services.Events.Event(nameof(ApiController), Services.Events.EventSeverity.Informational,
             $"Starting Connection to {_serverManager.CurrentServer.ServerName}")));
 
+        var renewedCredentials = false;
         while (ServerState is not ServerState.Connected && !token.IsCancellationRequested)
         {
             AuthFailureMessage = string.Empty;
@@ -203,9 +206,10 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
             if (token.IsCancellationRequested) return;
 
             ServerState = ServerState.Connecting;
-            _connectionLifecycle.MovePhase(ConnectionLifecyclePhase.Authenticating);
+            Logger.LogDebug("Authenticating connection");
 
             HubConnection? startedHub = null;
+            var connectingTransport = false;
             try
             {
                 Logger.LogDebug("Building connection");
@@ -241,18 +245,19 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
 
                 if (token.IsCancellationRequested) break;
 
-                _connectionLifecycle.MovePhase(ConnectionLifecyclePhase.Connecting);
+                Logger.LogDebug("Connecting transport");
                 var hub = await _connectionLifecycle.GetOrCreateHub(token).ConfigureAwait(false);
                 InitializeApiHooks();
 
                 using (var startTimeoutCts = new CancellationTokenSource(TransportStartTimeout))
                 using (var startCts = CancellationTokenSource.CreateLinkedTokenSource(token, startTimeoutCts.Token))
                 {
+                    connectingTransport = true;
                     await hub.StartAsync(startCts.Token).ConfigureAwait(false);
                 }
                 startedHub = hub;
 
-                _connectionLifecycle.MovePhase(ConnectionLifecyclePhase.SyncingState);
+                Logger.LogDebug("Synchronizing connection state");
                 var connectionDto = await GetConnectionDto(publishConnected: false, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 _connectionContext = ConnectionContext.From(connectionDto);
@@ -296,7 +301,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
                 }
 
                 var resumed = await TryResumeSessionAsync(connectionDto).ConfigureAwait(false);
-                await ReconcileConnectionState(resumed).ConfigureAwait(false);
+                await ReconcileConnectionState().ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 Mediator.Publish(new SessionResumedMessage(!resumed));
                 Mediator.Publish(new ConnectedMessage(connectionDto));
@@ -312,6 +317,20 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
                 ServerState = ServerState.Reconnecting;
                 await DelayBeforeConnectionRetry(token).ConfigureAwait(false);
                 continue;
+            }
+            catch (Exception ex) when (connectingTransport && ConnectionFailurePolicy.IsAuthenticationFailure(ex))
+            {
+                if (!renewedCredentials)
+                {
+                    renewedCredentials = true;
+                    Logger.LogInformation("Hub authorisation rejected; refreshing credentials once");
+                    await _tokenProvider.InvalidateCurrentTokens(token).ConfigureAwait(false);
+                    ServerState = ServerState.Reconnecting;
+                    continue;
+                }
+                AuthFailureMessage = "The server refused the connection after refreshing credentials. Check your client is up to date, then reconnect.";
+                await StopConnection(ServerState.Unauthorized).ConfigureAwait(false);
+                return;
             }
             catch (HttpRequestException ex)
             {
@@ -372,7 +391,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
                 var pair = _pairManager.GetOnlineUserPairs().Single(p => p.UserPair != null && p.UserData == userData);
                 var perm = pair.UserPair!.OwnPermissions;
                 perm.SetPaused(paused: true);
-                await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);
+                await UserSetPairPermissions(new UserPermissionsDto(userData, perm, UserPermissions.Paused)).ConfigureAwait(false);
                 // wait until it's changed
                 while (pair.UserPair!.OwnPermissions != perm)
                 {
@@ -380,7 +399,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
                     Logger.LogTrace("Waiting for permissions change for {data}", userData);
                 }
                 perm.SetPaused(paused: false);
-                await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);
+                await UserSetPairPermissions(new UserPermissionsDto(userData, perm, UserPermissions.Paused)).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -396,7 +415,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
         var pair = _pairManager.GetOnlineUserPairs().Single(p => p.UserPair != null && p.UserData == userData);
         var perm = pair.UserPair!.OwnPermissions;
         perm.SetPaused(paused: true);
-        await UserSetPairPermissions(new UserPermissionsDto(userData, perm)).ConfigureAwait(false);
+        await UserSetPairPermissions(new UserPermissionsDto(userData, perm, UserPermissions.Paused)).ConfigureAwait(false);
     }
 
     public Task<ConnectionDto> GetConnectionDto() => GetConnectionDto(true, CancellationToken.None);
@@ -554,7 +573,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
         try
         {
             InitializeApiHooks();
-            _connectionLifecycle.MovePhase(ConnectionLifecyclePhase.SyncingState);
+            Logger.LogDebug("Synchronising connection state");
             var connectionDto = await GetConnectionDto(publishConnected: false, token).ConfigureAwait(false);
             if (!IsCurrentTransport()) return;
 
@@ -569,7 +588,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
             ServerState = ServerState.Connected;
             TriggerSystemInfoRefresh();
             var resumed = await TryResumeSessionAsync(connectionDto).ConfigureAwait(false);
-            await ReconcileConnectionState(resumed).ConfigureAwait(false);
+            await ReconcileConnectionState().ConfigureAwait(false);
             if (!IsCurrentTransport()) return;
 
             Mediator.Publish(new SessionResumedMessage(!resumed));
@@ -615,7 +634,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
             _connectionLifecycle.CancelConnectionToken();
         }
 
-        _inboundDispatcher.ExpireConnection();
+        ExpirePairConnection();
         var hadHub = _snowHub is not null;
         if (teardownSession && hadHub)
         {
@@ -630,7 +649,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
         }
 
         await _connectionLifecycle.StopAsync(state, _serverManager.CurrentServer.ServerName, StopSystemInfoPolling, teardownSession).ConfigureAwait(false);
-        _inboundDispatcher.ExpireConnection();
+        ExpirePairConnection();
         if (hadHub)
         {
             _connectionContext = ConnectionContext.Empty;
@@ -668,12 +687,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
     private void MarkConnectionLost()
     {
         _chatPairStateReady = false;
-        if (ServerState is ServerState.Degraded or ServerState.Resuming)
+        if (ServerState is ServerState.Degraded)
         {
             return;
         }
 
-        _inboundDispatcher.ExpireConnection();
+        ExpirePairConnection();
 
         _sessionResumeState.BeginBuffering();
         var graceScope = _sessionGraceFlight.Begin();
@@ -701,6 +720,7 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
     private void CancelBackgroundWork()
     {
         _backgroundTasks.StopAccepting();
+        _pairConnectionCts.Cancel();
         _connectionLifecycle.CancelConnectionToken();
         _connectionLifecycle.StopHealthLoop();
         _systemInfoPollFlight.Cancel();
@@ -710,6 +730,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
     private void DisposeOwnedResources()
     {
         _manifestFetchGate.Dispose();
+        _pairCallbackGate.Dispose();
+        _pairConnectionCts.Dispose();
         _connectionLifecycle.Dispose();
         _systemInfoPollFlight.Dispose();
         _sessionGraceFlight.Dispose();

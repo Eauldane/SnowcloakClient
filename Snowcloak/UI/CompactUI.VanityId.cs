@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Style;
@@ -39,116 +39,131 @@ public partial class CompactUi
     private static readonly Action<ILogger, Exception?> LogPatreonStatusRefreshFailed =
         LoggerMessage.Define(LogLevel.Warning, new EventId(20, nameof(LogPatreonStatusRefreshFailed)),
             "Failed to refresh Patreon status");
-    private static readonly Action<ILogger, Exception?> LogPatreonConnectionRefreshFailed =
-        LoggerMessage.Define(LogLevel.Debug, new EventId(21, nameof(LogPatreonConnectionRefreshFailed)),
-            "Failed to refresh connection dto after Patreon login");
     private static readonly Action<ILogger, Exception?> LogPatreonLoginFlowFailed =
         LoggerMessage.Define(LogLevel.Warning, new EventId(22, nameof(LogPatreonLoginFlowFailed)),
             "Patreon login flow failed");
 
     private void DrawVanityIdPopup()
     {
+        ConsumeVanitySave();
         var popupTitle = "Edit Vanity ID";
         if (_showVanityIdModal && !ImGui.IsPopupOpen(popupTitle))
         {
             ImGui.OpenPopup(popupTitle);
         }
-        if (ImGui.BeginPopupModal(popupTitle, ref _showVanityIdModal, SnowcloakUi.PopupWindowFlags))
+        var keepOpen = _showVanityIdModal;
+        if (ImGui.BeginPopupModal(popupTitle, ref keepOpen, SnowcloakUi.PopupWindowFlags))
         {
-            ElezenImgui.WrappedText("Set your vanity ID (3-25 characters, letters/numbers/underscores/hyphens). Leave blank to clear.");
-            ImGui.InputTextWithHint("##vanity-id", "Enter vanity ID (optional)", ref _vanityIdInput, 25);
-
-            var canUseVanityColours = _apiController.HexAllowed || _patreonStatus.Entitlements.HasBenefits;
-
-            ImGui.Spacing();
-            if (_patreonStatusLoading)
+            if (!_vanitySaveOperation.IsRunning) _showVanityIdModal = keepOpen;
+            using (ImRaii.Disabled(_vanitySaveOperation.IsRunning))
             {
-                ImGui.TextUnformatted("Checking Patreon status...");
-            }
-            else if (!_patreonStatus.Entitlements.HasBenefits)
-            {
-                ElezenImgui.WrappedText("Patreon subscribers get vanity colours! If you have a pledge, log in and get them.");
-                using (ImRaii.Disabled(_patreonLoginInProgress))
+                ElezenImgui.WrappedText("Set your vanity ID (3-25 characters, letters/numbers/underscores/hyphens). Leave blank to clear.");
+                ImGui.InputTextWithHint("##vanity-id", "Enter vanity ID (optional)", ref _vanityIdInput, 25);
+
+                var canUseVanityColours = _apiController.HexAllowed || _patreonStatus.Entitlements.HasBenefits;
+
+                ImGui.Spacing();
+                if (_patreonStatusLoading)
                 {
-                    if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Heart, "Log in with Patreon"))
+                    ImGui.TextUnformatted("Checking Patreon status...");
+                }
+                else if (!_patreonStatus.Entitlements.HasBenefits)
+                {
+                    ElezenImgui.WrappedText("Patreon subscribers get vanity colours! If you have a pledge, log in and get them.");
+                    using (ImRaii.Disabled(_patreonLoginInProgress))
                     {
-                        StartPatreonLogin();
+                        if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Heart, "Log in with Patreon"))
+                        {
+                            StartPatreonLogin();
+                        }
+                    }
+
+                    if (_patreonLoginInProgress)
+                    {
+                        ImGui.TextUnformatted("Waiting for Patreon login...");
+                    }
+                    else if (!_patreonStatus.Success && !string.IsNullOrWhiteSpace(_patreonStatus.ErrorMessage))
+                    {
+                        ImGui.TextColored(ImGuiColors.DalamudYellow, _patreonStatus.ErrorMessage);
                     }
                 }
-
-                if (_patreonLoginInProgress)
+                else
                 {
-                    ImGui.TextUnformatted("Waiting for Patreon login...");
+                    ElezenImgui.ColouredWrappedText("Donator benefits are active! You can set a custom display colour and glow.", SnowcloakColours.BooleanTrue);
                 }
-                else if (!_patreonStatus.Success && !string.IsNullOrWhiteSpace(_patreonStatus.ErrorMessage))
-                {
-                    ImGui.TextColored(ImGuiColors.DalamudYellow, _patreonStatus.ErrorMessage);
-                }
-            }
-            else
-            {
-                ElezenImgui.ColouredWrappedText("Donator benefits are active! You can set a custom display colour and glow.", SnowcloakColours.BooleanTrue);
-            }
 
-            if (!string.IsNullOrWhiteSpace(_patreonLoginFeedback))
-            {
-                ImGui.Spacing();
-                var feedbackColor = _patreonLoginFeedbackLevel switch
+                if (!string.IsNullOrWhiteSpace(_patreonLoginFeedback))
                 {
-                    PatreonLoginFeedbackLevel.Failure => ImGuiColors.DalamudRed,
-                    PatreonLoginFeedbackLevel.LoggedInNoPledge => ImGuiColors.DalamudYellow,
-                    PatreonLoginFeedbackLevel.Success => ImGuiColors.HealerGreen,
-                    _ => ImGui.GetStyle().Colors[(int)ImGuiCol.Text]
-                };
-                ElezenImgui.ColouredWrappedText(_patreonLoginFeedback, feedbackColor);
-            }
-
-            if (canUseVanityColours)
-            {
-                ImGui.Spacing();
-                ElezenImgui.WrappedText("Optional: set a custom display color and glow.");
-                ImGui.Checkbox("Use custom color", ref _useVanityColour);
-                using (ImRaii.Disabled(!_useVanityColour))
-                {
-                    ImGui.ColorEdit3("Name color##vanity-color", ref _vanityColour, ImGuiColorEditFlags.NoInputs);
-                    ImGui.Checkbox("Use custom glow", ref _useVanityGlowColour);
-                    using (ImRaii.Disabled(!_useVanityGlowColour))
+                    ImGui.Spacing();
+                    var feedbackColor = _patreonLoginFeedbackLevel switch
                     {
-                        ImGui.ColorEdit3("Glow color##vanity-glow-color", ref _vanityGlowColour, ImGuiColorEditFlags.NoInputs);
-                    }
+                        PatreonLoginFeedbackLevel.Failure => ImGuiColors.DalamudRed,
+                        PatreonLoginFeedbackLevel.LoggedInNoPledge => ImGuiColors.DalamudYellow,
+                        PatreonLoginFeedbackLevel.Success => ImGuiColors.HealerGreen,
+                        _ => ImGui.GetStyle().Colors[(int)ImGuiCol.Text]
+                    };
+                    ElezenImgui.ColouredWrappedText(_patreonLoginFeedback, feedbackColor);
                 }
-            }
-            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, "Save"))
-            {
-                var trimmed = _vanityIdInput.Trim();
-                var vanityId = string.IsNullOrEmpty(trimmed) ? null : trimmed;
-                string? hexString = null;
-                string? glowHexString = null;
+
                 if (canUseVanityColours)
                 {
-                    if (_useVanityColour)
+                    ImGui.Spacing();
+                    ElezenImgui.WrappedText("Optional: set a custom display color and glow.");
+                    ImGui.Checkbox("Use custom color", ref _useVanityColour);
+                    using (ImRaii.Disabled(!_useVanityColour))
                     {
-                        hexString = Colour.Vector3ToHex(_vanityColour);
-                        glowHexString = _useVanityGlowColour ? Colour.Vector3ToHex(_vanityGlowColour) : string.Empty;
-                    }
-                    else
-                    {
-                        hexString = string.Empty;
-                        glowHexString = string.Empty;
+                        ImGui.ColorEdit3("Name color##vanity-color", ref _vanityColour, ImGuiColorEditFlags.NoInputs);
+                        ImGui.Checkbox("Use custom glow", ref _useVanityGlowColour);
+                        using (ImRaii.Disabled(!_useVanityGlowColour))
+                        {
+                            ImGui.ColorEdit3("Glow color##vanity-glow-color", ref _vanityGlowColour, ImGuiColorEditFlags.NoInputs);
+                        }
                     }
                 }
-                _ = _apiController.UserSetVanityId(new UserVanityIdDto(vanityId) { HexString = hexString, GlowHexString = glowHexString });
-                _showVanityIdModal = false;
-            }
+                if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, "Save"))
+                {
+                    var trimmed = _vanityIdInput.Trim();
+                    var vanityId = string.IsNullOrEmpty(trimmed) ? null : trimmed;
+                    string? hexString = null;
+                    string? glowHexString = null;
+                    if (canUseVanityColours)
+                    {
+                        if (_useVanityColour)
+                        {
+                            hexString = Colour.Vector3ToHex(_vanityColour);
+                            glowHexString = _useVanityGlowColour ? Colour.Vector3ToHex(_vanityGlowColour) : string.Empty;
+                        }
+                        else
+                        {
+                            hexString = string.Empty;
+                            glowHexString = string.Empty;
+                        }
+                    }
+                    _vanitySaveFailed = false;
+                    var operation = _apiController.UserSetVanityId(new UserVanityIdDto(vanityId) { HexString = hexString, GlowHexString = glowHexString });
+                    _ = _vanitySaveOperation.Run(() => operation);
+                }
 
-            ImGui.SameLine();
-            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, "Cancel"))
-            {
-                _showVanityIdModal = false;
+                ImGui.SameLine();
+                if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Times, "Cancel"))
+                {
+                    _showVanityIdModal = false;
+                }
             }
+            if (_vanitySaveOperation.IsRunning) ImGui.TextUnformatted("Saving vanity settings...");
+            else if (_vanitySaveFailed) CharaDataHubCard.Error("Could not save vanity settings. Check the ID and connection, then retry.");
             ElezenImgui.SetScaledWindowSize(360);
             ImGui.EndPopup();
         }
+    }
+
+    private void ConsumeVanitySave()
+    {
+        if (!_vanitySaveOperation.IsCompleted) return;
+        var accepted = !_vanitySaveOperation.Faulted && _vanitySaveOperation.Result;
+        _vanitySaveOperation.Reset();
+        _vanitySaveFailed = !accepted;
+        if (accepted) _showVanityIdModal = false;
     }
 
     private void RefreshPatreonStatus()
@@ -204,7 +219,6 @@ public partial class CompactUi
 
                 if (loginResult.Success)
                 {
-                    await RefreshConnectionAfterPatreonLogin().ConfigureAwait(false);
                     _patreonStatus = await _registerService.GetPatreonStatus(CancellationToken.None).ConfigureAwait(false);
                 }
             }
@@ -225,26 +239,6 @@ public partial class CompactUi
                 _patreonLoginInProgress = false;
             }
         });
-    }
-
-    private async Task RefreshConnectionAfterPatreonLogin()
-    {
-        try
-        {
-            await _apiController.GetConnectionDto(publishConnected: false).ConfigureAwait(false);
-        }
-        catch (HttpRequestException ex)
-        {
-            LogPatreonConnectionRefreshFailed(_logger, ex);
-        }
-        catch (InvalidOperationException ex)
-        {
-            LogPatreonConnectionRefreshFailed(_logger, ex);
-        }
-        catch (TaskCanceledException ex)
-        {
-            LogPatreonConnectionRefreshFailed(_logger, ex);
-        }
     }
 
     private void SetPatreonLoginFailed(Exception ex)

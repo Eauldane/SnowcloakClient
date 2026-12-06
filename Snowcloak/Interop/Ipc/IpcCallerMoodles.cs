@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.ClientState.Objects.SubKinds;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
 using ElezenTools.Services;
@@ -88,7 +88,7 @@ public sealed class IpcCallerMoodles : IMoodlesIpc
         catch (Exception e)
         {
             _logger.LogWarning(e, "Could not Get Moodles Status");
-            return null;
+            throw;
         }
     }
 

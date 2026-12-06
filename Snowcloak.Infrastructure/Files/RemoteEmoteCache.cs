@@ -155,7 +155,7 @@ public sealed partial class RemoteEmoteCache(string directory, Action<Exception>
             && bytes.AsSpan(12, 4).SequenceEqual("IHDR"u8);
 
     private static bool IsLoadFailure(Exception ex)
-        => ex is HttpRequestException or IOException or UnauthorizedAccessException or OperationCanceledException
+        => ex is HttpRequestException or InvalidDataException or IOException or UnauthorizedAccessException or OperationCanceledException
             or ArgumentException or ObjectDisposedException or RegexMatchTimeoutException;
 
     public void Dispose()

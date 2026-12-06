@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Snowcloak.API.Protocol;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.SubKinds;
@@ -244,19 +245,16 @@ public sealed class ObjectTableCache
     public unsafe IntPtr GetPet(IntPtr? playerPointer = null)
     {
         Service.EnsureOnFramework();
-        if (_classJobIdsIgnoredForPets.Contains(_classJobId))
-        {
-            return IntPtr.Zero;
-        }
-
         var mgr = CharacterManager.Instance();
         playerPointer ??= GetPlayerPointer();
         if (playerPointer == IntPtr.Zero || (IntPtr)mgr == IntPtr.Zero)
         {
             return IntPtr.Zero;
         }
-
-        return (IntPtr)mgr->LookupPetByOwnerObject((BattleChara*)playerPointer);
+        var owner = (BattleChara*)playerPointer.Value;
+        if (_classJobIdsIgnoredForPets.Contains(owner->Character.ClassJob))
+            return IntPtr.Zero;
+        return (IntPtr)mgr->LookupPetByOwnerObject(owner);
     }
 
     public async Task<IntPtr> GetPetAsync(IntPtr? playerPointer = null)
@@ -472,38 +470,26 @@ public sealed class ObjectTableCache
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(handler);
 
+        var token = ct ?? CancellationToken.None;
+        token.ThrowIfCancellationRequested();
         if (Service.ClientState is { IsLoggedIn: false })
-        {
-            return;
-        }
+            throw new InvalidOperationException("The game session ended during redraw.");
 
-        const int tick = 250;
-        var curWaitTime = 0;
-        try
+        var started = Stopwatch.GetTimestamp();
+        await Task.Delay(250, token).ConfigureAwait(false);
+        while (await handler.IsBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false))
         {
-            logger.LogTrace("[{redrawId}] Starting wait for {handler} to draw", redrawId, handler);
-            await Task.Delay(tick).ConfigureAwait(true);
-            curWaitTime += tick;
-
-            while ((!ct?.IsCancellationRequested ?? true)
-                   && curWaitTime < timeOut
-                   && await handler.IsBeingDrawnRunOnFrameworkAsync().ConfigureAwait(false))
-            {
-                logger.LogTrace("[{redrawId}] Waiting for {handler} to finish drawing", redrawId, handler);
-                curWaitTime += tick;
-                await Task.Delay(tick).ConfigureAwait(true);
-            }
-
-            logger.LogTrace("[{redrawId}] Finished drawing after {curWaitTime}ms", redrawId, curWaitTime);
+            token.ThrowIfCancellationRequested();
+            if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= timeOut)
+                throw new TimeoutException("The actor did not finish drawing.");
+            await Task.Delay(250, token).ConfigureAwait(false);
         }
-        catch (NullReferenceException ex)
+        token.ThrowIfCancellationRequested();
+        await Service.RunOnFrameworkAsync(() =>
         {
-            logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
-        }
-        catch (AccessViolationException ex)
-        {
-            logger.LogWarning(ex, "Error accessing {handler}, object does not exist anymore?", handler);
-        }
+            if (handler.Address == nint.Zero) throw new InvalidOperationException("The actor disappeared during redraw.");
+        }).ConfigureAwait(false);
+        logger.LogTrace("[{redrawId}] Finished drawing after {elapsed}ms", redrawId, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     }
 
     public PlayerCharacterData FindPlayerByNameHash(string ident)

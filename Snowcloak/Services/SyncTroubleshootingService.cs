@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
@@ -18,7 +17,7 @@ using Snowcloak.WebAPI.Files.Models;
 
 namespace Snowcloak.Services;
 
-public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBase, IHostedService
+public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBase
 {
     private readonly SnowcloakConfigService _configService;
     private readonly DalamudUtilService _dalamudUtilService;
@@ -42,17 +41,6 @@ public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBas
         _blockListStore = blockListStore;
         _publicIpcProvider = publicIpcProvider;
 
-    }
-
-    public Task StartAsync(CancellationToken cancellationToken)
-    {
-        return Task.CompletedTask;
-    }
-
-    public Task StopAsync(CancellationToken cancellationToken)
-    {
-        UnsubscribeAll();
-        return Task.CompletedTask;
     }
 
     public SyncTroubleshootingReport BuildReport(Pair pair)
@@ -88,10 +76,9 @@ public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBas
                             && !entry.Value.OwnGroupUserPermissions.IsPaused()
                             && entry.Value.OtherGroupUserPermissions.IsPaused())
             .ToList();
-        var activeDirectRoute = isMutualDirectPair && !isDirectPausedByYou && !isDirectPausedByThem;
         var directRouteHiddenByRemotePause = isMutualDirectPair && !isDirectPausedByYou && isDirectPausedByThem;
-        var showAsOfflineForRemotePause = !activeDirectRoute
-            && activeGroupRoutes.Count == 0
+        var temporaryVisualRoute = pair.HasTemporaryPlayerVisualGrant;
+        var showAsOfflineForRemotePause = pair.IsPaused && !isDirectPausedByYou
             && (directRouteHiddenByRemotePause || groupRoutesHiddenByRemotePause.Count > 0);
         var onlineForReport = pair.IsOnline && !showAsOfflineForRemotePause;
         var visibleForReport = pair.IsVisible && !showAsOfflineForRemotePause;
@@ -122,8 +109,10 @@ public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBas
             "Presence: online={0}, visible={1}, player={2}",
             YesNo(onlineForReport), YesNo(visibleForReport), visibleForReport ? pair.PlayerName ?? "-" : "-"));
         localState.Add(string.Format(CultureInfo.InvariantCulture,
-            "Routing: direct-pair={0}, mutual-direct={1}, shared-syncshells={2}, active-syncshell-routes={3}",
-            YesNo(hasDirectPair), YesNo(isMutualDirectPair), groupEntries.Count, activeGroupRoutes.Count));
+            "Routing: direct-pair={0}, mutual-direct={1}, shared-syncshells={2}, locally-enabled-syncshell-routes={3}",
+            YesNo(hasDirectPair), YesNo(isMutualDirectPair), groupEntries.Count,
+            groupEntries.Count(entry => !entry.Key.GroupUserPermissions.IsPaused() && !entry.Value.OwnGroupUserPermissions.IsPaused())));
+        localState.Add("Temporary visual grant: " + YesNo(temporaryVisualRoute));
         localState.Add(string.Format(CultureInfo.InvariantCulture,
             "Local flags: blacklisted={0}, whitelisted={1}, application-blocked={2}, download-blocked={3}, auto-paused={4}",
             YesNo(isBlacklisted), YesNo(isWhitelisted), YesNo(pair.IsApplicationBlocked), YesNo(pair.IsDownloadBlocked), YesNo(pair.IsAutoPaused)));
@@ -261,23 +250,23 @@ public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBas
                 "Acquire those files manually or ask them to share them outside Snowcloak."));
         }
 
-        if (hasDirectPair && !isMutualDirectPair && activeGroupRoutes.Count == 0)
+        if (!temporaryVisualRoute && hasDirectPair && !isMutualDirectPair && activeGroupRoutes.Count == 0)
         {
             findings.Add(new SyncTroubleshootingFinding(SyncTroubleshootingSeverity.Warning,
                 "They have not added you back and you have no active syncshell route.",
                 "Direct appearance sync will not start until they add you back or you share an active syncshell."));
         }
 
-        if (isMutualDirectPair && isDirectPausedByYou)
+        if (!temporaryVisualRoute && isMutualDirectPair && isDirectPausedByYou)
         {
             findings.Add(new SyncTroubleshootingFinding(SyncTroubleshootingSeverity.Warning,
                 "Your direct pair with this user is paused.",
                 "Resume the direct pair from their pair actions menu."));
         }
 
-        if (!isMutualDirectPair && groupEntries.Count > 0 && activeGroupRoutes.Count == 0)
+        if (!temporaryVisualRoute && !isMutualDirectPair && groupEntries.Count > 0 && activeGroupRoutes.Count == 0)
         {
-            var hasLocalGroupPause = groupEntries.Any(entry => entry.Key.GroupUserPermissions.IsPaused()
+            var hasLocalGroupPause = groupEntries.All(entry => entry.Key.GroupUserPermissions.IsPaused()
                                                                || entry.Value.OwnGroupUserPermissions.IsPaused());
             findings.Add(hasLocalGroupPause
                 ? new SyncTroubleshootingFinding(SyncTroubleshootingSeverity.Warning,
@@ -415,8 +404,8 @@ public sealed class SyncTroubleshootingService : DisposableMediatorSubscriberBas
             "Honorific", _ipcManager.GetStatus(IpcManager.HonorificIpcName));
         AddOptionalPluginBlock(missing, !string.IsNullOrWhiteSpace(charaData.PetNamesData),
             "PetNames", _ipcManager.GetStatus(IpcManager.PetNamesIpcName));
-        AddOptionalPluginBlock(missing, !string.IsNullOrWhiteSpace(charaData.MoodlesData),
-            "Moodles", _ipcManager.GetStatus(IpcManager.MoodlesIpcName));
+        AddOptionalPluginBlock(missing, charaData.StatusDisplaysData.Count > 0 || !string.IsNullOrWhiteSpace(charaData.MoodlesData),
+            "Status displays", _ipcManager.GetStatus(IpcManager.MoodlesIpcName));
         return missing;
     }
 

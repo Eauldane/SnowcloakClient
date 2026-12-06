@@ -21,12 +21,14 @@ using Snowcloak.WebAPI.Files;
 using System.Globalization;
 using System.Numerics;
 using System.Threading;
+using Snowcloak.Game.Scheduling;
 
 namespace Snowcloak.UI;
 
 public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStaticWindow
 {
     private readonly ApiController _apiController;
+    private readonly IFrameScheduler _frameScheduler;
     private readonly CharacterProfileBackupService _backupService;
     private readonly BbCodeRenderService _bbCodeRenderService;
     private readonly SnowcloakConfigService _configService;
@@ -44,13 +46,14 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
     private readonly TextureService _textureService;
     private readonly ImageTransferService _imageTransferService;
     private readonly AsyncOp<PublishedProfileResult> _publishOperation = new();
-    private readonly AsyncOp _deleteOperation = new();
+    private readonly AsyncOp<DeletedProfileResult> _deleteOperation = new();
     private int _pendingImageUploads;
     private int _headerUploadGeneration;
     private int _portraitUploadGeneration;
     private CharacterProfileDocumentDto? _pendingPublishedDocument;
     private string _pendingPublishedIdent = string.Empty;
     private long _pendingPublishedRevision;
+    private long _pendingPublishedEditEpoch;
     private IDalamudTextureWrap? _headerImageTexture;
     private IDalamudTextureWrap? _profileImageTexture;
     private string _headerTextureHash = string.Empty;
@@ -68,10 +71,11 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         ApiController apiController, SnowcloakConfigService configService, TextureService textureService, FileDialogManager fileDialogManager,
         SnowProfileManager snowProfileManager, ImageTransferService imageTransferService, CharacterProfileBackupService backupService,
         DalamudUtilService dalamudUtilService, UiFontService fontService, BbCodeRenderService bbCodeRenderService,
-        PerformanceCollectorService performanceCollectorService)
+        PerformanceCollectorService performanceCollectorService, IFrameScheduler frameScheduler)
         : base(logger, mediator, "Snowcloak RP Profile Editor###SnowcloakSyncEditProfileUI", performanceCollectorService)
     {
         _apiController = apiController;
+        _frameScheduler = frameScheduler;
         _configService = configService;
         _textureService = textureService;
         _imageTransferService = imageTransferService;
@@ -87,11 +91,15 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         SetScaledSizeConstraints(new Vector2(720f, 600f), new Vector2(2600f, 2000f));
         Size = new Vector2(1440f, 900f);
         SizeCondition = ImGuiCond.FirstUseEver;
-        Mediator.Subscribe<GposeStartMessage>(this, _ => { _wasOpen = IsOpen; IsOpen = false; });
+        Mediator.Subscribe<GposeStartMessage>(this, _ => { _wasOpen = IsOpen; _allowCloseReopen = false; IsOpen = false; });
         Mediator.Subscribe<GposeStartMessage>(this, _ => _webBuilder?.Hide());
         Mediator.Subscribe<GposeEndMessage>(this, _ => IsOpen = _wasOpen);
         Mediator.Subscribe<DisconnectedMessage>(this, _ =>
         {
+            _allowCloseReopen = false;
+            CancelFListFetch();
+            _fListProfile = null;
+            _pendingFListOpen = false;
             InvalidatePendingImageSelections();
             _webBuilder?.Hide();
             _wasOpen = false;
@@ -122,6 +130,7 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         ConsumeOperations();
         ConsumeBuilderOperations();
         ApplyPendingRpStatusUpdate();
+        CancelCloseIfReopened();
 
         var profile = _snowProfileManager.GetOwnProfile(ProfileVisibility.Private);
         if (string.IsNullOrWhiteSpace(profile.Ident))
@@ -137,9 +146,10 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         }
 
         ApplyPendingPublishedDocument();
+        ConsumeFListImport();
         EnsureImageTextures();
         DrainWebCommands();
-        DrawEditorWorkspace();
+        using (ImRaii.Disabled(IsBusy || _webFlushRequest != null)) DrawEditorWorkspace();
 
         TryAutosaveDraft();
     }
@@ -269,11 +279,10 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         }
     }
 
-    private void DrawSaveControls(bool compact = false)
+    private void DrawSaveControls()
     {
         if (ImGui.Button("Review visibility"))
         { _showProfileSettings = true; _editorSection = EditorSection.Review; _webBuilder?.Hide(); }
-        if (!compact) CharacterProfileUiShared.DrawSectionTitle("Publish");
         if (!string.IsNullOrWhiteSpace(_status))
         {
             ImGui.TextColored(_statusIsError ? ImGuiColors.DalamudRed : ImGuiColors.HealerGreen, _status);
@@ -284,7 +293,7 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
             ImGui.TextColored(ImGuiColors.DalamudYellow, "This draft has unpublished changes.");
         }
 
-        var busy = IsBusy;
+        var busy = IsBusy || _webFlushRequest != null;
         var publishLabel = _publishOperation.IsRunning
             ? "Publishing..."
             : HasPendingImageUploads
@@ -296,16 +305,12 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
             PublishDraft();
         }
 
-        ImGui.SameLine();
-        if (!compact && ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Delete published profile"))
-        {
-            DeletePublishedProfile();
-        }
         ImGui.EndDisabled();
     }
 
     private void LoadDraft(SnowProfileData profile)
     {
+        _pendingFListOpen = false;
         _webEditEpoch++;
         if (!string.IsNullOrEmpty(_session.LoadedIdent)
             && !string.Equals(_session.LoadedIdent, profile.Ident, StringComparison.Ordinal))
@@ -324,12 +329,17 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
     private void ApplyPendingRpStatusUpdate()
     {
         var update = Interlocked.Exchange(ref _pendingRpStatusUpdate, null);
-        if (update != null && string.Equals(update.Ident, _session.LoadedIdent, StringComparison.Ordinal))
+        if (update != null && update.Revision >= _session.LoadedRevision
+            && string.Equals(update.Ident, _session.LoadedIdent, StringComparison.Ordinal))
+        {
+            _webEditEpoch++;
             _session.ApplyExternalRpStatus(update.Revision, update.Status);
+        }
     }
 
     private void LoadDocument(CharacterProfileDocumentDto document, bool markDirty)
     {
+        _pendingFListOpen = false;
         _pendingProfilePresentation = null;
         _webFlushRequest = null;
         _webPublishRequested = false;
@@ -342,6 +352,7 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
 
     private void PublishDraft()
     {
+        if (_pendingFListOpen) { SetStatus("Wait for the profile import editor to open.", true); return; }
         if (_pendingProfilePresentation != null) { SetStatus("Wait for the profile presentation change to finish.", true); return; }
         if (!_useNativeEditor && !_showProfileSettings && _webBuilder is { Ready: true, Connected: true, Failure: null } && !_webPublishConfirmed)
         {
@@ -363,11 +374,12 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
         }
 
         var update = _session.ToUpdateDto();
+        var editEpoch = _webEditEpoch;
         SetStatus("Publishing...");
-        _ = Snowcloak.Core.Profiles.ProfileOperationTask.ObserveAsync(_publishOperation.Run(() => PublishDraftAsync(update)));
+        _ = Snowcloak.Core.Profiles.ProfileOperationTask.ObserveAsync(_publishOperation.Run(() => PublishDraftAsync(update, editEpoch)));
     }
 
-    private async Task<PublishedProfileResult> PublishDraftAsync(CharacterProfileUpdateDto update)
+    private async Task<PublishedProfileResult> PublishDraftAsync(CharacterProfileUpdateDto update, long editEpoch)
     {
         var document = update.Document;
         try
@@ -379,7 +391,7 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
                 : document.CharacterName;
             var imagesOptimised = ImagesDiffer(document.ProfilePictureHash, saved.Document.ProfilePictureHash)
                 || ImagesDiffer(document.HeaderImageHash, saved.Document.HeaderImageHash);
-            return new PublishedProfileResult(saved, label, imagesOptimised);
+            return new PublishedProfileResult(saved, label, imagesOptimised, editEpoch);
         }
         catch (Exception ex)
         {
@@ -390,14 +402,17 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
 
     private void DeletePublishedProfile()
     {
-        _ = Snowcloak.Core.Profiles.ProfileOperationTask.ObserveAsync(_deleteOperation.Run(DeletePublishedProfileAsync));
+        var ident = _session.LoadedIdent;
+        var editEpoch = _webEditEpoch;
+        _ = Snowcloak.Core.Profiles.ProfileOperationTask.ObserveAsync(_deleteOperation.Run(() => DeletePublishedProfileAsync(ident, editEpoch)));
     }
 
-    private async Task DeletePublishedProfileAsync()
+    private async Task<DeletedProfileResult> DeletePublishedProfileAsync(string ident, long editEpoch)
     {
         try
         {
             await _apiController.CharacterProfileDelete().ConfigureAwait(false);
+            return new(ident, editEpoch);
         }
         catch (Exception ex)
         {
@@ -430,11 +445,15 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
 
         var result = _publishOperation.Result;
         _backupService.Save(result.Saved.Ident, result.CharacterLabel, result.Saved.Document);
-        _backupService.ClearDraft(result.Saved.Ident);
         Mediator.Publish(new ClearCharacterProfileDataMessage(result.Saved.Ident));
-        _pendingPublishedIdent = result.Saved.Ident;
-        _pendingPublishedRevision = result.Saved.Revision;
-        _pendingPublishedDocument = result.Saved.Document;
+        if (_session.LoadedIdent == result.Saved.Ident && _webEditEpoch == result.EditEpoch)
+        {
+            _backupService.ClearDraft(result.Saved.Ident);
+            _pendingPublishedIdent = result.Saved.Ident;
+            _pendingPublishedRevision = result.Saved.Revision;
+            _pendingPublishedDocument = result.Saved.Document;
+            _pendingPublishedEditEpoch = result.EditEpoch;
+        }
         SetStatus(result.ImagesOptimised
             ? $"Published profile revision {result.Saved.Revision}. The server optimised one or more images and the editor refreshed to the stored version."
             : $"Published profile revision {result.Saved.Revision}.");
@@ -450,9 +469,13 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
             return;
         }
 
-        Mediator.Publish(new ClearCharacterProfileDataMessage(_session.LoadedIdent));
-        _backupService.ClearDraft(_session.LoadedIdent);
-        _session.Load(_session.LoadedIdent, 0, new CharacterProfileDocumentDto());
+        var result = _deleteOperation.Result;
+        Mediator.Publish(new ClearCharacterProfileDataMessage(result.Ident));
+        if (_session.LoadedIdent == result.Ident && _webEditEpoch == result.EditEpoch)
+        {
+            _backupService.ClearDraft(result.Ident);
+            _session.Load(result.Ident, 0, new CharacterProfileDocumentDto());
+        }
         SetStatus("Deleted the published profile.");
         _deleteOperation.Reset();
     }
@@ -528,12 +551,12 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
             if (kind == ProfileImageKind.Header)
             {
                 _session.HeaderImageHash = reply.Hash;
-                SetStatus($"Header image added to the draft. Image storage: {FormatImageQuota(reply.CharacterUsageBytes, reply.CharacterQuotaBytes)}.");
+                SetStatus($"Header image added to the draft. Image storage: {ImageQuotaFormatter.Format(reply.CharacterUsageBytes, reply.CharacterQuotaBytes)}.");
             }
             else
             {
                 _session.ProfileImageHash = reply.Hash;
-                SetStatus($"Portrait added to the draft. Image storage: {FormatImageQuota(reply.CharacterUsageBytes, reply.CharacterQuotaBytes)}.");
+                SetStatus($"Portrait added to the draft. Image storage: {ImageQuotaFormatter.Format(reply.CharacterUsageBytes, reply.CharacterQuotaBytes)}.");
             }
 
             MarkDirty();
@@ -603,7 +626,8 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
             return;
         }
 
-        _session.Load(_pendingPublishedIdent, _pendingPublishedRevision, _pendingPublishedDocument);
+        if (_session.LoadedIdent == _pendingPublishedIdent && _webEditEpoch == _pendingPublishedEditEpoch)
+            _session.Load(_pendingPublishedIdent, _pendingPublishedRevision, _pendingPublishedDocument);
         _pendingPublishedDocument = null;
         _pendingPublishedIdent = string.Empty;
         _pendingPublishedRevision = 0;
@@ -704,15 +728,12 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
     private static string FormatMebibytes(long bytes)
         => (bytes / 1024d / 1024d).ToString("0.#", CultureInfo.InvariantCulture);
 
-    private static string FormatImageQuota(long usageBytes, long quotaBytes)
-        => quotaBytes > 0
-            ? $"{FormatMebibytes(usageBytes)} of {FormatMebibytes(quotaBytes)} MiB"
-            : $"{FormatMebibytes(usageBytes)} MiB used";
-
     protected override void Dispose(bool disposing)
     {
+        CancelFListFetch();
         _webPublishRequested = false;
         SaveCurrentDraftImmediately();
+        _webCloseTick?.Dispose();
         _webBuilder?.Dispose();
         _headerImageTexture?.Dispose();
         _profileImageTexture?.Dispose();
@@ -722,5 +743,8 @@ public sealed partial class EditProfileUi : WindowMediatorSubscriberBase, IStati
     private readonly record struct PublishedProfileResult(
         CharacterProfileDto Saved,
         string CharacterLabel,
-        bool ImagesOptimised);
+        bool ImagesOptimised,
+        long EditEpoch);
+
+    private readonly record struct DeletedProfileResult(string Ident, long EditEpoch);
 }

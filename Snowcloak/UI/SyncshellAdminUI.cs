@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.ImGuiFileDialog;
@@ -48,6 +48,10 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
     private string _auditSearch = string.Empty;
     private int _auditSkip;
     private int _auditTotalCount;
+    private GroupAuditQueryDto? _auditDisplayedQuery;
+    private GroupAuditQueryDto? _auditPendingQuery;
+    private GroupAuditQueryDto? _auditRetryQuery;
+    private string? _auditLoadError;
     private int _multiInvites;
     private bool _auditRequested;
     private string _aliasChangeMessage = string.Empty;
@@ -239,7 +243,7 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
                     isInvitesDisabled ? "Unlock Syncshell" : "Lock Syncshell"))
             {
                 perm.SetDisableInvites(!isInvitesDisabled);
-                RunGroupPermissionChange(perm);
+                RunGroupPermissionChange(perm, GroupPermissions.DisableInvites);
             }
         }
         DrawOperationStatus(_groupPermissionOperation, "Saving...");
@@ -295,7 +299,7 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
                     isDisableSounds ? "Enable sound sync" : "Disable sound sync"))
             {
                 perm.SetDisableSounds(!perm.IsDisableSounds());
-                RunGroupPermissionChange(perm);
+                RunGroupPermissionChange(perm, GroupPermissions.DisableSounds);
             }
         }
         DrawOperationStatus(_groupPermissionOperation, "Saving...");
@@ -310,7 +314,7 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
                     isDisableAnimations ? "Enable animation sync" : "Disable animation sync"))
             {
                 perm.SetDisableAnimations(!perm.IsDisableAnimations());
-                RunGroupPermissionChange(perm);
+                RunGroupPermissionChange(perm, GroupPermissions.DisableAnimations);
             }
         }
         DrawOperationStatus(_groupPermissionOperation, "Saving...");
@@ -325,7 +329,7 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
                     isDisableVfx ? "Enable VFX sync" : "Disable VFX sync"))
             {
                 perm.SetDisableVFX(!perm.IsDisableVFX());
-                RunGroupPermissionChange(perm);
+                RunGroupPermissionChange(perm, GroupPermissions.DisableVFX);
             }
         }
         DrawOperationStatus(_groupPermissionOperation, "Saving...");
@@ -674,28 +678,29 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
 
     private void ConsumeAuditLogTask()
     {
-        if (!_auditLogOperation.IsCompleted)
+        if (!_auditLogOperation.IsCompleted) return;
+        if (!_auditLogOperation.Faulted && _auditLogOperation.Result is { } result)
         {
-            return;
-        }
-
-        if (!_auditLogOperation.Faulted)
-        {
-            var result = _auditLogOperation.Result;
-            _auditEntries = result?.Entries ?? [];
-            _auditTotalCount = result?.TotalCount ?? 0;
+            _auditEntries = result.Entries;
+            _auditTotalCount = result.TotalCount;
+            _auditDisplayedQuery = _auditPendingQuery;
+            _auditSkip = _auditDisplayedQuery!.Skip;
+            _auditRetryQuery = null;
+            _auditLoadError = null;
         }
         else
         {
             LogSyncshellAuditLoadFailed(_logger, GroupFullInfo.GID, _auditLogOperation.Error);
+            _auditRetryQuery = _auditPendingQuery;
+            _auditLoadError = "Could not load audit history.";
         }
-
+        _auditPendingQuery = null;
         _auditLogOperation.Reset();
     }
 
-    private void RunGroupPermissionChange(GroupPermissions permissions)
+    private void RunGroupPermissionChange(GroupPermissions permissions, GroupPermissions changedFields)
     {
-        _ = _groupPermissionOperation.Run(() => _apiController.GroupChangeGroupPermissionState(new(GroupFullInfo.Group, permissions)));
+        _ = _groupPermissionOperation.Run(() => _apiController.GroupChangeGroupPermissionState(new(GroupFullInfo.Group, permissions, changedFields)));
     }
 
     private static void DrawOperationStatus(AsyncOp op, string runningText)
@@ -719,9 +724,10 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
             RequestAuditLogPage(0);
         }
 
+        using (ImRaii.Disabled(_auditPendingQuery != null))
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Retweet, "Refresh Audit Log"))
         {
-            RequestAuditLogPage(_auditSkip);
+            RequestAuditLogPage(_auditSkip, useDisplayedFilters: true);
         }
 
         ImGui.SameLine();
@@ -735,75 +741,83 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
 
         ImGuiHelpers.ScaledDummy(2f);
 
-        ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
-        if (ImGui.BeginCombo("Action Filter", _auditActionFilter.HasValue ? FormatAuditAction(_auditActionFilter.Value) : "All Actions"))
+        using (ImRaii.Disabled(_auditPendingQuery != null))
         {
-            if (ImGui.Selectable("All Actions", !_auditActionFilter.HasValue))
+            ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
+            if (ImGui.BeginCombo("Action Filter", _auditActionFilter.HasValue ? FormatAuditAction(_auditActionFilter.Value) : "All Actions"))
+            {
+                if (ImGui.Selectable("All Actions", !_auditActionFilter.HasValue))
+                {
+                    _auditActionFilter = null;
+                }
+
+                foreach (var action in Enum.GetValues<GroupAuditAction>())
+                {
+                    var selected = _auditActionFilter == action;
+                    if (ImGui.Selectable(FormatAuditAction(action), selected))
+                    {
+                        _auditActionFilter = action;
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
+            ImGui.InputTextWithHint("##auditSearch", "Filter actor/target/details", ref _auditSearch, 100);
+            ImGui.SameLine();
+            if (ImGui.Button("Apply Filters"))
+            {
+                RequestAuditLogPage(0);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Reset"))
             {
                 _auditActionFilter = null;
+                _auditSearch = string.Empty;
+                RequestAuditLogPage(0);
             }
 
-            foreach (var action in Enum.GetValues<GroupAuditAction>())
-            {
-                var selected = _auditActionFilter == action;
-                if (ImGui.Selectable(FormatAuditAction(action), selected))
-                {
-                    _auditActionFilter = action;
-                }
-            }
+            ImGuiHelpers.ScaledDummy(2f);
 
-            ImGui.EndCombo();
         }
 
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(220 * ImGuiHelpers.GlobalScale);
-        ImGui.InputTextWithHint("##auditSearch", "Filter actor/target/details", ref _auditSearch, 100);
-        ImGui.SameLine();
-        if (ImGui.Button("Apply Filters"))
-        {
-            RequestAuditLogPage(0);
-        }
-
-        ImGui.SameLine();
-        if (ImGui.Button("Reset"))
-        {
-            _auditActionFilter = null;
-            _auditSearch = string.Empty;
-            RequestAuditLogPage(0);
-        }
-
-        ImGuiHelpers.ScaledDummy(2f);
-
-        using (ImRaii.Disabled(_auditSkip <= 0 || _auditLogOperation.IsRunning))
+        using (ImRaii.Disabled(_auditSkip <= 0 || _auditPendingQuery != null))
         {
             if (ImGui.Button("Previous"))
             {
-                RequestAuditLogPage(Math.Max(0, _auditSkip - AuditPageSize));
+                RequestAuditLogPage(Math.Max(0, _auditSkip - AuditPageSize), useDisplayedFilters: true);
             }
         }
 
         ImGui.SameLine();
-        using (ImRaii.Disabled(_auditSkip + AuditPageSize >= _auditTotalCount || _auditLogOperation.IsRunning))
+        using (ImRaii.Disabled(_auditSkip + AuditPageSize >= _auditTotalCount || _auditPendingQuery != null))
         {
             if (ImGui.Button("Next"))
             {
-                RequestAuditLogPage(_auditSkip + AuditPageSize);
+                RequestAuditLogPage(_auditSkip + AuditPageSize, useDisplayedFilters: true);
             }
         }
 
         ImGui.SameLine();
-        var pageStart = _auditTotalCount == 0 ? 0 : _auditSkip + 1;
-        var pageEnd = Math.Min(_auditSkip + _auditEntries.Count, _auditTotalCount);
+        var pageStart = _auditEntries.Count == 0 ? 0 : _auditSkip + 1;
+        var pageEnd = _auditEntries.Count == 0 ? 0 : Math.Min(_auditSkip + _auditEntries.Count, _auditTotalCount);
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted($"Showing {pageStart}-{pageEnd} of {_auditTotalCount}");
+        ImGui.TextUnformatted(_auditDisplayedQuery == null ? "No audit page loaded." : $"Showing {pageStart}-{pageEnd} of {_auditTotalCount}");
+        if (_auditDisplayedQuery is { } displayed)
+            ImGui.TextUnformatted("Filter: " + (displayed.Action.HasValue ? FormatAuditAction(displayed.Action.Value) : "All Actions")
+                + (string.IsNullOrEmpty(displayed.Search) ? string.Empty : " · " + displayed.Search));
 
-        if (_auditLogOperation.IsRunning)
+        if (_auditPendingQuery != null)
         {
             ElezenImgui.ColouredWrappedText("Loading audit history...", ImGuiColors.DalamudYellow);
         }
-        else if (_auditLogOperation.Faulted)
+        else if (_auditLoadError != null)
         {
-            ElezenImgui.ColouredWrappedText(_auditLogOperation.Error ?? "Failed to load audit history.", ImGuiColors.DalamudRed);
+            ElezenImgui.ColouredWrappedText(_auditLoadError, ImGuiColors.DalamudRed);
+            if (_auditRetryQuery != null && ImGui.Button("Retry")) RequestAuditLogPage(_auditRetryQuery);
         }
 
         using var table = ImRaii.Table("auditHistoryTable_" + GroupFullInfo.GID, 5, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY);
@@ -819,7 +833,7 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
         ImGui.TableSetupColumn("Details", ImGuiTableColumnFlags.WidthStretch);
         ImGui.TableHeadersRow();
 
-        if (_auditEntries.Count == 0 && !_auditLogOperation.IsRunning)
+        if (_auditEntries.Count == 0 && _auditPendingQuery == null && _auditDisplayedQuery != null)
         {
             ImGui.TableNextColumn();
             ElezenImgui.ColouredWrappedText("No audit entries found for the current filters.", ImGuiColors.DalamudYellow);
@@ -894,15 +908,24 @@ public partial class SyncshellAdminUI : WindowMediatorSubscriberBase
         };
     }
 
-    private void RequestAuditLogPage(int skip)
+    private void RequestAuditLogPage(int skip, bool useDisplayedFilters = false)
     {
-        _auditRequested = true;
-        _auditSkip = Math.Max(0, skip);
-        _ = _auditLogOperation.Run(() => _apiController.GroupGetAuditLog(new GroupAuditQueryDto(GroupFullInfo.Group, _auditSkip, AuditPageSize)
+        var displayed = useDisplayedFilters ? _auditDisplayedQuery : null;
+        RequestAuditLogPage(new GroupAuditQueryDto(GroupFullInfo.Group, Math.Max(0, skip), AuditPageSize)
         {
-            Action = _auditActionFilter,
-            Search = string.IsNullOrWhiteSpace(_auditSearch) ? null : _auditSearch.Trim()
-        }));
+            Action = displayed?.Action ?? (useDisplayedFilters ? null : _auditActionFilter),
+            Search = useDisplayedFilters ? displayed?.Search : string.IsNullOrWhiteSpace(_auditSearch) ? null : _auditSearch.Trim()
+        });
+    }
+
+    private void RequestAuditLogPage(GroupAuditQueryDto query)
+    {
+        if (_auditPendingQuery != null) return;
+        _auditRequested = true;
+        _auditPendingQuery = query;
+        _auditLoadError = null;
+        var operation = _apiController.GroupGetAuditLog(query);
+        _ = _auditLogOperation.Run(() => operation);
     }
 
     private void OpenMemberLabelEditor(GroupPairFullInfoDto memberInfo)

@@ -17,6 +17,10 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
     private readonly Dictionary<ReminderKey, long> _sent = [];
     private Task? _runTask;
     private DateTimeOffset _lastRefresh;
+    private RoleplayReminderSnapshot _data = new([], null, new());
+    private HashSet<Guid> _lastEventReminders = [];
+    private bool _lastAvailabilityReminder, _lastHookReminder;
+    private int _roleplayRevision, _lastRoleplayRevision;
 
     public RoleplayReminderService(ILogger<RoleplayReminderService> logger, RoleplayClientService roleplay,
         SnowcloakConfigService config, IChatGui chat)
@@ -25,6 +29,7 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
         _roleplay = roleplay;
         _config = config;
         _chat = chat;
+        _roleplay.Changed += OnRoleplayChanged;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -46,7 +51,13 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
         }
     }
 
-    public void Dispose() => _cancellation.Dispose();
+    private void OnRoleplayChanged() => Interlocked.Increment(ref _roleplayRevision);
+
+    public void Dispose()
+    {
+        _roleplay.Changed -= OnRoleplayChanged;
+        _cancellation.Dispose();
+    }
 
     private async Task RunAsync()
     {
@@ -54,12 +65,29 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
         {
             try
             {
-                if (DateTimeOffset.UtcNow - _lastRefresh >= TimeSpan.FromMinutes(10))
+                var config = _config.Current;
+                var eventIds = config.RpEventReminders.ToHashSet();
+                if (eventIds.Count == 0 && !config.RemindAvailabilityExpiry && !config.RemindHookExpiry)
                 {
-                    await _roleplay.RefreshAsync().ConfigureAwait(false);
-                    _lastRefresh = DateTimeOffset.UtcNow;
+                    _lastRefresh = default;
+                    _data = new([], null, new());
                 }
-                CheckReminders();
+                else
+                {
+                    var revision = Volatile.Read(ref _roleplayRevision);
+                    if (DateTimeOffset.UtcNow - _lastRefresh >= TimeSpan.FromMinutes(10)
+                        || revision != _lastRoleplayRevision || !_lastEventReminders.SetEquals(eventIds) || _lastAvailabilityReminder != config.RemindAvailabilityExpiry
+                        || _lastHookReminder != config.RemindHookExpiry)
+                    {
+                        _data = await _roleplay.FetchRemindersAsync(eventIds.Count > 0, config.RemindAvailabilityExpiry, config.RemindHookExpiry).ConfigureAwait(false);
+                        _lastRefresh = DateTimeOffset.UtcNow;
+                        _lastRoleplayRevision = revision;
+                        _lastEventReminders = eventIds;
+                        _lastAvailabilityReminder = config.RemindAvailabilityExpiry;
+                        _lastHookReminder = config.RemindHookExpiry;
+                    }
+                    if (_lastRoleplayRevision == Volatile.Read(ref _roleplayRevision)) CheckReminders();
+                }
                 await Task.Delay(PollInterval, _cancellation.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_cancellation.IsCancellationRequested) { break; }
@@ -76,7 +104,7 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
         var now = DateTimeOffset.UtcNow;
         var window = TimeSpan.FromMinutes(Math.Clamp(_config.Current.RpReminderWindowMinutes, 5, 1440));
         var reminders = _config.Current.RpEventReminders;
-        foreach (var entry in _roleplay.JoinedEvents.Concat(_roleplay.PublicEvents.Entries)
+        foreach (var entry in _data.Events
                      .GroupBy(item => item.Event.Id)
                      .Select(group => group.First()))
         {
@@ -87,7 +115,7 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
                 $"Event reminder: {item.Title} starts at {startsAt.ToLocalTime():g}.");
         }
 
-        var availability = _roleplay.OwnAvailability;
+        var availability = _data.Availability;
         if (_config.Current.RemindAvailabilityExpiry && availability is { Paused: false })
         {
             TrySendReminder(new ReminderKey(ReminderKind.Availability, "own"), availability.ExpiresAtUtc, now, window,
@@ -96,7 +124,7 @@ public sealed class RoleplayReminderService : IHostedService, IDisposable
 
         if (_config.Current.RemindHookExpiry)
         {
-            foreach (var hook in _roleplay.CurrentHooks.Hooks)
+            foreach (var hook in _data.Hooks.Hooks)
             {
                 TrySendReminder(new ReminderKey(ReminderKind.Hook, hook.HookId), hook.ExpiresAtUtc, now, window,
                     $"Your RP hook '{hook.Title}' expires in {FormatRemaining(hook.ExpiresAtUtc - now)}.");

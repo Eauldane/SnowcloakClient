@@ -4,131 +4,137 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using ElezenTools.UI;
-using Snowcloak.Core.Scheduling;
-using Snowcloak.Game.Scheduling;
+using Snowcloak.API.CommonSync;
 using Snowcloak.Interop.Ipc;
 using System.Numerics;
 
 namespace Snowcloak.UI.Components;
 
-public sealed class PluginAvailabilityPanel : IDisposable
+public sealed class PluginAvailabilityPanel
 {
+    private readonly record struct ProviderSetting(string Label, string Domain, string Legacy, Func<CommonSyncDomains, bool> IsAvailable);
+
+    private static readonly ProviderSetting Appearance = new("Appearance", "appearance", "Glamourer", static domains => domains.AppearanceAvailable);
+    private static readonly ProviderSetting Resource = new("Resource", "resources", "Penumbra", static domains => domains.ResourceAvailable);
+    private static readonly ProviderSetting[] RequiredProviders = [Appearance, Resource];
+    private static readonly ProviderSetting[] OptionalProviders =
+    [
+        new("Morphs", "morphs", "Customize+", static domains => domains.OptionalAvailable(SyncDomain.Morphs)),
+        new("Title", "title", "Honorific", static domains => domains.OptionalAvailable(SyncDomain.Title)),
+        new("Pet", "pet", "PetNicknames", static domains => domains.OptionalAvailable(SyncDomain.Pet)),
+        new("Positionals", "positionals", "SimpleHeels", static domains => domains.OptionalAvailable(SyncDomain.Positionals)),
+        new("Status displays", "status-displays", "Moodles", static domains => domains.OptionalAvailable(SyncDomain.StatusDisplays)),
+        new("Gpose", "gpose", "Brio", static domains => domains.GposeTogetherAvailable),
+    ];
+
     private readonly UiFontService _fontService;
     private readonly IpcManager _ipcManager;
-    private readonly IFrameTickHandle _tick;
-    private bool _brioExists;
-    private bool _customizePlusExists;
-    private bool _glamourerExists;
-    private bool _heelsExists;
-    private bool _honorificExists;
-    private bool _moodlesExists;
-    private bool _penumbraExists;
-    private bool _petNamesExists;
 
-    public PluginAvailabilityPanel(IpcManager ipcManager, UiFontService fontService, IFrameScheduler frameScheduler)
+    public PluginAvailabilityPanel(IpcManager ipcManager, UiFontService fontService)
     {
         ArgumentNullException.ThrowIfNull(ipcManager);
         ArgumentNullException.ThrowIfNull(fontService);
-        ArgumentNullException.ThrowIfNull(frameScheduler);
 
         _ipcManager = ipcManager;
         _fontService = fontService;
-        _tick = frameScheduler.Register("PluginAvailabilityPanel", TickInterval.EveryMilliseconds(200), TickPriority.Normal,
-            RefreshIpcAvailability, FrameGates.Dead, FrameGates.Zoning, FrameGates.Cutscene);
     }
 
-    public bool Draw(bool intro = false)
+    public void DrawSettings()
     {
-        if (intro)
-            return DrawIntro();
+        DrawProviderGroup("Required", RequiredProviders);
+        DrawProviderGroup("Optional", OptionalProviders);
+        var domains = _ipcManager.Domains;
+        var enabled = domains.KtisisBrioInteropEnabled;
+        if (ImGui.Checkbox("EXPERIMENTAL: Enable Ktisis and Brio interop", ref enabled))
+            _ = domains.SetKtisisBrioInterop(enabled);
+        ElezenImgui.AttachTooltip("Brio is well-supported for GPose Together, and some Ktisis functionality is available using Snowcloak as an intermediary. However, please note that Ktisis does not expose the full suite of integrations needed to work properly - you may run into issues and incomplete poses on the Ktisis side as Brio users make changes to the scene.");
+    }
 
-        ImGui.TextUnformatted("Mandatory Plugins:");
-        ImGui.SameLine();
+    private void DrawProviderGroup(string label, ProviderSetting[] providers)
+    {
+        _fontService.SettingsHeading(label);
+        using var table = ImRaii.Table(label, 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoPadOuterX);
+        if (!table) return;
 
-        ImGui.TextUnformatted("Penumbra");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_penumbraExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"Penumbra is {(_penumbraExists ? "available and up to date." : "unavailable or not up to date.")}");
+        ImGui.TableSetupColumn("Domain", ImGuiTableColumnFlags.WidthStretch, 1f);
+        ImGui.TableSetupColumn("Provider", ImGuiTableColumnFlags.WidthStretch, 1.15f);
+        ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize("Unavailable").X + ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X);
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TextDisabled("Type");
+        ImGui.TableNextColumn();
+        ImGui.TextDisabled("Provider");
+        ImGui.TableNextColumn();
+        ImGui.TextDisabled("Status");
 
-        ImGui.TextUnformatted("Glamourer");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_glamourerExists, inline: false);
-        ElezenImgui.AttachTooltip($"Glamourer is {(_glamourerExists ? "available and up to date." : "unavailable or not up to date.")}");
-
-        ImGui.TextUnformatted("Optional Addons:");
-        ImGui.SameLine();
-
-        var alignPos = ImGui.GetCursorPosX();
-
-        ImGui.TextUnformatted("SimpleHeels");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_heelsExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"SimpleHeels is {(_heelsExists ? "available and up to date." : "unavailable or not up to date.")}");
-        ImGui.Spacing();
-
-        ImGui.SameLine();
-        ImGui.TextUnformatted("Customize+");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_customizePlusExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"Customize+ is {(_customizePlusExists ? "available and up to date." : "unavailable or not up to date.")}");
-        ImGui.Spacing();
-
-        ImGui.SameLine();
-        ImGui.TextUnformatted("Honorific");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_honorificExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"Honorific is {(_honorificExists ? "available and up to date." : "unavailable or not up to date.")}");
-        ImGui.Spacing();
-
-        ImGui.SameLine();
-        ImGui.TextUnformatted("PetNicknames");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_petNamesExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"PetNicknames is {(_petNamesExists ? "available and up to date." : "unavailable or not up to date.")}");
-        ImGui.Spacing();
-
-        ImGui.SetCursorPosX(alignPos);
-        ImGui.TextUnformatted("Moodles");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_moodlesExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"Moodles is {(_moodlesExists ? "available and up to date." : "unavailable or not up to date.")}");
-        ImGui.Spacing();
-
-        ImGui.SameLine();
-        ImGui.TextUnformatted("Brio");
-        ImGui.SameLine();
-        ElezenImgui.GetBooleanIcon(_brioExists, inline: false);
-        ImGui.SameLine();
-        ElezenImgui.AttachTooltip($"Brio is {(_brioExists ? "available and up to date." : "unavailable or not up to date.")}");
-        ImGui.Spacing();
-
-        if (!_penumbraExists || !_glamourerExists)
+        foreach (var provider in providers)
         {
-            ImGui.TextColored(ImGuiColors.DalamudRed, "You need Penumbra and Glamourer kept up to date to use Snowcloak.");
-            return false;
-        }
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(provider.Label);
 
-        return true;
+            ImGui.TableNextColumn();
+            ImGui.SetNextItemWidth(-1f);
+            DrawProvider(provider, showLabel: false);
+
+            ImGui.TableNextColumn();
+            ImGui.AlignTextToFramePadding();
+            var available = provider.IsAvailable(_ipcManager.Domains);
+            using (ImRaii.PushFont(UiBuilder.IconFont))
+                ImGui.TextColored(available ? SnowcloakColours.OnlineBlue : ImGuiColors.DalamudYellow,
+                    (available ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus).ToIconString());
+            ImGui.SameLine();
+            ImGui.TextColored(available ? SnowcloakColours.CompactTextMuted : ImGuiColors.DalamudYellow,
+                available ? "Available" : "Unavailable");
+        }
     }
 
-    private bool DrawIntro()
+    private void DrawProvider(ProviderSetting setting, bool showLabel)
     {
+        var domains = _ipcManager.Domains;
+        var configured = domains.ConfiguredProvider(setting.Domain);
+        var providerName = setting.Domain == "gpose" && domains.UsesKtisisForGposeTogether
+            ? "Ktisis (pose only)"
+            : domains.ProviderName(setting.Domain, setting.Legacy);
+        var preview = configured.Length == 0 ? $"Automatic ({providerName})" : providerName;
+        var comboLabel = showLabel ? setting.Label : $"##{setting.Domain}";
+        using var combo = ImRaii.Combo(comboLabel, preview);
+        if (!combo) return;
+
+        if (ImGui.Selectable("Automatic", configured.Length == 0))
+            _ = domains.SelectProvider(setting.Domain, string.Empty);
+        if (ImGui.Selectable(setting.Legacy, configured == CommonSyncProviderSelection.Legacy))
+            _ = domains.SelectProvider(setting.Domain, CommonSyncProviderSelection.Legacy);
+        foreach (var provider in domains.Coordinator.Providers.Where(p => setting.Domain == "gpose"
+            ? p.Manifest.Domains.Any(d => d.Id == "gpose-pose") && p.Manifest.Domains.Any(d => d.Id == "gpose-world")
+            : p.Manifest.Domains.Any(d => d.Id == setting.Domain)))
+        {
+            if (ImGui.Selectable(provider.Name + "##" + provider.Token, configured == provider.Manifest.IpcPrefix))
+                _ = domains.SelectProvider(setting.Domain, provider.Manifest.IpcPrefix);
+        }
+    }
+
+    public bool DrawIntro()
+    {
+        foreach (var provider in RequiredProviders)
+            DrawProvider(provider, showLabel: true);
+        foreach (var provider in OptionalProviders)
+            DrawProvider(provider, showLabel: true);
+
+        var domains = _ipcManager.Domains;
+        var resourceAvailable = Resource.IsAvailable(domains);
+        var appearanceAvailable = Appearance.IsAvailable(domains);
         using (_fontService.UidFont.Push())
-            ImGui.TextColored(SnowcloakColours.OnlineBlue, "REQUIRED PLUGINS");
+            ImGui.TextColored(SnowcloakColours.OnlineBlue, "REQUIRED TYPES");
 
         if (ImGui.BeginTable("##requiredPlugins", 2,
                 ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.PadOuterX))
         {
             ImGui.TableNextColumn();
-            DrawRequiredPluginCard("Penumbra", _penumbraExists, _ipcManager.Penumbra.Status.Version);
+            DrawRequiredPluginCard(Resource.Label, resourceAvailable, domains.ProviderName(Resource.Domain, Resource.Legacy));
             ImGui.TableNextColumn();
-            DrawRequiredPluginCard("Glamourer", _glamourerExists, _ipcManager.Glamourer.Status.Version);
+            DrawRequiredPluginCard(Appearance.Label, appearanceAvailable, domains.ProviderName(Appearance.Domain, Appearance.Legacy));
             ImGui.EndTable();
         }
 
@@ -141,20 +147,16 @@ public sealed class PluginAvailabilityPanel : IDisposable
         if (ImGui.BeginTable("##optionalPlugins", 3,
                 ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.PadOuterX))
         {
-            DrawOptionalPluginCell("SimpleHeels", _heelsExists);
-            DrawOptionalPluginCell("Customize+", _customizePlusExists);
-            DrawOptionalPluginCell("Honorific", _honorificExists);
-            DrawOptionalPluginCell("PetNicknames", _petNamesExists);
-            DrawOptionalPluginCell("Moodles", _moodlesExists);
-            DrawOptionalPluginCell("Brio", _brioExists);
+            foreach (var provider in OptionalProviders)
+                DrawOptionalPluginCell(provider.Label, provider.IsAvailable(domains));
             ImGui.EndTable();
         }
 
-        var ready = _penumbraExists && _glamourerExists;
+        var ready = resourceAvailable && appearanceAvailable;
         if (!ready)
         {
             ImGuiHelpers.ScaledDummy(4);
-            CharaDataHubCard.Error("Penumbra and Glamourer must both be available and up to date before setup can continue.");
+            CharaDataHubCard.Error("Select available Appearance and Resource providers.");
         }
 
         return ready;
@@ -200,22 +202,5 @@ public sealed class PluginAvailabilityPanel : IDisposable
         ImGui.PopFont();
         ImGui.SameLine();
         ImGui.TextColored(available ? Vector4.One : SnowcloakColours.CompactTextMuted, name);
-    }
-
-    public void Dispose()
-    {
-        _tick.Dispose();
-    }
-
-    private void RefreshIpcAvailability()
-    {
-        _penumbraExists = _ipcManager.Penumbra.APIAvailable;
-        _glamourerExists = _ipcManager.Glamourer.APIAvailable;
-        _customizePlusExists = _ipcManager.CustomizePlus.APIAvailable;
-        _heelsExists = _ipcManager.Heels.APIAvailable;
-        _honorificExists = _ipcManager.Honorific.APIAvailable;
-        _petNamesExists = _ipcManager.PetNames.APIAvailable;
-        _moodlesExists = _ipcManager.Moodles.APIAvailable;
-        _brioExists = _ipcManager.Brio.APIAvailable;
     }
 }

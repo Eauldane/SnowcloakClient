@@ -1,12 +1,7 @@
-using Dalamud.Utility;
-using ElezenTools.Data;
 using Snowcloak.API.Data;
 using Snowcloak.API.Dto.CharaData;
-using System.Globalization;
 using System.Numerics;
-using System.Text;
 
-using ElezenTools.Services;
 
 namespace Snowcloak.Services.CharaData.Models;
 
@@ -14,39 +9,46 @@ public sealed record GposeLobbyUserData(UserData UserData)
 {
     public void Reset()
     {
-        HasWorldDataUpdate = WorldData != null;
-        HasPoseDataUpdate = ApplicablePoseData != null;
+        RequestReapply();
         SpawnedVfxId = null;
         LastAppliedCharaDataDate = DateTime.MinValue;
     }
 
-    private WorldData? _worldData;
+    internal GposePendingUpdate<WorldData> WorldUpdate { get; } = new();
+    internal GposePendingUpdate<PoseData> PoseUpdate { get; } = new();
+
     public WorldData? WorldData
     {
-        get => _worldData; set
-        {
-            _worldData = value;
-            HasWorldDataUpdate = true;
-        }
+        get => WorldUpdate.Value;
+        set => WorldUpdate.Value = value;
     }
 
-    public bool HasWorldDataUpdate { get; set; }
-
-    private PoseData? _fullPoseData;
+    public bool HasWorldDataUpdate => WorldUpdate.IsPending;
 
     public PoseData? FullPoseData
     {
-        get => _fullPoseData;
-        set
-        {
-            _fullPoseData = value;
-            ApplicablePoseData = value;
-            HasPoseDataUpdate = true;
-        }
+        get => PoseUpdate.Value;
+        set => PoseUpdate.Value = value;
     }
 
-    public PoseData? ApplicablePoseData { get; private set; }
-    public bool HasPoseDataUpdate { get; set; }
+    public PoseData? ApplicablePoseData => PoseUpdate.Value;
+    public bool HasPoseDataUpdate => PoseUpdate.IsPending;
+
+    private int _characterDataUpdates;
+    internal bool IsApplyingCharacterData => Volatile.Read(ref _characterDataUpdates) != 0;
+    internal void BeginCharacterDataUpdate() => Interlocked.Increment(ref _characterDataUpdates);
+    internal void EndCharacterDataUpdate()
+    {
+        RequestReapply();
+        Interlocked.Decrement(ref _characterDataUpdates);
+    }
+
+    internal void RequestReapply()
+    {
+        PoseUpdate.RequestApply();
+        WorldUpdate.RequestApply();
+    }
+
     public Guid? SpawnedVfxId { get; set; }
     public Vector3? LastWorldPosition { get; set; }
     public Vector3? TargetWorldPosition { get; set; }
@@ -63,53 +65,38 @@ public sealed record GposeLobbyUserData(UserData UserData)
 
     public DateTime LastUpdatedCharaData { get; private set; } = DateTime.MaxValue;
     public DateTime LastAppliedCharaDataDate { get; set; } = DateTime.MinValue;
-    public nint Address { get; set; }
+    private nint _address;
+    public nint Address
+    {
+        get => _address;
+        set
+        {
+            if (_address == value) return;
+            _address = value;
+            RequestReapply();
+        }
+    }
     public string AssociatedCharaName { get; set; } = string.Empty;
 
-    public string WorldDataDescriptor { get; private set; } = string.Empty;
-    public Vector2 MapCoordinates { get; private set; }
-    public Lumina.Excel.Sheets.Map Map { get; private set; }
+    private WorldLocationDisplay _worldLocation = WorldLocationDisplay.Waiting;
+    internal WorldLocationDisplay WorldLocation
+    {
+        get
+        {
+            var display = _worldLocation;
+            return display.Source == WorldData ? display : WorldLocationDisplay.Waiting;
+        }
+    }
+    public string WorldDataDescriptor => WorldLocation.Description;
+    public Vector2? MapCoordinates => WorldLocation.Coordinates;
+    public Lumina.Excel.Sheets.Map? Map => WorldLocation.Map;
     public HandledCharaDataEntry? HandledChara { get; set; }
 
     public async Task SetWorldDataDescriptor(DalamudUtilService dalamudUtilService)
     {
-        if (WorldData == null)
-        {
-            WorldDataDescriptor = "No World Data found";
-            return;
-        }
-
-        var worldData = WorldData!.Value;
-        MapCoordinates = await Service.RunOnFrameworkAsync(() =>
-                MapUtil.WorldToMap(new Vector2(worldData.PositionX, worldData.PositionY), dalamudUtilService.Maps[worldData.LocationInfo.MapId].Map))
-            .ConfigureAwait(false);
-        Map = dalamudUtilService.Maps[worldData.LocationInfo.MapId].Map;
-
-        StringBuilder sb = new();
-        sb.AppendLine("Server: " + ElezenData.Worlds.GetById(worldData.LocationInfo.ServerId)?.Name);
-        sb.AppendLine("Territory: " + ElezenData.Locations.GetByTerritoryId(worldData.LocationInfo.TerritoryId)?.Name ?? "Unknown");
-        sb.AppendLine("Map: " + dalamudUtilService.Maps[worldData.LocationInfo.MapId].MapName);
-
-        if (worldData.LocationInfo.WardId != 0)
-            sb.AppendLine("Ward #: " + worldData.LocationInfo.WardId);
-        if (worldData.LocationInfo.DivisionId != 0)
-        {
-            sb.AppendLine("Subdivision: " + worldData.LocationInfo.DivisionId switch
-            {
-                1 => "No",
-                2 => "Yes",
-                _ => "-"
-            });
-        }
-        if (worldData.LocationInfo.HouseId != 0)
-        {
-            sb.AppendLine("House #: " + (worldData.LocationInfo.HouseId == 100 ? "Apartments" : worldData.LocationInfo.HouseId.ToString()));
-        }
-        if (worldData.LocationInfo.RoomId != 0)
-        {
-            sb.AppendLine("Apartment #: " + worldData.LocationInfo.RoomId);
-        }
-        sb.AppendLine("Coordinates: X: " + MapCoordinates.X.ToString("0.0", CultureInfo.InvariantCulture) + ", Y: " + MapCoordinates.Y.ToString("0.0", CultureInfo.InvariantCulture));
-        WorldDataDescriptor = sb.ToString();
+        var worldData = WorldData;
+        var display = await WorldLocationDisplay.Create(worldData, dalamudUtilService).ConfigureAwait(false);
+        if (WorldData == worldData)
+            _worldLocation = display;
     }
 }

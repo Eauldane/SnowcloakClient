@@ -21,6 +21,7 @@ public sealed partial class SecretKeyBackupFlow
     private Action<SecretKeyBackupImportResult>? _pendingInitialSetupCallback;
     private int? _selectedKeyIndex;
     private string? _pendingImportPath, _pendingServiceUri;
+    private string _pendingImportServerUri = string.Empty;
     private ServerStorage? _pendingImportServer;
 
     public SecretKeyBackupFlow(ILogger logger, SecretKeyBackupService backupService, FileDialogManager fileDialogManager)
@@ -45,7 +46,7 @@ public sealed partial class SecretKeyBackupFlow
             if (ImGui.Button("Import to selected service"))
             {
                 _pendingImportPath = null; _pendingImportServer = null;
-                CompleteImportIntoServer(importPath, importServer, true);
+                CompleteImportIntoServer(importPath, importServer, _pendingImportServerUri, true);
             }
             ImGui.SameLine();
             if (ImGui.Button("Cancel import")) { _pendingImportPath = null; _pendingImportServer = null; }
@@ -116,6 +117,7 @@ public sealed partial class SecretKeyBackupFlow
 
     public void BeginImportIntoServer(ServerStorage selectedServer)
     {
+        var selectedServiceUri = selectedServer.ServerUri;
         string? initialDirectory = Directory.Exists(_lastDirectory) ? _lastDirectory : null;
         _fileDialogManager.OpenFileDialog("Restore backup", ".json", (success, paths) =>
         {
@@ -125,9 +127,9 @@ public sealed partial class SecretKeyBackupFlow
             try
             {
                 var service = _backupService.ReadServiceUri(path);
-                if (!string.IsNullOrWhiteSpace(service) && !string.Equals(service.TrimEnd('/'), selectedServer.ServerUri.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-                { _message = null; _pendingImportPath = path; _pendingImportServer = selectedServer; _pendingServiceUri = service; return; }
-                CompleteImportIntoServer(path, selectedServer, false);
+                if (!string.IsNullOrWhiteSpace(service) && !ServiceAddress.Equivalent(service, selectedServiceUri))
+                { _message = null; _pendingImportPath = path; _pendingImportServer = selectedServer; _pendingImportServerUri = selectedServiceUri; _pendingServiceUri = service; return; }
+                CompleteImportIntoServer(path, selectedServer, selectedServiceUri, false);
             }
             catch (Exception ex)
             {
@@ -137,10 +139,12 @@ public sealed partial class SecretKeyBackupFlow
         }, 1, initialDirectory);
     }
 
-    private void CompleteImportIntoServer(string path, ServerStorage server, bool useSelectedService)
+    private void CompleteImportIntoServer(string path, ServerStorage server, string selectedServiceUri, bool useSelectedService)
     {
         try
         {
+            if (server.ServerUri != selectedServiceUri)
+                throw new InvalidDataException("The selected service changed. Select the destination again before importing.");
             var imported = _backupService.ImportIntoServer(path, server, useSelectedService);
             _lastDirectory = Path.GetDirectoryName(path) ?? string.Empty;
             SetStatus($"Imported: {imported.AddedSecretKeyCount} keys, {imported.AddedCharacterAssignmentCount} assignments, {imported.AddedUserNoteCount} notes.", true);

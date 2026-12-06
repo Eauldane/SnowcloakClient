@@ -50,6 +50,11 @@ internal sealed class VenueSyncshellPopupHandler : IPopupHandler
     public void DrawContent()
     {
         if (_prompt == null) return;
+        if (!_venueSyncshellService.IsPromptCurrent(_prompt.PromptId))
+        {
+            ImGui.CloseCurrentPopup();
+            return;
+        }
         if (!SyncshellFirstUseWarning.Draw(_configService)) return;
 
         if (_closeOnSuccess)
@@ -88,7 +93,7 @@ internal sealed class VenueSyncshellPopupHandler : IPopupHandler
             }
         }
         ElezenImgui.WrappedText("This housing plot has a venue registered to it, and you have venue auto-joins enabled in settings.");
-        ElezenImgui.WrappedText("Upon leaving, you will be removed from the syncshell within a few minutes. Snowcloak staff are not responsible for the content of this venue.");
+        ElezenImgui.WrappedText("After leaving the plot, you will leave the syncshell after 90 minutes. Snowcloak staff are not responsible for the content of this venue.");
 
         ImGuiHelpers.ScaledDummy(8f);
         ElezenImgui.WrappedText("Initial sync permissions");
@@ -112,6 +117,7 @@ internal sealed class VenueSyncshellPopupHandler : IPopupHandler
                 _ = Task.Run(async () =>
                 {
                     var success = await _venueSyncshellService.JoinVenueShellAsync(promptId, permissions).ConfigureAwait(false);
+                    if (_prompt?.PromptId != promptId) return;
                     _joinFailed = !success;
                     _closeOnSuccess = success;
                     _isJoining = false;

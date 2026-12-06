@@ -115,17 +115,33 @@ public sealed partial class FileCacheIndex
                 using var transaction = connection.BeginTransaction();
                 try
                 {
-                    using (var delete = connection.CreateCommand())
+                    var existing = new Dictionary<string, (string Hash, string Ticks, long Size, long Compressed)>(StringComparer.Ordinal);
+                    using (var read = connection.CreateCommand())
                     {
-                        delete.Transaction = transaction;
-                        delete.CommandText = "DELETE FROM file_cache;";
-                        delete.ExecuteNonQuery();
+                        read.Transaction = transaction;
+                        read.CommandText = "SELECT prefixed_path, hash, last_modified_ticks, size, compressed_size FROM file_cache;";
+                        using var reader = read.ExecuteReader();
+                        while (reader.Read())
+                            existing.Add(reader.GetString(0), (reader.GetString(1), reader.GetString(2),
+                                reader.IsDBNull(3) ? -1 : reader.GetInt64(3), reader.IsDBNull(4) ? -1 : reader.GetInt64(4)));
                     }
 
                     using var command = CreateUpsertCommand(connection, transaction);
                     foreach (var entity in entities)
                     {
+                        if (existing.Remove(entity.PrefixedFilePath, out var stored)
+                            && stored == (entity.Hash, entity.LastModifiedDateTicks, entity.Size ?? -1, entity.CompressedSize ?? -1))
+                            continue;
                         BindAndExecute(command, entity);
+                    }
+                    using var delete = connection.CreateCommand();
+                    delete.Transaction = transaction;
+                    delete.CommandText = "DELETE FROM file_cache WHERE prefixed_path = $path;";
+                    var path = delete.Parameters.Add("$path", SqliteType.Text);
+                    foreach (var removedPath in existing.Keys)
+                    {
+                        path.Value = removedPath;
+                        delete.ExecuteNonQuery();
                     }
 
                     transaction.Commit();
@@ -173,7 +189,11 @@ ON CONFLICT(prefixed_path) DO UPDATE SET
     hash = excluded.hash,
     last_modified_ticks = excluded.last_modified_ticks,
     size = excluded.size,
-    compressed_size = excluded.compressed_size;";
+    compressed_size = excluded.compressed_size
+WHERE file_cache.hash IS NOT excluded.hash
+   OR file_cache.last_modified_ticks IS NOT excluded.last_modified_ticks
+   OR file_cache.size IS NOT excluded.size
+   OR file_cache.compressed_size IS NOT excluded.compressed_size;";
         command.Parameters.Add("$path", SqliteType.Text);
         command.Parameters.Add("$hash", SqliteType.Text);
         command.Parameters.Add("$ticks", SqliteType.Text);

@@ -1,4 +1,5 @@
-﻿using Dalamud.Bindings.ImGui;
+using Snowcloak.Core.Groups;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
@@ -677,7 +678,6 @@ internal sealed class GroupPanel : IMediatorSubscriber
         _communityLoading.Clear();
     }
 
-    private static readonly TimeSpan EventActiveWindow = TimeSpan.FromHours(1);
     
     private void DrawEventIndicator(GroupFullInfoDto groupDto, GroupCommunityDto community)
     {
@@ -744,23 +744,13 @@ internal sealed class GroupPanel : IMediatorSubscriber
         var anyActive = false;
         var count = 0;
         GroupEventDto? next = null;
-        foreach (var shellEvent in community.Events)
+        foreach (var series in community.Events)
         {
-            var start = DateTime.SpecifyKind(shellEvent.StartsAtUtc, DateTimeKind.Utc);
-            var end = DateTime.SpecifyKind(shellEvent.EndsAtUtc.GetValueOrDefault(start + EventActiveWindow), DateTimeKind.Utc);
-            var active = start <= nowUtc && nowUtc < end;
-            var upcoming = start > nowUtc;
-            if (!active && !upcoming)
-            {
-                continue;
-            }
-
+            if (GroupEventPresentation.Resolve(series, nowUtc) is not { } occurrence) continue;
             count++;
-            anyActive |= active;
-            if (upcoming && (next == null || start < DateTime.SpecifyKind(next.StartsAtUtc, DateTimeKind.Utc)))
-            {
-                next = shellEvent;
-            }
+            anyActive |= occurrence.IsActive;
+            if (!occurrence.IsActive && (next == null || occurrence.Display.StartsAtUtc < next.StartsAtUtc))
+                next = occurrence.Display;
         }
 
         return (count > 0, anyActive, count, next);
@@ -923,7 +913,7 @@ internal sealed class GroupPanel : IMediatorSubscriber
         if (DrawPairBase.DrawRowActionButton(pauseIcon, "syncshell-pause"))
         {
             var userPerm = groupDto.GroupUserPermissions ^ GroupUserPermissions.Paused;
-            _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(groupDto.Group, new UserData(ApiController.UID), userPerm));
+            _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(groupDto.Group, new UserData(ApiController.UID), userPerm, GroupUserPermissions.Paused));
         }
         ElezenImgui.AttachTooltip((groupDto.GroupUserPermissions.IsPaused() ? "Resume" : "Pause") + " pairing with all users in this Syncshell");
         ImGui.SameLine();
@@ -970,7 +960,7 @@ internal sealed class GroupPanel : IMediatorSubscriber
                 ImGui.CloseCurrentPopup();
                 var perm = groupDto.GroupUserPermissions;
                 perm.SetDisableSounds(!perm.IsDisableSounds());
-                _ = ApiController.GroupChangeIndividualPermissionState(new(groupDto.Group, new UserData(ApiController.UID), perm));
+                _ = ApiController.GroupChangeIndividualPermissionState(new(groupDto.Group, new UserData(ApiController.UID), perm, GroupUserPermissions.DisableSounds));
             }
             ElezenImgui.AttachTooltip("Sets your allowance for sound synchronisation for users of this syncshell."
                                           + Environment.NewLine + "Disabling the synchronisation will stop applying sound modifications for users of this syncshell."
@@ -983,7 +973,7 @@ internal sealed class GroupPanel : IMediatorSubscriber
                 ImGui.CloseCurrentPopup();
                 var perm = groupDto.GroupUserPermissions;
                 perm.SetDisableAnimations(!perm.IsDisableAnimations());
-                _ = ApiController.GroupChangeIndividualPermissionState(new(groupDto.Group, new UserData(ApiController.UID), perm));
+                _ = ApiController.GroupChangeIndividualPermissionState(new(groupDto.Group, new UserData(ApiController.UID), perm, GroupUserPermissions.DisableAnimations));
             }
             ElezenImgui.AttachTooltip("Sets your allowance for animations synchronisation for users of this syncshell."
                                           + Environment.NewLine + "Disabling the synchronisation will stop applying animations modifications for users of this syncshell."
@@ -997,7 +987,7 @@ internal sealed class GroupPanel : IMediatorSubscriber
                 ImGui.CloseCurrentPopup();
                 var perm = groupDto.GroupUserPermissions;
                 perm.SetDisableVFX(!perm.IsDisableVFX());
-                _ = ApiController.GroupChangeIndividualPermissionState(new(groupDto.Group, new UserData(ApiController.UID), perm));
+                _ = ApiController.GroupChangeIndividualPermissionState(new(groupDto.Group, new UserData(ApiController.UID), perm, GroupUserPermissions.DisableVFX));
             }
             ElezenImgui.AttachTooltip("Sets your allowance for VFX synchronisation for users of this syncshell."
                                           + Environment.NewLine + "Disabling the synchronisation will stop applying VFX modifications for users of this syncshell."

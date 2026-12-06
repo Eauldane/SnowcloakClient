@@ -15,7 +15,7 @@
     <Compile Include="../Snowcloak.Core/Profiles/ProfileWebHostLaunch.cs" Link="ProfileWebHostLaunch.cs" />
     <Content Include="Web/**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PkgMicrosoft_Web_WebView2)/LICENSE.txt" Link="ThirdParty/WebView2/LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <PackageReference Update="SonarAnalyzer.CSharp" Version="10.36.0.15337">
+    <PackageReference Update="SonarAnalyzer.CSharp" Version="10.38.0.16364">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>

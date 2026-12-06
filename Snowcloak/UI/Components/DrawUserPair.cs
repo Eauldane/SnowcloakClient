@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+using Snowcloak.API.Data.Enum;
+using System.Globalization;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
@@ -163,7 +164,7 @@ public class DrawUserPair : DrawPairBase
             {
                 var perm = PairEntry.UserPair!.OwnPermissions;
                 perm.SetPaused(!perm.IsPaused());
-                _ = ApiController.UserSetPairPermissions(new(PairEntry.UserData, perm));
+                _ = ApiController.UserSetPairPermissions(new(PairEntry.UserData, perm, UserPermissions.Paused));
             }
             ElezenImgui.AttachTooltip(!PairEntry.UserPair!.OwnPermissions.IsPaused()
                 ? string.Format(CultureInfo.CurrentCulture, "Pause pairing with {0}", entryUID)
@@ -310,7 +311,7 @@ public class DrawUserPair : DrawPairBase
         {
             var permissions = entry.UserPair.OwnPermissions;
             permissions.SetDisableSounds(!isDisableSounds);
-            _ = ApiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, permissions));
+            _ = ApiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, permissions, UserPermissions.DisableSounds));
         }
 
         var isDisableAnims = entry.UserPair!.OwnPermissions.IsDisableAnimations();
@@ -320,7 +321,7 @@ public class DrawUserPair : DrawPairBase
         {
             var permissions = entry.UserPair.OwnPermissions;
             permissions.SetDisableAnimations(!isDisableAnims);
-            _ = ApiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, permissions));
+            _ = ApiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, permissions, UserPermissions.DisableAnimations));
         }
 
         var isDisableVFX = entry.UserPair!.OwnPermissions.IsDisableVFX();
@@ -330,7 +331,7 @@ public class DrawUserPair : DrawPairBase
         {
             var permissions = entry.UserPair.OwnPermissions;
             permissions.SetDisableVFX(!isDisableVFX);
-            _ = ApiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, permissions));
+            _ = ApiController.UserSetPairPermissions(new UserPermissionsDto(entry.UserData, permissions, UserPermissions.DisableVFX));
         }
 
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Unpair Permanently") && ElezenImgui.CtrlPressed())

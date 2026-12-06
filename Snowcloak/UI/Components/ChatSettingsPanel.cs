@@ -14,7 +14,7 @@ using System.Numerics;
 namespace Snowcloak.UI.Components;
 
 public sealed class ChatSettingsPanel(ChatClientService chatService, SnowcloakConfigService configService,
-    ChatSoundPlayer soundPlayer, ChatIdentityResolver identityResolver, PairManager pairManager)
+    ChatSoundPlayer soundPlayer, ChatIdentityResolver identityResolver, PairManager pairManager, UiFontService fontService)
 {
     private string _search = string.Empty;
     private int _kindFilter;
@@ -40,6 +40,7 @@ public sealed class ChatSettingsPanel(ChatClientService chatService, SnowcloakCo
 
     private void DrawGameChat()
     {
+        fontService.SettingsHeading("In-game chat");
         var config = configService.Current;
         var gameLog = config.ChatShowInGameLog;
         if (ImGui.Checkbox("Show Snowcloak messages in the game chat log", ref gameLog))
@@ -49,6 +50,7 @@ public sealed class ChatSettingsPanel(ChatClientService chatService, SnowcloakCo
 
     private void DrawNotifications()
     {
+        fontService.SettingsHeading("Notifications");
         var config = configService.Current;
         var dtr = config.ChatEnableDtrEntry;
         if (ImGui.Checkbox("Show unread count in the DTR bar", ref dtr))
@@ -79,6 +81,7 @@ public sealed class ChatSettingsPanel(ChatClientService chatService, SnowcloakCo
 
     private void DrawOverrides()
     {
+        fontService.SettingsHeading("Conversation overrides");
         var config = configService.Current;
         var autoMute = config.AutoMuteNewSyncshellChats;
         if (ImGui.Checkbox("Mute alerts for newly joined syncshells", ref autoMute))

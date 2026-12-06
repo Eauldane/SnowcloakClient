@@ -6,6 +6,8 @@ namespace Snowcloak.FileCache;
 
 public static class SupportedFileTypes
 {
+    private const string OpaqueExtension = "opaque";
+
     private static readonly ImmutableDictionary<string, FileExtension> ExtensionMap =
         new Dictionary<string, FileExtension>(StringComparer.OrdinalIgnoreCase)
         {
@@ -35,15 +37,17 @@ public static class SupportedFileTypes
         return AllowedFileExtensions.Any(ext => path.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
     }
 
-    public static FileExtension ParseFileExtension(string extension)
+    public static string GetCacheExtension(IEnumerable<string> gamePaths)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(extension);
+        foreach (var gamePath in gamePaths)
+        {
+            var extension = Path.GetExtension(gamePath);
+            if (ExtensionMap.ContainsKey(extension)) return extension[1..];
+        }
 
-        var normalized = extension.Trim();
-        if (!normalized.StartsWith('.')) normalized = "." + normalized;
-
-        if (ExtensionMap.TryGetValue(normalized, out var result)) return result;
-
-        throw new NotSupportedException($"Unsupported extension: {extension}");
+        return OpaqueExtension;
     }
+
+    public static FileExtension GetCacheFileType(string path) =>
+        ExtensionMap.GetValueOrDefault(Path.GetExtension(path), FileExtension.OPAQUE);
 }

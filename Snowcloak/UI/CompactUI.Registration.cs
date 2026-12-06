@@ -61,7 +61,7 @@ public partial class CompactUi
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "Create standalone key"))
             {
                 BeginCharacterRegistration(
-                    _registerService.RegisterAccount,
+                    token => _registerService.RegisterAccount(server, token),
                     "New standalone key created. Copy it below, then save and connect.");
             }
         }
@@ -100,6 +100,15 @@ public partial class CompactUi
         else if (validSecretKey && ImGui.Button("Save and Connect"))
         {
             var existingKey = keys.FirstOrDefault(item => string.Equals(NormalizeSecretKey(item.Value.Key), _secretKey, StringComparison.Ordinal));
+            var registeredKey = _characterKeyFlow.Reply;
+            if (existingKey.Value == null && registeredKey?.Success == true
+                && _secretKey.Equals(NormalizeSecretKey(registeredKey.SecretKey ?? string.Empty), StringComparison.Ordinal))
+            {
+                Mediator.Publish(new NotificationMessage("Select original service",
+                    "This key was saved to the service that created it. Select that service before connecting.", NotificationType.Warning));
+                ImGui.EndDisabled();
+                return;
+            }
             var secretKeyIdx = existingKey.Value == null
                 ? keys.Any() ? keys.Keys.Max() + 1 : 0
                 : existingKey.Key;

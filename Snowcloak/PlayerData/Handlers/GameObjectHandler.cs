@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Snowcloak.Game.Objects;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
+using System.Diagnostics;
 using ObjectKind = Snowcloak.API.Data.Enum.ObjectKind;
 
 namespace Snowcloak.PlayerData.Handlers;
@@ -19,11 +20,11 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
     private readonly GameObjectHandlerMonitor _monitor;
     private readonly ushort[] _offHandData = new ushort[DrawStateReader.WeaponDataLength];
     private byte _classJob;
-    private Task? _delayedZoningTask;
     private int _disposed;
     private bool _haltProcessing;
     private ushort? _objectIndex;
-    private CancellationTokenSource _zoningCts = new();
+    private long _zoningFallbackTimestamp;
+    private long _zoningResumeTimestamp;
 
     public GameObjectHandler(
         ILogger<GameObjectHandler> logger,
@@ -91,7 +92,19 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
     internal string PerformanceCounterName => $"CheckAndUpdateObject>{(_isOwnedObject ? "Self" : "Other")}+{ObjectKind}";
 
-    internal bool ShouldProcessFrameworkUpdate => _delayedZoningTask?.IsCompleted ?? true;
+    internal bool ShouldProcessFrameworkUpdate
+    {
+        get
+        {
+            if (Volatile.Read(ref _disposed) != 0) return false;
+            var resumeAt = Volatile.Read(ref _zoningResumeTimestamp);
+            if (resumeAt == 0) return true;
+            if (Stopwatch.GetTimestamp() < resumeAt) return false;
+            if (Interlocked.CompareExchange(ref _zoningResumeTimestamp, 0, resumeAt) == resumeAt)
+                LogZoningDelayComplete(Logger, this);
+            return Volatile.Read(ref _zoningResumeTimestamp) == 0;
+        }
+    }
 
     internal void RefreshFromFramework()
     {
@@ -253,30 +266,10 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
         _monitor.Unregister(this);
         base.Dispose(disposing);
-        CancelZoningDelay();
-        _zoningCts.Dispose();
         Mediator.Publish(new GameObjectHandlerDestroyedMessage(this, _isOwnedObject));
     }
 
     private nint DrawObjectAddress { get; set; }
-
-    private void CancelZoningDelay()
-    {
-        try
-        {
-            _zoningCts.Cancel();
-        }
-        catch (ObjectDisposedException ex)
-        {
-            LogZoningDelayDisposed(Logger, ex, this);
-        }
-    }
-
-    private void CancelAndDisposeZoningDelay()
-    {
-        CancelZoningDelay();
-        _zoningCts.Dispose();
-    }
 
     private void HandleTransientResourceChanged(TransientResourceChangedMessage msg)
     {
@@ -407,48 +400,28 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
     private void ZoneSwitchEnd()
     {
-        if (!_isOwnedObject)
+        if (!_isOwnedObject || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        try
-        {
-            _zoningCts.CancelAfter(2500);
-        }
-        catch (ObjectDisposedException ex)
-        {
-            LogZoningDelayDisposed(Logger, ex, this);
-        }
+        var now = Stopwatch.GetTimestamp();
+        var resumeAt = Volatile.Read(ref _zoningResumeTimestamp);
+        if (resumeAt == 0 || now >= resumeAt) return;
+        var afterEnd = Math.Min(_zoningFallbackTimestamp, now + Stopwatch.Frequency * 5 / 2);
+        Interlocked.CompareExchange(ref _zoningResumeTimestamp, afterEnd, resumeAt);
     }
 
     private void ZoneSwitchStart()
     {
-        if (!_isOwnedObject)
+        if (!_isOwnedObject || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        CancelAndDisposeZoningDelay();
-        var zoningCts = new CancellationTokenSource();
-        var zoningToken = zoningCts.Token;
-        _zoningCts = zoningCts;
+        _zoningFallbackTimestamp = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 120;
+        Volatile.Write(ref _zoningResumeTimestamp, _zoningFallbackTimestamp);
         LogStartingZoningDelay(Logger, this);
-        _delayedZoningTask = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(120), zoningToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException ex) when (zoningToken.IsCancellationRequested)
-            {
-                LogZoningDelayCancelled(Logger, ex, this);
-            }
-            finally
-            {
-                LogZoningDelayComplete(Logger, this);
-            }
-        });
     }
 
     [LoggerMessage(EventId = 4000, Level = LogLevel.Trace, Message = "[{Handler}] Changed")]
@@ -459,9 +432,6 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
     [LoggerMessage(EventId = 4002, Level = LogLevel.Debug, Message = "[{Handler}] Changed, Sending CreateCacheObjectMessage")]
     private static partial void LogSendingCreateCacheObjectMessage(ILogger logger, GameObjectHandler handler);
-
-    [LoggerMessage(EventId = 4003, Level = LogLevel.Trace, Message = "Zoning delay was already disposed for {Handler}")]
-    private static partial void LogZoningDelayDisposed(ILogger logger, Exception exception, GameObjectHandler handler);
 
     [LoggerMessage(EventId = 4004, Level = LogLevel.Trace, Message = "[{Handler}] IsBeingDrawn, Global draw block")]
     private static partial void LogGlobalDrawBlock(ILogger logger, GameObjectHandler handler);
@@ -477,9 +447,6 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
     [LoggerMessage(EventId = 4008, Level = LogLevel.Debug, Message = "[{Handler}] Starting Delay After Zoning")]
     private static partial void LogStartingZoningDelay(ILogger logger, GameObjectHandler handler);
-
-    [LoggerMessage(EventId = 4009, Level = LogLevel.Trace, Message = "Zoning delay cancelled for {Handler}")]
-    private static partial void LogZoningDelayCancelled(ILogger logger, Exception exception, GameObjectHandler handler);
 
     [LoggerMessage(EventId = 4010, Level = LogLevel.Debug, Message = "[{Handler}] Delay after zoning complete")]
     private static partial void LogZoningDelayComplete(ILogger logger, GameObjectHandler handler);

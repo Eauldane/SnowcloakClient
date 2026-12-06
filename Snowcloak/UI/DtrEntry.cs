@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.Gui.Dtr;
+using Dalamud.Game.Gui.Dtr;
 using Dalamud.Plugin.Services;
 using ElezenTools.UI;
 using Microsoft.Extensions.Logging;
@@ -90,7 +90,8 @@ public sealed class DtrEntry : DtrEntryBase
         }
         else if (_apiController.IsConnected)
         {
-            var pairCount = _pairManager.GetVisibleUserCount();
+            var visible = _pairManager.GetVisiblePairs();
+            var pairCount = visible.Count;
 
             text = RenderDtrStyle(_configService.Current.DtrStyle, pairCount.ToString(CultureInfo.InvariantCulture));
             if (pairCount > 0)
@@ -98,14 +99,12 @@ public sealed class DtrEntry : DtrEntryBase
                 IEnumerable<string> visiblePairs;
                 if (_configService.Current.ShowUidInDtrTooltip)
                 {
-                    visiblePairs = _pairManager.GetOnlineUserPairs()
-                        .Where(x => x.IsVisible)
+                    visiblePairs = visible
                         .Select(x => string.Format(CultureInfo.InvariantCulture, "{0} ({1})", _configService.Current.PreferNoteInDtrTooltip ? x.GetNoteOrName() : x.PlayerName, x.UserData.AliasOrUID));
                 }
                 else
                 {
-                    visiblePairs = _pairManager.GetOnlineUserPairs()
-                        .Where(x => x.IsVisible)
+                    visiblePairs = visible
                         .Select(x => (_configService.Current.PreferNoteInDtrTooltip ? x.GetNoteOrName() : x.PlayerName)
                                      ?? x.UserData.AliasOrUID);
                 }

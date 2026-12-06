@@ -94,19 +94,19 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
         if (hasPending)
             tooltipLines.Add(string.Format(CultureInfo.InvariantCulture, "{0} pending pair requests", pendingCount));
 
-        if (availabilityActive || availableCount > 0 || filteredCount > 0)
+        if (availabilityActive || availability.TotalCount > 0 || filteredCount > 0)
         {
             var hoverText = hoverPlayers.Count > 0
                 ? string.Join(Environment.NewLine, hoverPlayers.Names)
-                : availableCount > 0
-                    ? string.Format(CultureInfo.InvariantCulture, "{0} users nearby", availableCount)
+                : availability.TotalCount > 0
+                    ? "No nearby players match the current filters"
                     : "No nearby players open to pairing";
             var remaining = hoverPlayers.Count > 0 ? Math.Max(hoverPlayers.Total - hoverPlayers.Count, 0) : 0;
 
             if (remaining > 0)
                 hoverText += $"{Environment.NewLine}" + string.Format(CultureInfo.InvariantCulture, "... and {0} more", remaining);
             if (filteredCount > 0)
-                hoverText += $"{Environment.NewLine}" + string.Format(CultureInfo.InvariantCulture, "({0} filtered players)", filteredCount);
+                hoverText += $"{Environment.NewLine}" + string.Format(CultureInfo.InvariantCulture, "({0} auto-rejected players)", filteredCount);
 
             var nearbyTooltip = availableCount > 0
                 ? string.Format(CultureInfo.InvariantCulture,
@@ -183,7 +183,7 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
             .ToList();
 
         var visible = resolved.Take(20).ToList();
-        return new HoverPlayers(visible, availability.TotalCount, availability.AutoRejectedCount);
+        return new HoverPlayers(visible, resolved.Count, availability.AutoRejectedCount);
     }
     
     private readonly record struct HoverPlayers(IReadOnlyList<string> Names, int Total, int FilteredCount)

@@ -437,8 +437,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             {
                 if (!cachedEntriesByHash.TryGetValue(file.Hash, out var cacheEntry))
                 {
-                    Logger.LogWarning("Tried to request file {hash} but file was not present", file.Hash);
-                    continue;
+                    throw new FileNotFoundException("A requested upload source is unavailable.", file.Hash);
                 }
 
                 var resolvedPath = cacheEntry.ResolvedFilepath;
@@ -453,6 +452,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             catch (Exception ex)
             {
                 Logger.LogWarning(ex, "Tried to request file {hash} but file was not present", file.Hash);
+                throw;
             }
         }
 
@@ -463,7 +463,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             .ToDictionary(group => group.Key, group => (IReadOnlyList<FileTransfer>)[.. group], StringComparer.Ordinal);
         Logger.LogDebug("Compressing and uploading files");
 
-        var pendingHashes = currentUploads.Where(f => f.CanBeTransferred && !f.IsTransferred).Select(f => f.Hash).ToList();
+        var pendingHashes = currentUploads.Where(f => f.CanBeTransferred).Select(f => f.Hash).ToList();
         await RunUploadPipelineAsync(pendingHashes, metadataProvider: null, beforeItem: null,
             onCompressed: (hash, compressedLength) =>
             {
@@ -488,7 +488,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             var compressedSize = currentUploads.Sum(c => c.Total);
             Logger.LogDebug("Upload complete, compressed {size} to {compressed}", ElezenImgui.ByteToString(totalSize), ElezenImgui.ByteToString(compressedSize));
 
-            _fileDbManager.WriteOutFullIndex();
         }
 
         ClearCurrentUploads();

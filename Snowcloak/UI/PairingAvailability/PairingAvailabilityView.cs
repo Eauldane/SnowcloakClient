@@ -8,6 +8,7 @@ using Dalamud.Interface.Utility.Raii;
 using ElezenTools.UI;
 using ElezenTools.UI.Mvu;
 using Snowcloak.API.Dto.User;
+using Snowcloak.API.Dto.Roleplay;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.Core.Pairing;
 using Snowcloak.Services.Pairing;
@@ -224,8 +225,9 @@ public sealed class PairingAvailabilityView : IView<AvailabilityViewState>
 
         DrawCardLabelValue("Pronouns:", row.Profile?.Pronouns);
         DrawCardLabelValue("Approach:", row.Profile?.Approachability);
-        DrawRpAvailability(row);
-        if (row.RpCard?.CurrentHook == null)
+        var rpCard = GetActiveRpCard(row);
+        DrawRpAvailability(rpCard);
+        if (rpCard?.CurrentHook == null)
             DrawRotatingHook(row);
         DrawCardTags(row.VisibleTags);
 
@@ -408,10 +410,9 @@ public sealed class PairingAvailabilityView : IView<AvailabilityViewState>
         }
     }
 
-    private void DrawRpAvailability(AvailabilityRow row)
+    private void DrawRpAvailability(RpAvailabilityCardDto? card)
     {
-        var card = row.RpCard;
-        if (card == null || card.Paused || card.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+        if (card == null)
             return;
         ImGui.Spacing();
         ImGui.TextColored(ImGuiColors.HealerGreen, "RP: " + RpAvailabilityLabel(card.State));
@@ -508,10 +509,11 @@ public sealed class PairingAvailabilityView : IView<AvailabilityViewState>
         ImGui.TextUnformatted(row.HomeWorldName);
     }
 
+    private static RpAvailabilityCardDto? GetActiveRpCard(AvailabilityRow row)
+        => row.RpCard is { Paused: false } card && card.ExpiresAtUtc > DateTimeOffset.UtcNow ? card : null;
+
     private static string GetStatusText(AvailabilityRow row)
-        => row.RpCard is { Paused: false } card && card.ExpiresAtUtc > DateTimeOffset.UtcNow
-            ? row.Status + " - RP: " + RpAvailabilityLabel(card.State)
-            : row.Status;
+        => GetActiveRpCard(row) is { } card ? row.Status + " - RP: " + RpAvailabilityLabel(card.State) : row.Status;
 
     private void DrawCellContextTarget(AvailabilityRow row, string column, IDispatcher dispatch, string? text, bool isBbCode = false)
     {

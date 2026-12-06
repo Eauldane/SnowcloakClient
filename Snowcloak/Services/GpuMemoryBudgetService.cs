@@ -14,8 +14,8 @@ public sealed partial class GpuMemoryBudgetService
     private readonly Lock _syncRoot = new();
     private readonly IUiBuilder _uiBuilder;
     private readonly ILogger<GpuMemoryBudgetService> _logger;
-    private readonly TimeSpan _cacheLifetime = TimeSpan.FromSeconds(2);
-    private DateTime _lastRefreshUtc = DateTime.MinValue;
+    private const long CacheLifetimeMilliseconds = 2000;
+    private long _nextRefreshTick;
     private GpuMemoryBudgetSnapshot? _cachedSnapshot;
     private bool _loggedUnavailable;
 
@@ -29,13 +29,13 @@ public sealed partial class GpuMemoryBudgetService
     {
         lock (_syncRoot)
         {
-            if (_cachedSnapshot != null && DateTime.UtcNow - _lastRefreshUtc <= _cacheLifetime)
+            if (Environment.TickCount64 < _nextRefreshTick)
             {
                 return _cachedSnapshot;
             }
 
             _cachedSnapshot = QueryCurrentBudget();
-            _lastRefreshUtc = DateTime.UtcNow;
+            _nextRefreshTick = Environment.TickCount64 + CacheLifetimeMilliseconds;
             return _cachedSnapshot;
         }
     }

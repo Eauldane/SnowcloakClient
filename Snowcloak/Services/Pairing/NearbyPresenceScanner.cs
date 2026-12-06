@@ -16,9 +16,9 @@ internal sealed class NearbyPresenceScanner : IDisposable
     private static readonly Action<ILogger, Exception?> LogAvailabilityQueryFailed =
         LoggerMessage.Define(LogLevel.Trace, new EventId(1, nameof(LogAvailabilityQueryFailed)),
             "Failed to query nearby pairing availability");
-    private static readonly Action<ILogger, string, int, Exception?> LogResumingSubscription =
-        LoggerMessage.Define<string, int>(LogLevel.Information, new EventId(2, nameof(LogResumingSubscription)),
-            "Resuming pairing availability subscription (token: {ResumeToken}, nearbyHint: {NearbyHint})");
+    private static readonly Action<ILogger, int, Exception?> LogResumingSubscription =
+        LoggerMessage.Define<int>(LogLevel.Information, new EventId(2, nameof(LogResumingSubscription)),
+            "Resuming pairing availability subscription (nearbyHint: {NearbyHint})");
     private static readonly Action<ILogger, Exception?> LogResumeFailed =
         LoggerMessage.Define(LogLevel.Trace, new EventId(3, nameof(LogResumeFailed)),
             "Failed to resume pairing availability subscription");
@@ -39,7 +39,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
     private readonly Func<HashSet<string>, Task> _evaluatePendingRequests;
     private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly HashSet<string> _lastNearbyIdentSnapshot = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _lastProximityIdentSnapshot = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _scanCts = new();
     private DateTime _lastNearbyAvailabilityCheck = DateTime.MinValue;
     private int _emptyNearbySnapshotCount;
@@ -88,10 +87,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
         lock (_lastNearbyIdentSnapshot)
         {
             _lastNearbyIdentSnapshot.Clear();
-        }
-        lock (_lastProximityIdentSnapshot)
-        {
-            _lastProximityIdentSnapshot.Clear();
         }
         _emptyNearbySnapshotCount = 0;
     }
@@ -171,7 +166,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
                 }
 
                 var (entered, left) = ApplyNearbySnapshot(nearbySet, force);
-                var proximityChanged = ApplyProximitySnapshot(proximitySet, force);
 
                 if (left.Count > 0)
                     _availabilityStore.ApplyDelta(Array.Empty<string>(), left, publishImmediately: true);
@@ -179,8 +173,8 @@ internal sealed class NearbyPresenceScanner : IDisposable
                 if (nearbySet.Count == 0)
                     _availabilityStore.Clear();
 
-                var subscribed = await _subscriptionClient.UpdateAsync(location, nearbySet, entered, left,
-                        proximitySet, proximityChanged, force, cancellationToken: _scanCts.Token)
+                var subscribed = await _subscriptionClient.UpdateAsync(location, nearbySet, proximitySet,
+                        force: force, cancellationToken: _scanCts.Token)
                     .ConfigureAwait(false);
                 _availabilityStore.SetAvailabilityChannelActive(subscribed);
 
@@ -218,7 +212,7 @@ internal sealed class NearbyPresenceScanner : IDisposable
 
     public async Task ResumeAsync(PairingAvailabilityResumeRequestDto resumeRequest)
     {
-        LogResumingSubscription(_logger, resumeRequest.ResumeToken, resumeRequest.NearbyIdentsCount, null);
+        LogResumingSubscription(_logger, resumeRequest.NearbyIdentsCount, null);
 
         await _scanGate.WaitAsync().ConfigureAwait(false);
         try
@@ -240,7 +234,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
             var proximitySet = BuildProximitySet(nearby, localIdent);
             var nearbySet = BuildPairingCandidateSet(proximitySet);
             ReplaceNearbySnapshot(nearbySet);
-            ApplyProximitySnapshot(proximitySet, force: true);
 
             var location = await GetResumeLocationAsync(resumeRequest).ConfigureAwait(false);
             _lastNearbyAvailabilityCheck = DateTime.UtcNow;
@@ -248,10 +241,7 @@ internal sealed class NearbyPresenceScanner : IDisposable
             var subscribed = await _subscriptionClient.UpdateAsync(
                     location,
                     nearbySet,
-                    nearbySet,
-                    Array.Empty<string>(),
                     proximitySet,
-                    proximityChanged: true,
                     force: true,
                     forceFullSnapshot: true,
                     cancellationToken: _scanCts.Token)
@@ -362,17 +352,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
             _lastNearbyIdentSnapshot.Clear();
             foreach (var ident in nearbySet)
                 _lastNearbyIdentSnapshot.Add(ident);
-        }
-    }
-
-    private bool ApplyProximitySnapshot(HashSet<string> proximitySet, bool force)
-    {
-        lock (_lastProximityIdentSnapshot)
-        {
-            var changed = force || !_lastProximityIdentSnapshot.SetEquals(proximitySet);
-            _lastProximityIdentSnapshot.Clear();
-            _lastProximityIdentSnapshot.UnionWith(proximitySet);
-            return changed;
         }
     }
 

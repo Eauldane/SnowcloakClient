@@ -15,21 +15,30 @@ public sealed class TextureService : IDisposable
     private const int MaxConcurrentDownloads = 8;
     private const int MaxRemoteCacheEntries = 256;
     private static readonly TimeSpan RemoteImageTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RemoteImageRetryDelay = TimeSpan.FromSeconds(30);
     private static readonly string[] AllowedRemoteImageSchemes = [Uri.UriSchemeHttp, Uri.UriSchemeHttps];
     private readonly ITextureProvider _textureProvider;
     private readonly HttpClient _httpClient;
     private readonly SemaphoreSlim _downloadSemaphore = new(MaxConcurrentDownloads);
     private readonly Lock _sync = new();
-    private readonly Dictionary<string, IDalamudTextureWrap> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Task> _loading = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _failed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IDalamudTextureWrap> _cache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Task> _loading = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _failed = new(StringComparer.Ordinal);
     private readonly Queue<string> _remoteCacheOrder = new();
+    private readonly Dictionary<string, long> _remoteFailures = new(StringComparer.Ordinal);
+    private readonly TimeProvider _timeProvider;
     private readonly CancellationTokenSource _disposeCts = new();
 
     public TextureService(ITextureProvider textureProvider)
+        : this(textureProvider, new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }), TimeProvider.System)
+    {
+    }
+
+    internal TextureService(ITextureProvider textureProvider, HttpClient httpClient, TimeProvider timeProvider)
     {
         _textureProvider = textureProvider;
-        _httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        _httpClient = httpClient;
+        _timeProvider = timeProvider;
     }
 
     public IDalamudTextureWrap LoadImage(byte[] imageData)
@@ -80,13 +89,13 @@ public sealed class TextureService : IDisposable
         if (string.IsNullOrWhiteSpace(source)) return null;
 
         return Uri.TryCreate(source, UriKind.Absolute, out var uri) && IsAllowedRemoteImageScheme(uri)
-            ? GetRemoteImage(source)
+            ? GetRemoteImage(source, uri)
             : null;
     }
 
     public IDalamudTextureWrap? GetFile(string path)
     {
-        return File.Exists(path) ? GetOrAdd(path, () => File.ReadAllBytes(path)) : null;
+        return File.Exists(path) ? GetOrAdd("file:" + Path.GetFullPath(path).ToUpperInvariant(), () => File.ReadAllBytes(path)) : null;
     }
 
     public IDalamudTextureWrap? GetProfileImage(string hash, byte[] bytes)
@@ -97,7 +106,7 @@ public sealed class TextureService : IDisposable
 
     private IDalamudTextureWrap? GetProfileTexture(string hash, Func<CancellationToken, Task<byte[]>> load)
     {
-        var key = "profile:" + hash;
+        var key = "profile:" + hash.ToUpperInvariant();
         lock (_sync)
         {
             if (_cache.TryGetValue(key, out var texture)) return texture;
@@ -157,27 +166,22 @@ public sealed class TextureService : IDisposable
         return null;
     }
 
-    private IDalamudTextureWrap? GetRemoteImage(string source)
+    private IDalamudTextureWrap? GetRemoteImage(string source, Uri uri)
     {
-        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || !IsAllowedRemoteImageScheme(uri))
-        {
-            lock (_sync)
-            {
-                _failed.Add(source);
-            }
-
-            return null;
-        }
-
         lock (_sync)
         {
+            if (_disposeCts.IsCancellationRequested) return null;
             if (_cache.TryGetValue(source, out var cached)) return cached;
-            if (_failed.Contains(source)) return null;
+            if (_remoteFailures.TryGetValue(source, out var failedAt))
+            {
+                if (_timeProvider.GetElapsedTime(failedAt) < RemoteImageRetryDelay) return null;
+                _remoteFailures.Remove(source);
+            }
             if (_loading.ContainsKey(source)) return null;
 
-            _loading[source] = Task.Run(() => LoadRemoteImageAsync(source, uri, _disposeCts.Token));
+            var token = _disposeCts.Token;
+            _loading[source] = Task.Run(() => LoadRemoteImageAsync(source, uri, token));
         }
-
         return null;
     }
 
@@ -189,34 +193,28 @@ public sealed class TextureService : IDisposable
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(disposeToken, timeoutCts.Token);
             var data = await DownloadRemoteImageAsync(uri, linkedCts.Token).ConfigureAwait(false);
             var texture = await _textureProvider.CreateFromImageAsync(data, cancellationToken: disposeToken).ConfigureAwait(false);
-            if (disposeToken.IsCancellationRequested)
-            {
-                texture.Dispose();
-                return;
-            }
-
             lock (_sync)
             {
+                if (disposeToken.IsCancellationRequested)
+                {
+                    texture.Dispose();
+                    return;
+                }
                 _cache[source] = texture;
                 _remoteCacheOrder.Enqueue(source);
                 TrimRemoteCache();
-                _loading.Remove(source);
             }
         }
         catch (Exception ex) when (IsExpectedImageLoadFailure(ex))
         {
             lock (_sync)
             {
-                _failed.Add(source);
-                _loading.Remove(source);
+                if (!disposeToken.IsCancellationRequested) _remoteFailures[source] = _timeProvider.GetTimestamp();
             }
         }
         finally
         {
-            lock (_sync)
-            {
-                _loading.Remove(source);
-            }
+            lock (_sync) _loading.Remove(source);
         }
     }
 
@@ -383,6 +381,7 @@ public sealed class TextureService : IDisposable
             _cache.Clear();
             _loading.Clear();
             _failed.Clear();
+            _remoteFailures.Clear();
             _remoteCacheOrder.Clear();
         }
 

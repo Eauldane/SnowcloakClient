@@ -7,6 +7,7 @@ using Dalamud.Utility;
 using ElezenTools.UI;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Configuration.Models;
+using Snowcloak.Services.ServerConfiguration;
 using Snowcloak.Services.Mediator;
 using Snowcloak.UI.Components;
 using Snowcloak.UI.Components.Account;
@@ -27,6 +28,8 @@ public partial class SettingsUi
     private Task<AccountOperationResult>? _accountKeyLinkTask;
     private string _accountKeyLinkMessage = string.Empty;
     private bool _accountKeyLinkSucceeded;
+    private ServerStorage? _serverUriEditTarget;
+    private string _serverUriEdit = string.Empty;
 
     private void DrawServerConfiguration()
     {
@@ -43,7 +46,7 @@ public partial class SettingsUi
 
         if (ApiController.IsConnected)
         {
-            _fontService.BigText("Service Actions");
+            _fontService.SettingsHeading("Service Actions");
             ImGuiHelpers.ScaledDummy(new Vector2(5, 5));
             const string deleteUidPopupTitle = "Delete your current UID?";
             if (ImGui.Button("Delete current UID"))
@@ -99,7 +102,7 @@ public partial class SettingsUi
             ImGui.Separator();
         }
 
-        _fontService.BigText("Service & Character Settings");
+        _fontService.SettingsHeading("Service & Character Settings");
 
         var idx = _serviceSelectionPanel.Draw();
         var playerName = _dalamudUtilService.GetPlayerName();
@@ -260,7 +263,8 @@ public partial class SettingsUi
             && selectedServer.SecretKeys.TryGetValue(currentCharacterAssignment.SecretKeyIdx, out var currentSecretKey)
             && !currentSecretKey.Key.IsNullOrEmpty();
 
-        var invalidSecretKey = _apiController.ServerState == ServerState.Unauthorized
+        var invalidSecretKey = ReferenceEquals(selectedServer, _serverConfigurationManager.CurrentServer)
+                               && _apiController.ServerState == ServerState.Unauthorized
                                && !_apiController.AuthFailureMessage.IsNullOrEmpty()
                                && _apiController.AuthFailureMessage.Contains("secret", StringComparison.OrdinalIgnoreCase);
 
@@ -288,7 +292,7 @@ public partial class SettingsUi
                 if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "Create and assign standalone key"))
                 {
                     _characterKeyAssignmentFlow.Begin(selectedServer, playerName, playerWorldId, removeInvalidSecretKey,
-                        invalidSecretKeyIdx, _registerService.RegisterAccount,
+                        invalidSecretKeyIdx, token => _registerService.RegisterAccount(selectedServer, token),
                         "Standalone key created successfully. Added a new secret key and assigned it to your current character.",
                         "Standalone key registration failed");
                 }
@@ -383,17 +387,9 @@ public partial class SettingsUi
             {
                 if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "Create standalone key"))
                 {
-                    _standaloneKeyFlow.Begin(_registerService.RegisterAccount,
+                    _standaloneKeyFlow.Begin(token => _registerService.RegisterAccount(selectedServer, token),
                         "New standalone key created.\nPlease keep a copy of your secret key in case you need to reset your plugins, or to use it on another PC.",
-                        reply =>
-                        {
-                            selectedServer.SecretKeys.Add(selectedServer.SecretKeys.Count != 0 ? selectedServer.SecretKeys.Max(p => p.Key) + 1 : 0, new SecretKey()
-                            {
-                                FriendlyName = string.Format(CultureInfo.InvariantCulture, "{0} {1}", reply.UID, string.Format(CultureInfo.InvariantCulture, "(registered {0:yyyy-MM-dd})", DateTime.Now)),
-                                Key = reply.SecretKey ?? ""
-                            });
-                            _serverConfigurationManager.Save();
-                        },
+                        _ => { },
                         "Standalone key registration failed");
                 }
             }
@@ -423,17 +419,29 @@ public partial class SettingsUi
     private void DrawServiceSettingsTab(ServerStorage selectedServer)
     {
         var serverName = selectedServer.ServerName;
-        var serverUri = selectedServer.ServerUri;
+        if (!ReferenceEquals(_serverUriEditTarget, selectedServer))
+        {
+            _serverUriEditTarget = selectedServer;
+            _serverUriEdit = selectedServer.ServerUri;
+        }
         var isMain = string.Equals(serverName, ApiController.SnowcloakServer, StringComparison.OrdinalIgnoreCase);
         var flags = isMain ? ImGuiInputTextFlags.ReadOnly : ImGuiInputTextFlags.None;
 
-        if (ImGui.InputText("Service URI", ref serverUri, 255, flags))
+        ImGui.InputText("Service URI", ref _serverUriEdit, 255, flags);
+        if (!isMain && ImGui.IsItemDeactivatedAfterEdit())
         {
-            if (_serverConfigurationManager.HasServerUri(serverUri, selectedServer))
+            if (!ServiceAddress.TryNormalize(_serverUriEdit, out var serverUri))
+                Mediator.Publish(new NotificationMessage("Invalid service address",
+                    "Enter an HTTP or WebSocket base address without credentials, a query or a fragment.", NotificationType.Warning));
+            else if (_serverConfigurationManager.HasServerUri(serverUri, selectedServer))
                 Mediator.Publish(new NotificationMessage("Service already exists",
                     "Another service already uses this URI. Select it from the service list.", NotificationType.Warning));
-            else
+            else if (!ServiceAddress.Equivalent(serverUri, selectedServer.ServerUri))
+            {
                 selectedServer.ServerUri = serverUri;
+                _serverConfigurationManager.Save();
+            }
+            _serverUriEdit = selectedServer.ServerUri;
         }
         if (isMain)
         {
@@ -459,8 +467,7 @@ public partial class SettingsUi
             ElezenImgui.DrawHelpText("Hold CTRL to delete this service");
         }
 
-        ImGui.Separator();
-        _fontService.BigText("Snowcloak Backup");
+        _fontService.SettingsHeading("Snowcloak Backup");
         ElezenImgui.DrawHelpText("Export and restore secret keys, character assignments, and notes for this service as a backup file for if you plan to reinstall the game.");
 
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, "Export secret key backup"))

@@ -18,6 +18,18 @@ public static class CharacterDataDiffer
         foreach (var objectKind in ObjectKinds)
         {
             CompareFilesAndGlamourer(oldData, newData, objectKind, changes);
+            oldData.AppearanceData.TryGetValue(objectKind, out var oldAppearance); newData.AppearanceData.TryGetValue(objectKind, out var newAppearance);
+            if (!(oldAppearance ?? []).AsSpan().SequenceEqual(newAppearance ?? [])) changes.Add(objectKind, PlayerChanges.Appearance);
+            oldData.ResourceData.TryGetValue(objectKind, out var oldResource); newData.ResourceData.TryGetValue(objectKind, out var newResource);
+            if (!(oldResource ?? []).AsSpan().SequenceEqual(newResource ?? []))
+            {
+                changes.Add(objectKind, PlayerChanges.ModFiles); changes.Add(objectKind, PlayerChanges.ModManip); changes.Add(objectKind, PlayerChanges.ForcedRedraw);
+            }
+            CompareDomain(oldData.MorphsData, newData.MorphsData, objectKind, PlayerChanges.Morphs, changes);
+            CompareDomain(oldData.TitleData, newData.TitleData, objectKind, PlayerChanges.Title, changes);
+            CompareDomain(oldData.PetData, newData.PetData, objectKind, PlayerChanges.Pet, changes);
+            CompareDomain(oldData.PositionalsData, newData.PositionalsData, objectKind, PlayerChanges.Positionals, changes);
+            CompareDomain(oldData.StatusDisplaysData, newData.StatusDisplaysData, objectKind, PlayerChanges.Moodles, changes);
             CompareCustomizePlus(oldData, newData, objectKind, changes);
 
             if (objectKind != ObjectKind.Player)
@@ -27,6 +39,12 @@ public static class CharacterDataDiffer
         }
 
         return changes;
+    }
+
+    private static void CompareDomain(Dictionary<ObjectKind, byte[]> oldData, Dictionary<ObjectKind, byte[]> newData, ObjectKind kind, PlayerChanges change, CharacterDataChangeSet changes)
+    {
+        oldData.TryGetValue(kind, out var before); newData.TryGetValue(kind, out var after);
+        if (!(before ?? []).AsSpan().SequenceEqual(after ?? [])) changes.Add(kind, change);
     }
 
     private static void CompareFilesAndGlamourer(CharacterData oldData, CharacterData newData, ObjectKind objectKind, CharacterDataChangeSet changes)
@@ -39,7 +57,7 @@ public static class CharacterDataDiffer
         if (hasNewFiles != hasOldFiles || hasNewGlamourer != hasOldGlamourer)
         {
             changes.Add(objectKind, PlayerChanges.ModFiles);
-            changes.Add(objectKind, PlayerChanges.Glamourer);
+            changes.Add(objectKind, PlayerChanges.Appearance);
             changes.Add(objectKind, PlayerChanges.ForcedRedraw);
             return;
         }
@@ -52,7 +70,7 @@ public static class CharacterDataDiffer
 
         if (hasOldGlamourer && hasNewGlamourer && !string.Equals(oldGlamourer, newGlamourer, StringComparison.Ordinal))
         {
-            changes.Add(objectKind, PlayerChanges.Glamourer);
+            changes.Add(objectKind, PlayerChanges.Appearance);
         }
     }
 
@@ -66,7 +84,7 @@ public static class CharacterDataDiffer
 
         if (!string.Equals(oldCustomizePlusData, newCustomizePlusData, StringComparison.Ordinal))
         {
-            changes.Add(objectKind, PlayerChanges.Customize);
+            changes.Add(objectKind, PlayerChanges.Morphs);
         }
     }
 
@@ -80,17 +98,17 @@ public static class CharacterDataDiffer
 
         if (!string.Equals(oldData.HeelsData, newData.HeelsData, StringComparison.Ordinal))
         {
-            changes.Add(ObjectKind.Player, PlayerChanges.Heels);
+            changes.Add(ObjectKind.Player, PlayerChanges.Positionals);
         }
 
         if (!string.Equals(oldData.HonorificData, newData.HonorificData, StringComparison.Ordinal))
         {
-            changes.Add(ObjectKind.Player, PlayerChanges.Honorific);
+            changes.Add(ObjectKind.Player, PlayerChanges.Title);
         }
 
         if (!string.Equals(oldData.PetNamesData, newData.PetNamesData, StringComparison.Ordinal))
         {
-            changes.Add(ObjectKind.Player, PlayerChanges.PetNames);
+            changes.Add(ObjectKind.Player, PlayerChanges.Pet);
         }
 
         if (!string.Equals(oldData.MoodlesData, newData.MoodlesData, StringComparison.Ordinal))

@@ -35,9 +35,13 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
     private CancellationToken _lifetime;
     private DateTime _lastStagingSweep;
     private string _registeredAccount = "";
-    private readonly ConcurrentDictionary<Guid, (FileRepairRequest Request, string Account)> _operations = new();
+    private readonly object _operationGate = new();
+    private readonly HashSet<Guid> _retiredOperations = [];
+    private readonly Dictionary<Guid, Task> _operationReleases = [];
+    private int _stopping;
+    private readonly ConcurrentDictionary<Guid, (RepairOperation Lifetime, ApiController.FileRepairRequester Requester)> _operations = new();
     private readonly ConcurrentDictionary<(Guid, string), Guid> _generations = new();
-    public bool Recovering => !_operations.IsEmpty;
+    public bool Recovering => _operations.Values.Any(operation => operation.Lifetime.IsCurrent);
     public RepairSourceIndex Sources { get; }
     public string Account => _servers.CurrentApiUrl + "/" + _api.UID;
     public bool Enabled { get { lock (_settings) return _settings.GetValueOrDefault(Account, true); } }
@@ -74,9 +78,12 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
     }
     private void OnStatus(FileRepairStatus status)
     {
-        if (status.State == FileRepairState.Complete && _operations.TryGetValue(status.OperationId, out var operation)
-            && operation.Account == Account && _generations.TryGetValue((status.OperationId, status.Hash), out var generation) && generation == status.Generation)
-            _negative.ClearMissing(status.Hash);
+        lock (_operationGate)
+        {
+            if (status.State == FileRepairState.Complete && _operations.TryGetValue(status.OperationId, out var operation)
+                && operation.Lifetime.IsCurrent && _generations.TryGetValue((status.OperationId, status.Hash), out var generation) && generation == status.Generation)
+                _negative.ClearMissing(operation.Lifetime.Scope, status.Hash);
+        }
     }
     private async Task RegisterQuietlyAsync()
     {
@@ -98,12 +105,12 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
             await RegisterQuietlyAsync().ConfigureAwait(false);
             foreach (var (id, op) in _operations)
             {
-                if (op.Account != Account) { _operations.TryRemove(id, out _); continue; }
-                try { await _api.FileRepairHeartbeat(id, ct).ConfigureAwait(false); }
+                if (!op.Lifetime.IsCurrent) { await ReleaseAsync(id).ConfigureAwait(false); continue; }
+                try { await op.Lifetime.SendAsync(() => op.Requester.HeartbeatAsync(id), ct).ConfigureAwait(false); }
                 catch (Exception ex) { _logger.LogDebug(ex, "Repair lease heartbeat deferred"); }
             }
-            foreach (var (key, value) in _staged.Where(p => p.Value.Created.AddMinutes(5) < DateTime.UtcNow || p.Value.Account != Account || !Enabled))
-                if (_staged.TryRemove(key, out _)) DeleteStaged(value.Path);
+            foreach (var file in _staged.Where(p => p.Value.Created.AddMinutes(5) < DateTime.UtcNow || p.Value.Account != Account || !Enabled))
+                if (_staged.TryRemove(file)) DeleteStaged(file.Value.Path);
             if (_lastStagingSweep.AddHours(1) < DateTime.UtcNow)
             {
                 await Task.Run(SweepAbandonedStaging, ct).ConfigureAwait(false);
@@ -161,6 +168,7 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
         if (!Enabled || probes.Length > 32) return;
         var account = Account;
         var offers = new List<FileRepairOffer>();
+        var prepared = new Dictionary<(string, Guid), (string Path, string Account, DateTime Created)>();
         using var ct = CancellationTokenSource.CreateLinkedTokenSource(_donor.Token); ct.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
@@ -174,30 +182,42 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
                     var path = Path.Combine(_root, Guid.NewGuid().ToString("N"));
                     if (await TryStageLocalAsync(probe.Hash, path, admission.Token).ConfigureAwait(false))
                     {
-                        if (_staged.TryAdd((probe.Hash, probe.Generation), (path, account, DateTime.UtcNow))) { offer.Availability = FileRepairAvailability.Available; offer.Size = new FileInfo(path).Length; }
+                        var file = (Path: path, Account: account, Created: DateTime.UtcNow);
+                        if (_staged.TryAdd((probe.Hash, probe.Generation), file))
+                        {
+                            prepared.Add((probe.Hash, probe.Generation), file);
+                            offer.Availability = FileRepairAvailability.Available; offer.Size = new FileInfo(path).Length;
+                        }
                         else DeleteStaged(path);
                     }
                     else offer.Availability = FileRepairAvailability.Unavailable;
                 }
                 offers.Add(offer);
             }
-            if (Enabled && account == Account) await _api.FileRepairReply(offers, ct.Token).ConfigureAwait(false);
+            if (Enabled && account == Account)
+            {
+                var assignments = await _api.FileRepairOfferAssignments(offers, ct.Token).ConfigureAwait(false);
+                var accepted = assignments.Select(a => (a.Hash, a.Generation)).ToHashSet();
+                ReleaseProbeFiles(prepared.Where(p => !accepted.Contains(p.Key)));
+                foreach (var assignment in assignments) await AssignAsync(assignment).ConfigureAwait(false);
+            }
+            else ReleaseProbeFiles(prepared);
         }
         catch (OperationCanceledException)
         {
-            ReleaseProbeFiles(probes);
+            ReleaseProbeFiles(prepared);
             if (Enabled && account == Account)
             {
                 try { await _api.FileRepairReply(probes.Select(p => new FileRepairOffer { Hash = p.Hash, Generation = p.Generation, Availability = FileRepairAvailability.Busy }).ToList(), CancellationToken.None).ConfigureAwait(false); }
                 catch (Exception ex) { _logger.LogDebug(ex, "Busy donor reply deferred"); }
             }
         }
-        catch (Exception ex) { ReleaseProbeFiles(probes); _logger.LogDebug(ex, "Repair donor probe deferred"); }
+        catch (Exception ex) { ReleaseProbeFiles(prepared); _logger.LogDebug(ex, "Repair donor probe deferred"); }
     }
-    private void ReleaseProbeFiles(FileRepairProbe[] probes)
+    private void ReleaseProbeFiles(IEnumerable<KeyValuePair<(string, Guid), (string Path, string Account, DateTime Created)>> files)
     {
-        foreach (var probe in probes)
-            if (_staged.TryRemove((probe.Hash, probe.Generation), out var file)) DeleteStaged(file.Path);
+        foreach (var file in files)
+            if (_staged.TryRemove(file)) DeleteStaged(file.Value.Path);
     }
     private void Track(Task task)
     {
@@ -206,8 +226,11 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
     }
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
+        Interlocked.Exchange(ref _stopping, 1);
         _donor.Cancel();
-        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        var stopped = base.StopAsync(cancellationToken);
+        await Task.WhenAll(_operations.Keys.Select(ReleaseAsync)).WaitAsync(cancellationToken).ConfigureAwait(false);
+        await stopped.ConfigureAwait(false);
         await Task.WhenAll(_donorTasks.Keys).WaitAsync(cancellationToken).ConfigureAwait(false);
     }
     private Task AssignAsync(FileRepairAssignment assignment) { Track(UploadInBackgroundAsync(assignment)); return Task.CompletedTask; }
@@ -248,26 +271,68 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
         try { await _api.FileRepairProgress(a, bytes, failed, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception ex) { _logger.LogDebug(ex, "Repair progress notification deferred"); }
     }
+    public Guid CreateOrResumeOperation(Guid? previous)
+    {
+        lock (_operationGate)
+        {
+            if (previous is { } id && !_retiredOperations.Contains(id)
+                && (!_operations.TryGetValue(id, out var operation) || operation.Lifetime.IsCurrent)) return id;
+            return Guid.NewGuid();
+        }
+    }
+    private (RepairOperation Lifetime, ApiController.FileRepairRequester Requester) GetOperation(Guid id, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_operationGate)
+        {
+            if (Volatile.Read(ref _stopping) != 0 || _retiredOperations.Contains(id)) throw new OperationCanceledException("The repair operation has been released.");
+            if (_operations.TryGetValue(id, out var existing))
+            {
+                existing.Lifetime.CheckCurrent();
+                return existing;
+            }
+            var account = Account;
+            var scope = _transfers.FilesCdnUri?.AbsoluteUri ?? throw new InvalidOperationException("File transfers are not initialised yet.");
+            var requester = _api.CaptureFileRepairRequester();
+            var operation = new RepairOperation(scope,
+                () => Volatile.Read(ref _stopping) == 0 && Account == account && _transfers.FilesCdnUri?.AbsoluteUri == scope && requester.IsCurrent,
+                () => requester.CancelAsync(id));
+            operation.CheckCurrent();
+            _operations[id] = (operation, requester);
+            return (operation, requester);
+        }
+    }
     public async Task ProtectAsync(FileRepairRequest request, CancellationToken ct)
     {
-        _operations[request.OperationId] = (request, Account);
+        var operation = GetOperation(request.OperationId, ct);
         foreach (var batch in request.Hashes.Chunk(256))
-            await _api.FileRepairStart(new() { OperationId = request.OperationId, Context = request.Context, ContextId = request.ContextId, Audience = request.Audience, Hashes = batch, ProtectOnly = true }, ct).ConfigureAwait(false);
+            await operation.Lifetime.SendAsync(() => operation.Requester.StartAsync(new()
+            {
+                OperationId = request.OperationId, Context = request.Context, ContextId = request.ContextId,
+                Audience = request.Audience, Hashes = batch, ProtectOnly = true
+            }), ct).ConfigureAwait(false);
     }
     public async Task<List<FileRepairStatus>> WaitAsync(FileRepairRequest request, Action<string>? progress, CancellationToken ct)
     {
-        _operations.TryAdd(request.OperationId, (request, Account));
+        var operation = GetOperation(request.OperationId, ct);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, operation.Lifetime.Retirement);
+        ct = lifetime.Token;
         var result = new List<FileRepairStatus>();
         foreach (var batch in request.Hashes.Chunk(256))
         {
             var part = new FileRepairRequest { OperationId = request.OperationId, Context = request.Context, ContextId = request.ContextId, Audience = request.Audience, Hashes = batch };
-            var statuses = await _api.FileRepairStart(part, ct).ConfigureAwait(false);
-            foreach (var status in statuses) _generations[(request.OperationId, status.Hash)] = status.Generation;
+            var statuses = await operation.Lifetime.SendAsync(() => operation.Requester.StartAsync(part), ct).ConfigureAwait(false);
+            lock (_operationGate)
+            {
+                operation.Lifetime.CheckCurrent();
+                foreach (var status in statuses) _generations[(request.OperationId, status.Hash)] = status.Generation;
+            }
             while (statuses.Any(s => s.State is FileRepairState.Searching or FileRepairState.Uploading))
             {
                 progress?.Invoke("Recovering missing files...");
                 await Task.Delay(1000, ct).ConfigureAwait(false);
-                statuses = (await _api.FileRepairGetStatus(request.OperationId, batch, ct).ConfigureAwait(false)).Where(s => batch.Contains(s.Hash, StringComparer.Ordinal)).ToList();
+                statuses = (await operation.Lifetime.SendAsync(() => operation.Requester.StatusAsync(request.OperationId, batch), ct).ConfigureAwait(false))
+                    .Where(s => batch.Contains(s.Hash, StringComparer.Ordinal)).ToList();
                 if (statuses.Count == 0) throw new IOException("Repair operation expired. Retry the download.");
             }
             foreach (var status in statuses) OnStatus(status);
@@ -277,15 +342,47 @@ public sealed class FileRepairService : BackgroundService, IMediatorSubscriber
     }
     public async Task ReleaseAsync(Guid operation)
     {
-        _operations.TryRemove(operation, out _);
-        foreach (var key in _generations.Keys.Where(k => k.Item1 == operation)) _generations.TryRemove(key, out _);
-        try { await _api.FileRepairCancel(operation, CancellationToken.None).ConfigureAwait(false); }
+        Task release;
+        lock (_operationGate)
+        {
+            if (!_operationReleases.TryGetValue(operation, out release!))
+            {
+                bool firstRelease = _retiredOperations.Add(operation);
+                try
+                {
+                    if (!_operations.TryGetValue(operation, out var active))
+                    {
+                        if (!firstRelease) return;
+                        var requester = _api.CaptureFileRepairRequester();
+                        active = (new RepairOperation("", () => false, () => requester.CancelAsync(operation)), requester);
+                        _operations[operation] = active;
+                    }
+                    release = active.Lifetime.RetireAsync();
+                }
+                catch (Exception ex) { release = Task.FromException(ex); }
+                _operationReleases[operation] = release;
+                foreach (var key in _generations.Keys.Where(k => k.Item1 == operation)) _generations.TryRemove(key, out _);
+            }
+        }
+        try
+        {
+            await release.ConfigureAwait(false);
+            lock (_operationGate) _operations.TryRemove(operation, out _);
+        }
         catch (Exception ex) { _logger.LogDebug(ex, "Repair operation release deferred; protection will expire"); }
+        finally
+        {
+            lock (_operationGate)
+                if (_operationReleases.TryGetValue(operation, out var current) && ReferenceEquals(current, release))
+                    _operationReleases.Remove(operation);
+        }
     }
     public override void Dispose()
     {
         _api.FileRepairProbeReceived -= ProbeAsync; _api.FileRepairAssignmentReceived -= AssignAsync; _api.FileRepairStatusReceived -= OnStatus;
         Mediator.UnsubscribeAll(this);
+        Interlocked.Exchange(ref _stopping, 1);
+        foreach (var id in _operations.Keys) _ = ReleaseAsync(id);
         _donor.Cancel(); base.Dispose();
     }
 }

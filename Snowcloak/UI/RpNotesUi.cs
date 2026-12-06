@@ -80,6 +80,8 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
     private RpNotesExport? _import;
     private RpNotesView? _importBaseline;
     private bool _confirmDelete, _confirmReset;
+    private Task<bool>? _resetTask;
+    private string _resetScope = "";
     private readonly HashSet<string> _importSelection = new(StringComparer.Ordinal);
     private int _importShown = 50;
     private string _notice = "";
@@ -146,13 +148,18 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
     {
         UpdateSaves();
         FlushChanges();
-        if (_drafts.Values.All(draft => !draft.Dirty && draft.Saving == null)) return true;
+        if (_resetTask == null && _drafts.Values.All(draft => !draft.Dirty && draft.Saving == null)) return true;
         _notice = "Saving journal...";
         return false;
     }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        if (_resetTask is { } reset)
+        {
+            await reset.WaitAsync(cancellationToken).ConfigureAwait(false);
+            ConsumeNotebookReset();
+        }
         FlushChanges();
         foreach (var draft in _drafts.Values)
         {
@@ -170,6 +177,7 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
 
     public void UpdateSaves()
     {
+        ConsumeNotebookReset();
         foreach (var draft in _drafts.Values) {
             if (draft.Saving?.IsCompleted == true) {
                 if (!draft.Saving.IsCompletedSuccessfully || !draft.Saving.Result) {
@@ -203,6 +211,11 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
             _pendingOpen = null;
             if (CanOpenJournal(request.TargetUid)) ApplyOpenRequest(request);
         }
+        if (_resetTask != null && _resetScope == view.Scope)
+        {
+            ImGui.TextUnformatted("Deleting notebook...");
+            return;
+        }
         UpdateOwnProfiles(view);
         if (_notice.Length > 0) { ImGui.TextWrapped(_notice); if (ImGui.SmallButton("Dismiss")) _notice = ""; }
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Book, _showList ? "Back to journal" : "All journals")) _showList = !_showList;
@@ -216,6 +229,7 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
         ImGui.SameLine();
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Cog, "Journal options")) ImGui.OpenPopup("Notes files");
         DrawFiles(view);
+        if (_resetTask != null && _resetScope == view.Scope) return;
         if (_importTask?.IsCompleted == true) {
             _import = _importTask.IsCompletedSuccessfully ? _importTask.Result : null; _importTask = null;
             if (_import != null && _importBaseline != null) {
@@ -238,6 +252,7 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
             return;
         }
         using var editor = ImRaii.Child("dossier-detail", Vector2.Zero, false);
+        using var resetting = ImRaii.Disabled(_resetTask != null && _resetScope == view.Scope);
         if (editor) DrawEditor(view);
     }
 
@@ -1331,7 +1346,7 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
             ImGui.EndCombo();
         }
         ImGui.TextWrapped("Server copies and backups are accessible to service operators. Local copies and exports are readable with OS access.");
-        ImGui.Checkbox("Include pending local changes in export", ref _includePending);
+        ImGui.Checkbox("Include pending drafts (rescue export)", ref _includePending);
         if (ImGui.Button("Export notebook...")) {
             var scope = view.Scope; var pending = _includePending;
             _dialogs.SaveFileDialog("Export detailed notes", ".json", "Snowcloak-detailed-notes", ".json", (ok, path) => {
@@ -1345,13 +1360,38 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
             }, 1, null);
         }
         if (ImGui.Button("Clear downloaded copies (keep server notes)")) _ = _service.ClearCache(view.Scope);
+        using var resetting = ImRaii.Disabled(_resetTask != null);
         if (ImGui.Button("Delete entire server notebook...")) _confirmReset = true;
         if (_confirmReset) {
             ImGui.TextWrapped("Permanently delete all detailed dossiers and character perspectives on the server?");
-            if (ImGui.Button("Confirm notebook deletion")) { _ = _service.Reset(view.Scope); _confirmReset = false; _draft = null; _drafts.Clear(); }
+            if (ImGui.Button("Confirm notebook deletion")) BeginNotebookReset(view.Scope);
             if (ImGui.Button("Cancel")) _confirmReset = false;
         }
         ImGui.EndPopup();
+    }
+
+    private void BeginNotebookReset(string scope)
+    {
+        if (_resetTask != null) return;
+        _resetScope = scope;
+        _confirmReset = false;
+        _resetTask = _service.Reset(scope);
+    }
+
+    private void ConsumeNotebookReset()
+    {
+        if (_resetTask?.IsCompleted != true) return;
+        if (_resetTask.IsCompletedSuccessfully && _resetTask.Result)
+        {
+            foreach (var key in _drafts.Where(entry => entry.Value.Scope == _resetScope).Select(entry => entry.Key).ToList())
+                _drafts.Remove(key);
+            if (_draft?.Scope == _resetScope) _draft = null;
+            if (_displayScope == _resetScope) { _target = ""; _card = _perspective = Guid.Empty; }
+            _notice = "Notebook deleted.";
+        }
+        else _notice = "Notebook deletion failed.";
+        _resetTask = null;
+        _resetScope = "";
     }
 
     private void DrawImport(RpNotesView view)
@@ -1401,7 +1441,7 @@ public sealed class RpNotesUi : DisposableMediatorSubscriberBase
     }
     private void Flush(Draft? draft)
     {
-        if (draft == null || !draft.Dirty || draft.Saving != null) return;
+        if (draft == null || !draft.Dirty || draft.Saving != null || (_resetTask != null && draft.Scope == _resetScope)) return;
         draft.Dirty = false;
         draft.Saving = _service.Save(draft.Scope, draft.Target, RpNotesPolicy.Clone(draft.Dossier), RpNotesPolicy.Clone(draft.Own), draft.CharactersVersion);
     }

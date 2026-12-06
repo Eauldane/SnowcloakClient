@@ -75,7 +75,7 @@ public partial class CompactUi
         var width = ElezenImgui.GetWindowContentRegionWidth();
         var textWidth = Math.Max(80f * scale, width - 74f * scale);
         var text = announcement.IsMaintenance ? "Maintenance: " + announcement.Text : announcement.Text;
-        var textSize = ImGui.CalcTextSize(text);
+        var textSize = ImGui.CalcTextSize(text, false, textWidth);
         var height = Math.Max(34f * scale, textSize.Y + 16f * scale);
         var max = min + new Vector2(width, height);
         var drawList = ImGui.GetWindowDrawList();
@@ -159,6 +159,7 @@ public partial class CompactUi
 
         if (_apiController.ServerState is ServerState.Connected)
         {
+            var identityRight = ImGui.GetItemRectMax().X;
             if (ImGui.IsItemClicked())
             {
                 ImGui.SetClipboardText(_apiController.DisplayName);
@@ -171,6 +172,7 @@ public partial class CompactUi
                 var origTextSize = ImGui.CalcTextSize(_apiController.UID);
                 ImGui.SetCursorPosX((ImGui.GetWindowContentRegionMax().X - ImGui.GetWindowContentRegionMin().X) / 2 - (origTextSize.X / 2));
                 ElezenImgui.ColouredText(_apiController.UID, uidColour, uidGlowColour);
+                identityRight = Math.Max(identityRight, ImGui.GetItemRectMax().X);
                 if (ImGui.IsItemClicked())
                 {
                     ImGui.SetClipboardText(_apiController.UID);
@@ -180,15 +182,33 @@ public partial class CompactUi
             
             var headerEnd = ImGui.GetCursorPos();
             var buttonSize = new Vector2(34f, 30f) * ImGuiHelpers.GlobalScale;
-            var buttonHeight = buttonSize.Y;
-            var buttonWidth = buttonSize.X;
-            var buttonX = ImGui.GetWindowContentRegionMax().X - buttonWidth;
-            var buttonY = headerStart.Y + ((headerEnd.Y - headerStart.Y) - buttonHeight) / 2f;
+            var spacing = ImGui.GetStyle().ItemSpacing.X;
+            var buttonX = ImGui.GetWindowContentRegionMax().X - buttonSize.X;
+            var rpButtonX = buttonX - buttonSize.X - spacing;
+            var showQuickRp = _selectedMenu == Menu.IndividualPairs;
+            var rpButtonScreenX = ImGui.GetCursorScreenPos().X - headerEnd.X + rpButtonX;
+            var buttonsBelowIdentity = showQuickRp && identityRight + spacing > rpButtonScreenX;
+            var buttonY = buttonsBelowIdentity
+                ? headerEnd.Y
+                : headerStart.Y + (headerEnd.Y - headerStart.Y - buttonSize.Y) / 2f;
+
+            if (showQuickRp)
+            {
+                ImGui.SetCursorPos(new Vector2(rpButtonX, buttonY));
+                if (DrawCompactIconButton(FontAwesomeIcon.CommentDots, buttonSize, "quick-rp-status"))
+                    ImGui.OpenPopup("rp-status-presets");
+                ElezenImgui.AttachTooltip("Quick-set RP status");
+                DrawRpStatusPresets();
+            }
+
             ImGui.SetCursorPos(new Vector2(buttonX, buttonY));
+            using (ImRaii.Disabled(_vanitySaveOperation.IsRunning))
             using (ImRaii.PushId("vanity-id-edit"))
             {
                 if (DrawCompactIconButton(FontAwesomeIcon.Pen, buttonSize, "vanity-id-edit"))
                 {
+                    _vanitySaveOperation.Reset();
+                    _vanitySaveFailed = false;
                     _vanityIdInput = _apiController.VanityId ?? string.Empty;
                     _patreonLoginFeedback = null;
                     _patreonLoginFeedbackLevel = PatreonLoginFeedbackLevel.None;
@@ -205,7 +225,8 @@ public partial class CompactUi
                 }
             }
             ElezenImgui.AttachTooltip("Edit vanity ID");
-            ImGui.SetCursorPos(headerEnd);
+            if (!buttonsBelowIdentity)
+                ImGui.SetCursorPos(headerEnd);
         }
 
         if (_apiController.ServerState is not ServerState.Connected)

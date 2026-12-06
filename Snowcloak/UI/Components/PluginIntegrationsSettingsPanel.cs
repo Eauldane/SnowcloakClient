@@ -42,7 +42,6 @@ public sealed class PluginIntegrationsSettingsPanel
 
     public void Draw()
     {
-        _fontService.BigText("Plugin Integrations");
         ElezenImgui.WrappedText("Review what each companion plugin has requested, approve only the capabilities you want it to use, and inspect its current activity.");
         ElezenImgui.DrawHelpText("New plugins start without permissions. A plugin can query its current grant and is notified whenever you change it.");
 
@@ -53,8 +52,7 @@ public sealed class PluginIntegrationsSettingsPanel
 
         DrawOverview(_integrations);
 
-        ImGui.Separator();
-        _fontService.BigText("Detected Plugin Integrations");
+        _fontService.SettingsHeading("Detected Plugin Integrations");
         if (_integrations.Count == 0)
         {
             ElezenImgui.ColouredWrappedText("No plugin has requested Snowcloak IPC access yet.", ImGuiColors.DalamudGrey);

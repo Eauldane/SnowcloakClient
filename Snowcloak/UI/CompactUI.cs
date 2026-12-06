@@ -95,6 +95,8 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
     private readonly AccountUidGenerationFlow _accountUidFlow;
     private readonly AccountRegistrationService _registerService;
     private string _secretKey = string.Empty;
+    private readonly ElezenTools.Core.Async.AsyncOp<bool> _vanitySaveOperation = new();
+    private bool _vanitySaveFailed;
     private bool _showVanityIdModal;
     private string _vanityIdInput = string.Empty;
     private Vector3 _vanityColour = Vector3.One;
@@ -234,13 +236,16 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
                 ElezenImgui.ColouredWrappedText($"Your Snowcloak installation is out of date, the current version is {ver.Major}.{ver.Minor}.{ver.Build}. You may not be able to sync correctly or at all until you update. Open /xlplugins and update the plugin.", ImGuiColors.DalamudRed);
             }
 
-            DrawMainIdentityPanelBackground();
+            var showPairList = _selectedMenu == Menu.IndividualPairs;
+            if (!showPairList)
+                DrawMainIdentityPanelBackground();
             DrawAnnouncementBanners();
             using (ImRaii.PushId("header")) DrawUIDHeader();
 
             if (_apiController.ServerState is ServerState.Connected or ServerState.Degraded or ServerState.Resuming)
             {
-                ImGui.Separator();
+                if (!showPairList)
+                    ImGui.Separator();
                 using var disabledDuringRecovery = ImRaii.Disabled(_apiController.ServerState is ServerState.Degraded or ServerState.Resuming);
 
                 switch (_selectedMenu)

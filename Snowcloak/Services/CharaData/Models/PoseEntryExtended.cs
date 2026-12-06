@@ -1,11 +1,7 @@
-﻿using Dalamud.Utility;
 using Lumina.Excel.Sheets;
 using Snowcloak.API.Dto.CharaData;
-using System.Globalization;
 using System.Numerics;
-using System.Text;
 
-using ElezenTools.Services;
 
 namespace Snowcloak.Services.CharaData.Models;
 
@@ -27,9 +23,9 @@ public sealed record PoseEntryExtended : PoseEntry
     public bool HasPoseData { get; }
     public bool HasWorldData { get; }
     public Vector3 Position { get; } = new();
-    public Vector2 MapCoordinates { get; private set; } = new();
+    public Vector2? MapCoordinates { get; private set; }
     public Quaternion Rotation { get; } = new();
-    public Map Map { get; private set; }
+    public Map? Map { get; private set; }
     public string WorldDataDescriptor { get; private set; } = string.Empty;
 
     public static async Task<PoseEntryExtended> Create(PoseEntry baseEntry, CharaDataMetaInfoExtendedDto parent, DalamudUtilService dalamudUtilService)
@@ -38,38 +34,10 @@ public sealed record PoseEntryExtended : PoseEntry
 
         if (newPose.HasWorldData)
         {
-            var worldData = newPose.WorldData!.Value;
-            newPose.MapCoordinates = await Service.RunOnFrameworkAsync(() =>
-                    MapUtil.WorldToMap(new Vector2(worldData.PositionX, worldData.PositionY), dalamudUtilService.Maps[worldData.LocationInfo.MapId].Map))
-                .ConfigureAwait(false);
-            newPose.Map = dalamudUtilService.Maps[worldData.LocationInfo.MapId].Map;
-
-            StringBuilder sb = new();
-            sb.AppendLine("Server: " + dalamudUtilService.WorldData[(ushort)worldData.LocationInfo.ServerId]);
-            sb.AppendLine("Territory: " + dalamudUtilService.TerritoryData[worldData.LocationInfo.TerritoryId]);
-            sb.AppendLine("Map: " + dalamudUtilService.Maps[worldData.LocationInfo.MapId].MapName);
-
-            if (worldData.LocationInfo.WardId != 0)
-                sb.AppendLine("Ward #: " + worldData.LocationInfo.WardId);
-            if (worldData.LocationInfo.DivisionId != 0)
-            {
-                sb.AppendLine("Subdivision: " + worldData.LocationInfo.DivisionId switch
-                {
-                    1 => "No",
-                    2 => "Yes",
-                    _ => "-"
-                });
-            }
-            if (worldData.LocationInfo.HouseId != 0)
-            {
-                sb.AppendLine("House #: " + (worldData.LocationInfo.HouseId == 100 ? "Apartments" : worldData.LocationInfo.HouseId.ToString()));
-            }
-            if (worldData.LocationInfo.RoomId != 0)
-            {
-                sb.AppendLine("Apartment #: " + worldData.LocationInfo.RoomId);
-            }
-            sb.AppendLine("Coordinates: X: " + newPose.MapCoordinates.X.ToString("0.0", CultureInfo.InvariantCulture) + ", Y: " + newPose.MapCoordinates.Y.ToString("0.0", CultureInfo.InvariantCulture));
-            newPose.WorldDataDescriptor = sb.ToString();
+            var display = await WorldLocationDisplay.Create(newPose.WorldData, dalamudUtilService).ConfigureAwait(false);
+            newPose.MapCoordinates = display.Coordinates;
+            newPose.Map = display.Map;
+            newPose.WorldDataDescriptor = display.Description;
         }
 
         return newPose;

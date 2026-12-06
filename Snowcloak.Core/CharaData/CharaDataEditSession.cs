@@ -5,7 +5,7 @@ namespace Snowcloak.Core.CharaData;
 
 public sealed class CharaDataEditSession
 {
-    private readonly Baseline _baseline;
+    private Baseline _baseline;
     private readonly List<UserData> _users;
     private readonly List<GroupData> _groups;
     private readonly List<PoseEntry> _poses;
@@ -225,10 +225,7 @@ public sealed class CharaDataEditSession
     public void SetExpiry(int year, int month, int day)
     {
         var daysInMonth = DateTime.DaysInMonth(year, month);
-        if (day > daysInMonth)
-        {
-            day = 1;
-        }
+        day = Math.Min(day, daysInMonth);
 
         ExpiryDate = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc);
     }
@@ -252,6 +249,53 @@ public sealed class CharaDataEditSession
         _poses.AddRange(ClonePoses(_baseline.Poses));
     }
 
+    public CharaDataUpdateDto CaptureDraft() => new(Id)
+    {
+        Description = Description,
+        ExpiryDate = ExpiryDate,
+        AccessType = AccessType,
+        ShareType = ShareType,
+        AllowedUsers = [.. _users.Select(user => user.UID)],
+        AllowedGroups = [.. _groups.Select(group => group.GID)],
+        GlamourerData = GlamourerData,
+        CustomizeData = CustomizeData,
+        ManipulationData = ManipulationData,
+        FileGamePaths = FileGamePaths.ToList(),
+        FileSwaps = FileSwaps.ToList(),
+        Poses = ClonePoses(_poses)
+    };
+
+    public void Acknowledge(CharaDataFullDto saved, CharaDataUpdateDto submittedDraft)
+    {
+        var latest = CaptureDraft();
+        _baseline = Baseline.From(saved);
+        UndoChanges();
+        if (!Same(latest.Description, submittedDraft.Description)) Description = latest.Description!;
+        if (latest.ExpiryDate != submittedDraft.ExpiryDate) ExpiryDate = latest.ExpiryDate!.Value;
+        if (!Same(latest.GlamourerData, submittedDraft.GlamourerData)) GlamourerData = latest.GlamourerData!;
+        if (!Same(latest.CustomizeData, submittedDraft.CustomizeData)) CustomizeData = latest.CustomizeData!;
+        if (!Same(latest.ManipulationData, submittedDraft.ManipulationData)) ManipulationData = latest.ManipulationData!;
+        if (latest.AccessType != submittedDraft.AccessType) AccessType = latest.AccessType!.Value;
+        if (latest.ShareType != submittedDraft.ShareType) ShareType = latest.ShareType!.Value;
+        if (!SameUserIds(latest.AllowedUsers!, submittedDraft.AllowedUsers!))
+        {
+            _users.Clear();
+            _users.AddRange(latest.AllowedUsers!.Select(uid => saved.AllowedUsers.FirstOrDefault(user => Same(user.UID, uid)) ?? new UserData(uid)));
+        }
+        if (!SameGroupIds(latest.AllowedGroups!, submittedDraft.AllowedGroups!))
+        {
+            _groups.Clear();
+            _groups.AddRange(latest.AllowedGroups!.Select(gid => saved.AllowedGroups.FirstOrDefault(group => Same(group.GID, gid)) ?? new GroupData(gid)));
+        }
+        if (!SameEntries(latest.FileGamePaths!, submittedDraft.FileGamePaths!)) SetFileGamePaths(latest.FileGamePaths!);
+        if (!SameEntries(latest.FileSwaps!, submittedDraft.FileSwaps!)) SetFileSwaps(latest.FileSwaps!);
+        if (!SamePoses(latest.Poses!, submittedDraft.Poses!))
+        {
+            _poses.Clear();
+            _poses.AddRange(ClonePoses(latest.Poses!));
+        }
+    }
+
     public CharaDataUpdateDto ToUpdateDto()
     {
         var changes = ChangeSet;
@@ -266,8 +310,8 @@ public sealed class CharaDataEditSession
             GlamourerData = changes.GlamourerData ? _glamourerData : null,
             CustomizeData = changes.CustomizeData ? _customizeData : null,
             ManipulationData = changes.ManipulationData ? _manipulationData : null,
-            FileGamePaths = changes.FileGamePaths ? _fileGamePaths : null,
-            FileSwaps = changes.FileSwaps ? _fileSwaps : null,
+            FileGamePaths = changes.FileGamePaths ? _fileGamePaths!.ToList() : null,
+            FileSwaps = changes.FileSwaps ? _fileSwaps!.ToList() : null,
             Poses = changes.Poses ? ClonePoses(_poses) : null,
         };
     }

@@ -26,8 +26,9 @@ public sealed class NotificationSettingsPanel
         var onlineNotifsPairsOnly = _configService.Current.ShowOnlineNotificationsOnlyForIndividualPairs;
         var onlineNotifsNamedOnly = _configService.Current.ShowOnlineNotificationsOnlyForNamedPairs;
 
-        _fontService.BigText("Notifications");
 
+
+        _fontService.SettingsHeading("Display");
         ImGui.SetNextItemWidth(250 * ImGuiHelpers.GlobalScale);
         SettingsUiControls.DrawCombo("Info Notification Display##settingsUi", Enum.GetValues<NotificationLocation>(), i => i.ToString(),
             _selectedComboItems,
@@ -36,7 +37,7 @@ public sealed class NotificationSettingsPanel
         ElezenImgui.DrawHelpText("The location where \"Info\" notifications will display."
             + Environment.NewLine + "'Nowhere' will not show any Info notifications"
             + Environment.NewLine + "'Chat' will print Info notifications in chat"
-            + Environment.NewLine + "'Toast' will show Warning toast notifications in the bottom right corner"
+            + Environment.NewLine + "'Toast' will show Info toast notifications in the bottom right corner"
             + Environment.NewLine + "'Both' will show chat as well as the toast notification");
 
         ImGui.SetNextItemWidth(250 * ImGuiHelpers.GlobalScale);
@@ -67,11 +68,18 @@ public sealed class NotificationSettingsPanel
         }
         ElezenImgui.DrawHelpText("Enabling this will not show any \"Warning\" labeled messages for missing optional plugins.");
 
+        var showReleaseNotes = _configService.Current.ShowReleaseNotesAfterUpdates;
+        if (ImGui.Checkbox("Show release notes after updates", ref showReleaseNotes))
+        {
+            _configService.Update(c => c.ShowReleaseNotesAfterUpdates = showReleaseNotes);
+        }
+
+        _fontService.SettingsHeading("Pairs");
         if (ImGui.Checkbox("Enable online notifications", ref onlineNotifs))
         {
             _configService.Update(c => c.ShowOnlineNotifications = onlineNotifs);
         }
-        ElezenImgui.DrawHelpText("Enabling this will show a small notification (type: Info) in the bottom right corner when pairs go online.");
+        ElezenImgui.DrawHelpText("Show an Info notification when pairs go online, using Info Notification Display above.");
 
         using (ImRaii.Disabled(!onlineNotifs))
         {

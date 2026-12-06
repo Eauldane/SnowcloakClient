@@ -1,4 +1,4 @@
-﻿using ElezenTools.UI;
+using ElezenTools.UI;
 using Snowcloak.API.Data;
 using Snowcloak.API.Data.Comparer;
 using Snowcloak.API.Data.Enum;
@@ -37,10 +37,9 @@ public class Pair : DisposableMediatorSubscriberBase, IAsyncDisposable
     private volatile TaskCompletionSource _cachedPlayerReadySignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private OnlineUserIdentDto? _onlineUserIdentDto;
     private int _disposed;
+    private volatile bool _synchronisationSuspended;
 
   
-    private static readonly long FullDataRequestCooldownTicks = (long)TimeSpan.FromSeconds(65).TotalMilliseconds;
-    private long _lastFullDataRequestTick;
     public Vector4 PairColour { get; private set; }
 
     public Pair(ILogger<Pair> logger, UserData userData, PairHandlerFactory cachedPlayerFactory,
@@ -87,7 +86,7 @@ public class Pair : DisposableMediatorSubscriberBase, IAsyncDisposable
     private AppearanceCategoryMask TemporaryReceiveCategories => TemporaryAppearance?.Grants
         .Aggregate(AppearanceCategoryMask.None, (mask, grant) => mask | grant.ReceiveCategories)
         ?? AppearanceCategoryMask.None;
-    private bool HasTemporaryPlayerVisualGrant
+    public bool HasTemporaryPlayerVisualGrant
         => (TemporaryReceiveCategories & AppearanceCategoryMask.PlayerVisual) != 0;
 
     private DirectPermissions? BuildDirectPermissions()
@@ -154,10 +153,9 @@ public class Pair : DisposableMediatorSubscriberBase, IAsyncDisposable
         // there is no server-side delta stream any more.
         LastReceivedCharacterData = data.CharaData;
         LastReceivedDataVersion = data.DataVersion;
-        LastReceivedManifestHash = manifestHash;
+        LastReceivedManifestHash = null;
 
         // We received and accepted data for this pair, so any prior full-data request was satisfied.
-        _lastFullDataRequestTick = 0;
 
         LastReportedApproximateVRAMBytes = data.ReportedVramBytes;
         LastReportedTriangles = data.ReportedTriangles;
@@ -191,15 +189,35 @@ public class Pair : DisposableMediatorSubscriberBase, IAsyncDisposable
                     scope.Dispose();
                 }
             }, nameof(ApplyData));
+            if (ReferenceEquals(LastReceivedCharacterData, data.CharaData) && LastReceivedDataVersion == data.DataVersion)
+                LastReceivedManifestHash = manifestHash;
             return;
         }
 
         scope.Dispose();
         ApplyLastReceivedData();
+        if (ReferenceEquals(LastReceivedCharacterData, data.CharaData) && LastReceivedDataVersion == data.DataVersion)
+            LastReceivedManifestHash = manifestHash;
+    }
+
+    internal bool SynchronisationSuspended => _synchronisationSuspended;
+
+    internal void SuspendSynchronisation()
+    {
+        _synchronisationSuspended = true;
+        _applicationFlight.Cancel();
+        CachedPlayer?.SuspendSynchronisation();
+    }
+
+    internal void ResumeSynchronisation()
+    {
+        _synchronisationSuspended = false;
+        ApplyLastReceivedData();
     }
 
     public void ApplyLastReceivedData(bool forced = false)
     {
+        if (_synchronisationSuspended || Volatile.Read(ref _disposed) != 0) return;
         if (CachedPlayer == null) return;
         if (LastReceivedCharacterData == null) return;
 
@@ -348,7 +366,6 @@ public class Pair : DisposableMediatorSubscriberBase, IAsyncDisposable
         LastAppliedDataTris = -1;
         LastPushedDataHash = null;
         LastApplicationReceipt = null;
-        _lastFullDataRequestTick = 0;
         ClearAutoPaused();
     }
 

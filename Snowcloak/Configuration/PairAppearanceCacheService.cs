@@ -62,7 +62,6 @@ public sealed class PairAppearanceCacheService
                 DataVersion = dataVersion,
                 UpdatedUtc = now,
             };
-            _entries.Remove(uid);
             Prune(now);
         }
     }

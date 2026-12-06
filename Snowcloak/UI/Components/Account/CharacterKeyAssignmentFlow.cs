@@ -1,4 +1,3 @@
-using System.Globalization;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Utility;
@@ -20,6 +19,8 @@ public sealed class CharacterKeyAssignmentFlow
     private readonly AsyncOp<RegisterReplyDto> _operation = new();
 
     private ServerStorage? _server;
+    private string _serverUri = string.Empty;
+    private string? _invalidSecretKey;
     private CharacterIdentity _character;
     private bool _removeInvalidSecretKey;
     private int? _invalidSecretKeyIdx;
@@ -42,6 +43,7 @@ public sealed class CharacterKeyAssignmentFlow
         string successMessage, string failureLogMessage)
     {
         _server = server;
+        _serverUri = server.ServerUri;
         _character = _serverRegistry.GetCurrentCharacterIdentity();
         if (!_character.IsValid
             || !string.Equals(_character.Name, playerName, StringComparison.Ordinal)
@@ -49,6 +51,8 @@ public sealed class CharacterKeyAssignmentFlow
             throw new InvalidOperationException("The character changed before key registration started.");
         _removeInvalidSecretKey = removeInvalidSecretKey;
         _invalidSecretKeyIdx = invalidSecretKeyIdx;
+        _invalidSecretKey = invalidSecretKeyIdx.HasValue && server.SecretKeys.TryGetValue(invalidSecretKeyIdx.Value, out var invalidKey)
+            ? invalidKey.Key : null;
         _successMessage = successMessage;
         _failureLogMessage = failureLogMessage;
         _message = null;
@@ -91,16 +95,21 @@ public sealed class CharacterKeyAssignmentFlow
             {
                 try
                 {
+                    var serverIndex = Array.FindIndex(_serverRegistry.GetServerApiUrls(), uri => uri == _serverUri);
+                    if (_server.ServerUri != _serverUri || _serverRegistry.GetCurrentCharacterIdentity() != _character
+                        || serverIndex < 0 || !ReferenceEquals(_serverRegistry.GetServerByIndex(serverIndex), _server))
+                        throw new InvalidOperationException("The service or character changed during registration.");
                     AssignRegisteredKeyToCurrentCharacter(_server, _character, reply, _removeInvalidSecretKey, _invalidSecretKeyIdx);
                     _serverRegistry.Save();
-                    _ = _apiController.CreateConnections();
+                    if (ReferenceEquals(_server, _serverRegistry.CurrentServer))
+                        _ = _apiController.CreateConnections();
                     _success = true;
                     _message = _successMessage;
                 }
                 catch (InvalidOperationException)
                 {
                     _success = false;
-                    _message = "The new key was saved, but the character assignment is ambiguous. Remove duplicate assignments and select the saved key.";
+                    _message = "The new key was saved to its service. Check the character assignments and select the saved key.";
                 }
             }
             else
@@ -119,24 +128,15 @@ public sealed class CharacterKeyAssignmentFlow
     private void AssignRegisteredKeyToCurrentCharacter(ServerStorage server, CharacterIdentity character,
         RegisterReplyDto reply, bool removeInvalidSecretKey, int? invalidSecretKeyIdx)
     {
-        var newSecretKeyIdx = server.SecretKeys.Any() ? server.SecretKeys.Max(p => p.Key) + 1 : 0;
-        server.SecretKeys.Add(newSecretKeyIdx, new SecretKey()
+        var savedKey = server.SecretKeys.Single(item =>
+            string.Equals(item.Value.Key.Trim(), reply.SecretKey?.Trim(), StringComparison.OrdinalIgnoreCase));
+        var newSecretKeyIdx = savedKey.Key;
+        _serverRegistry.AssignCharacterToSecretKey(server, character, newSecretKeyIdx, save: false);
+        if (removeInvalidSecretKey && invalidSecretKeyIdx.HasValue && invalidSecretKeyIdx.Value != newSecretKeyIdx
+            && server.SecretKeys.TryGetValue(invalidSecretKeyIdx.Value, out var invalidKey) && invalidKey.Key == _invalidSecretKey
+            && !server.Authentications.Any(a => a.SecretKeyIdx == invalidSecretKeyIdx.Value))
         {
-            FriendlyName = string.Format(CultureInfo.InvariantCulture, "{0} {1}", reply.UID,
-                string.Format(CultureInfo.InvariantCulture, "(registered {0:yyyy-MM-dd})", DateTime.Now)),
-            Key = reply.SecretKey ?? string.Empty
-        });
-        // Preserve the generated credential even if assigning it is rejected.
-        _serverRegistry.Save();
-
-        if (removeInvalidSecretKey && invalidSecretKeyIdx.HasValue)
-        {
-            foreach (var auth in server.Authentications.Where(a => a.SecretKeyIdx == invalidSecretKeyIdx.Value).ToList())
-            {
-                auth.SecretKeyIdx = newSecretKeyIdx;
-            }
             server.SecretKeys.Remove(invalidSecretKeyIdx.Value);
         }
-        _serverRegistry.AssignCharacterToSecretKey(server, character, newSecretKeyIdx, save: false);
     }
 }

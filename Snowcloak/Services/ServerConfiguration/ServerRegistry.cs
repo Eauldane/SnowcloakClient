@@ -1,5 +1,5 @@
 using Snowcloak.API.Protocol;
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 using Snowcloak.API.Data;
 using Snowcloak.Configuration;
 using Snowcloak.Configuration.Models;
@@ -103,7 +103,7 @@ public sealed class ServerRegistry
 
     public bool HasServerUri(string serverUri, ServerStorage? excluding = null)
         => _configService.Current.ServerStorage.Any(s => !ReferenceEquals(s, excluding)
-            && string.Equals(s.ServerUri, serverUri, StringComparison.OrdinalIgnoreCase));
+            && ServiceAddress.Equivalent(s.ServerUri, serverUri));
 
     public void DeleteServer(ServerStorage selectedServer)
     {
@@ -285,6 +285,32 @@ public sealed class ServerRegistry
         RememberCharacterIdentities();
     }
 
+    public string? GetPendingRegistration(string serviceUri)
+        => _configService.Current.PendingRegistrations.GetValueOrDefault(ServiceAddress.Normalize(serviceUri));
+
+    public void SavePendingRegistration(string serviceUri, string key)
+    {
+        _configService.Update(c => c.PendingRegistrations[ServiceAddress.Normalize(serviceUri)] = key);
+        _configService.SaveNow();
+    }
+
+    public void CompleteRegistration(string serviceUri)
+    {
+        var uri = ServiceAddress.Normalize(serviceUri);
+        var key = _configService.Current.PendingRegistrations.GetValueOrDefault(uri);
+        _configService.Update(c => c.PendingRegistrations.Remove(uri));
+        try
+        {
+            _configService.SaveNow();
+        }
+        catch
+        {
+            if (key != null)
+                _configService.Update(c => c.PendingRegistrations[uri] = key);
+            throw;
+        }
+    }
+
     private void RememberCharacterIdentities()
     {
         foreach (var server in _configService.Current.ServerStorage)
@@ -331,17 +357,30 @@ public sealed class ServerRegistry
         var assignment = server?.Authentications.SingleOrDefault(a => a.ContentId == contentId);
         if (assignment == null || !server!.SecretKeys.TryGetValue(assignment.SecretKeyIdx, out var key) || key.Key != secretKey)
             return;
-        assignment.PendingLegacyIdents.RemoveAll(aliases.Contains);
+        var assignmentChanged = assignment.PendingLegacyIdents.RemoveAll(aliases.Contains) != 0
+            || assignment.IdentityBindingId != bindingId;
         assignment.IdentityBindingId = bindingId;
-        _identityConfig.Update(c =>
-        {
-            if (!c.CompletedBindings.TryGetValue(apiUrl, out var bindings))
-                c.CompletedBindings[apiUrl] = bindings = [];
-            bindings[contentId] = bindingId;
-        });
-        if (_identityConfig.Current.PendingLegacyIdents.TryGetValue(apiUrl, out var pending))
-            _identityConfig.Update(_ => pending[contentId] = assignment.PendingLegacyIdents.ToList());
-        Save();
+        var bindingChanged = !_identityConfig.Current.CompletedBindings.TryGetValue(apiUrl, out var bindings)
+            || !bindings.TryGetValue(contentId, out var rememberedBinding) || rememberedBinding != bindingId;
+        var pendingChanged = _identityConfig.Current.PendingLegacyIdents.TryGetValue(apiUrl, out var pending)
+            && (!pending.TryGetValue(contentId, out var rememberedAliases)
+                || !rememberedAliases.SequenceEqual(assignment.PendingLegacyIdents));
+        if (bindingChanged || pendingChanged)
+            _identityConfig.Update(c =>
+            {
+                if (bindingChanged)
+                {
+                    if (!c.CompletedBindings.TryGetValue(apiUrl, out var completed))
+                        c.CompletedBindings[apiUrl] = completed = [];
+                    completed[contentId] = bindingId;
+                }
+                if (pendingChanged)
+                    c.PendingLegacyIdents[apiUrl][contentId] = assignment.PendingLegacyIdents.ToList();
+            });
+        if (assignmentChanged)
+            Save();
+        else
+            RememberCharacterIdentities();
     }
 
     public void SelectServer(int idx)

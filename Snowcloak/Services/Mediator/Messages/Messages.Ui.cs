@@ -15,6 +15,7 @@ public record OpenPairRequestConfirmationMessage(string Ident, string CharacterN
 public record NotificationMessage
     (string Title, string Message, NotificationType Type, TimeSpan? TimeShownOnScreen = null, Action? ClickAction = null) : MessageBase;
 public record UiToggleMessage(Type UiType) : SameThreadMessage;
+public record OpenReleaseNotesMessage : SameThreadMessage;
 public record ProfilePopoutToggle(Pair? Pair) : SameThreadMessage;
 public record CompactUiChange(Vector2 Size, Vector2 Position) : MessageBase;
 public record ProfileOpenStandaloneMessage(UserData UserData, Pair? Pair = null, ProfileVisibility? RequestedVisibility = null,

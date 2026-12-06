@@ -21,6 +21,7 @@ internal sealed class PairRequestInbox
     private readonly Func<PairingRequestDto, bool, RequesterDisplay> _displayResolver;
     private readonly Func<string, bool> _cacheRequesterSnapshot;
     private readonly Action<PairingRequestDto, string> _applyAutoNote;
+    private readonly ConcurrentDictionary<Guid, byte> _responding = new();
     private readonly ConcurrentDictionary<Guid, PendingPairRequest> _pendingRequests = new();
 
     public PairRequestInbox(ILogger logger, BackgroundTaskTracker backgroundTasks,
@@ -61,14 +62,26 @@ internal sealed class PairRequestInbox
 
     public async Task RespondAsync(PairingRequestDto request, bool accepted, string? reason = null)
     {
-        var note = GetDisplayName(request);
-        await RespondWithDecisionAsync(request.RequestId, accepted, reason).ConfigureAwait(false);
+        if (!_responding.TryAdd(request.RequestId, 0)) return;
+        try
+        {
+            var note = GetDisplayName(request);
+            var result = await RespondWithDecisionAsync(request.RequestId, accepted, reason).ConfigureAwait(false);
+            if (result == PairingDecisionResult.Undelivered)
+            {
+                _toastGui.ShowNormal("Pairing response not delivered. Retry the request.");
+                return;
+            }
+            if (result == PairingDecisionResult.Expired)
+                _toastGui.ShowNormal("Pairing request expired.");
 
-        if (accepted)
-            _applyAutoNote(request, note);
+            if (result == PairingDecisionResult.Accepted)
+                _applyAutoNote(request, note);
 
-        _pendingRequests.TryRemove(request.RequestId, out _);
-        _mediator.Publish(new PairingRequestListChangedMessage());
+            _pendingRequests.TryRemove(request.RequestId, out _);
+            _mediator.Publish(new PairingRequestListChangedMessage());
+        }
+        finally { _responding.TryRemove(request.RequestId, out _); }
     }
 
     public Task RespondAsync(Guid requestId, bool accepted, string? reason = null)
@@ -129,33 +142,36 @@ internal sealed class PairRequestInbox
             return;
         }
 
+        _pendingRequests[dto.RequestId] = new PendingPairRequest(dto, false);
+        _mediator.Publish(new PairingRequestListChangedMessage());
         _cacheRequesterSnapshot(dto.RequesterIdent);
         var result = await _autoReject(dto.RequesterIdent, true).ConfigureAwait(false);
         if (result.ShouldReject)
         {
-            await RespondAsync(dto.RequestId, false, result.Reason).ConfigureAwait(false);
+            await RespondAsync(dto, false, result.Reason).ConfigureAwait(false);
             return;
         }
 
         _pendingRequests[dto.RequestId] = new PendingPairRequest(dto, result.WasDeferred);
         _mediator.Publish(new PairingRequestReceivedMessage(dto));
         _mediator.Publish(new PairingRequestListChangedMessage());
-        var requesterName = GetDisplayName(dto, setNoteFromNearby: true);
+        var requesterName = GetDisplayName(dto);
         _toastGui.ShowQuest(requesterName + " sent a pairing request.");
         _chatGui.Print($"[Snowcloak] {requesterName} sent a pairing request.");
     }
 
-    private async Task RespondWithDecisionAsync(Guid requestId, bool accepted, string? reason)
+    private async Task<PairingDecisionResult> RespondWithDecisionAsync(Guid requestId, bool accepted, string? reason)
     {
         try
         {
-            await _apiController.Value
-                .UserRespondToPairRequest(new PairingRequestDecisionDto(requestId, accepted, reason))
+            return await _apiController.Value
+                .UserDecidePairRequest(new PairingRequestDecisionDto(requestId, accepted, reason))
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to respond to request {RequestId}", requestId);
+            return PairingDecisionResult.Undelivered;
         }
     }
 

@@ -15,7 +15,6 @@ public sealed partial class AccountRegistrationService : IDisposable
     private const string PatreonStatusRoute = "/auth/patreon/status";
     private const string PasswordLoginRoute = "/auth/password/login";
     private const string AccountPasswordRoute = "/auth/account/password";
-    private const string AccountKeysRoute = "/auth/account/keys";
     private const string AccountKeyLinkRoute = "/auth/account/keys/link";
     private const string AccountUidRoute = "/auth/account/uid";
     private readonly HttpClient _httpClient;
@@ -26,7 +25,7 @@ public sealed partial class AccountRegistrationService : IDisposable
 
     private static string GenerateSecretKey()
     {
-        return Convert.ToHexString(SHA256.HashData(RandomNumberGenerator.GetBytes(64)));
+        return Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
     }
 
     public AccountRegistrationService(ILogger<AccountRegistrationService> logger, DalamudUtilService dalamudUtilService, ServerRegistry serverManager, TokenProvider tokenProvider)

@@ -1,4 +1,4 @@
-﻿using Snowcloak.Configuration;
+using Snowcloak.Configuration;
 using Snowcloak.Configuration.Models;
 using Snowcloak.PlayerData.Pairs;
 using System.Text;
@@ -34,7 +34,7 @@ public sealed class NotesStore
     {
         ArgumentNullException.ThrowIfNull(notes);
 
-        var splitNotes = notes.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).ToList();
+        var splitNotes = notes.Split(["\r\n", "\n", "\r"], StringSplitOptions.RemoveEmptyEntries).ToList();
         var splitNotesStart = splitNotes.FirstOrDefault();
         var splitNotesEnd = splitNotes.LastOrDefault();
         if (!string.Equals(splitNotesStart, NotesStart, StringComparison.Ordinal) || !string.Equals(splitNotesEnd, NotesEnd, StringComparison.Ordinal))
@@ -46,14 +46,12 @@ public sealed class NotesStore
 
         foreach (var note in splitNotes)
         {
-            var splittedEntry = note.Split(":", 2, StringSplitOptions.RemoveEmptyEntries);
-            if (splittedEntry.Length < 2)
-            {
-                continue;
-            }
-
-            var uid = splittedEntry[0];
-            var comment = splittedEntry[1].Trim('"');
+            var separator = note.IndexOf(':');
+            if (separator <= 0) continue;
+            var uid = note[..separator];
+            var comment = note[(separator + 1)..];
+            if (comment.Length >= 2 && comment[0] == '"' && comment[^1] == '"')
+                comment = comment[1..^1];
             if (GetNoteForUid(uid) != null && !overwrite)
             {
                 continue;
@@ -211,6 +209,19 @@ public sealed class NotesStore
         }
     }
 
+    public string GetBlockReason(string uid)
+        => CurrentNotesStorage().UidBlockReasons.GetValueOrDefault(uid, string.Empty);
+
+    public void SetBlockReason(string uid, string reason)
+    {
+        var reasons = CurrentNotesStorage().UidBlockReasons;
+        if (string.IsNullOrWhiteSpace(reason))
+            reasons.Remove(uid);
+        else
+            reasons[uid] = reason;
+        Save();
+    }
+
     private static ServerNotesStorage CloneNotesStorage(ServerNotesStorage notes)
     {
         var gidComments = notes.GidServerComments ?? new Dictionary<string, string>(StringComparer.Ordinal);
@@ -221,7 +232,8 @@ public sealed class NotesStore
         {
             GidServerComments = gidComments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal),
             UidServerComments = uidComments.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal),
-            UidLastSeenNames = uidNames.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal)
+            UidLastSeenNames = uidNames.ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal),
+            UidBlockReasons = (notes.UidBlockReasons ?? new()).ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.Ordinal)
         };
     }
 

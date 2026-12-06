@@ -54,7 +54,8 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
     private bool _availabilityChannelActive;
     private bool _locked;
     private bool _allowNsfw;
-    private AvailabilityViewState? _lockedState;
+    private sealed record CandidateSnapshot(IReadOnlyList<AvailabilityRow> Rows, int AutoRejectedCount);
+    private CandidateSnapshot? _lockedCandidates;
     private int _disposed;
 
     public PairingAvailabilityStore(ILogger logger, SnowcloakConfigService configService,
@@ -301,7 +302,7 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
 
         _locked = locked;
         if (!locked)
-            _lockedState = null;
+            _lockedCandidates = null;
 
         RequestStateRefresh(captureLock: locked);
     }
@@ -388,74 +389,56 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
 
     private async Task<AvailabilityViewState> BuildStateAsync(bool captureLock, CancellationToken token)
     {
-        if (_locked && _lockedState != null && !captureLock)
-            return ApplyLiveOverlay(_lockedState);
-
-        var fresh = await Service.RunOnFrameworkAsync(BuildState).ConfigureAwait(false);
+        var candidates = _locked && _lockedCandidates != null && !captureLock
+            ? _lockedCandidates
+            : await Service.RunOnFrameworkAsync(BuildCandidates).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-
-        if (captureLock && _locked)
-            _lockedState = fresh;
-
-        return _locked && _lockedState != null ? ApplyLiveOverlay(_lockedState) : fresh;
+        if (_locked && (captureLock || _lockedCandidates == null)) _lockedCandidates = candidates;
+        return BuildViewState(_locked && _lockedCandidates != null ? _lockedCandidates : candidates);
     }
 
-    private AvailabilityViewState BuildState()
+    private CandidateSnapshot BuildCandidates()
     {
         var snapshot = GetFilterSnapshot();
-        var viewerTags = GetViewerProfileTags();
-        var pending = GetPendingSnapshot();
-        var config = _configService.Current;
-
         var rows = new List<AvailabilityRow>(snapshot.Accepted.Count);
         foreach (var ident in snapshot.Accepted)
         {
             var pc = _dalamudUtil.FindPlayerByNameHash(ident);
-            if (pc.EntityId == 0 || pc.Address == IntPtr.Zero)
-                continue;
-
+            if (pc.EntityId == 0 || pc.Address == IntPtr.Zero) continue;
             _cacheSnapshot(ident, pc.Name, pc.HomeWorldId, pc.ClassJobId, pc.Level, pc.Sex, pc.RaceId, pc.TribeId);
-            var row = BuildRow(ident, pc, viewerTags);
-            if (!config.ProfilesAllowNsfw
-                && (row.Profile?.ContentRating == ProfileContentRating.Adult
-                    || row.RpCard?.Themes.Contains(RpTheme.Mature) == true))
-                continue;
-            rows.Add(row);
+            rows.Add(BuildRow(ident, pc));
         }
-
         rows.Sort(static (left, right) => string.CompareOrdinal(left.CharacterName, right.CharacterName));
-
-        var visible = AvailabilityFilter.Apply(rows, config.FrostbrandOnlyWithProfiles,
-            config.FrostbrandProfileSearch, config.FrostbrandRequiredTag);
-
-        return new AvailabilityViewState(
-            VisibleRows: visible,
-            TotalCount: rows.Count,
-            AutoRejectedCount: snapshot.FilteredCount,
-            Locked: _locked,
-            PairingEnabled: config.PairingSystemEnabled,
-            AvailabilityChannelActive: pending.ChannelActive,
-            UseProfileCards: config.FrostbrandUseProfileCards,
-            OnlyWithProfiles: config.FrostbrandOnlyWithProfiles,
-            SearchQuery: config.FrostbrandProfileSearch ?? string.Empty,
-            TagQuery: config.FrostbrandRequiredTag ?? string.Empty,
-            PendingRequests: pending.Requests);
+        return new CandidateSnapshot(rows, snapshot.FilteredCount);
     }
 
-    private AvailabilityViewState ApplyLiveOverlay(AvailabilityViewState state)
+    private AvailabilityViewState BuildViewState(CandidateSnapshot candidates)
     {
         var pending = GetPendingSnapshot();
         var config = _configService.Current;
-        return state with
+        var viewerTags = GetViewerProfileTags();
+        var rows = new List<AvailabilityRow>(candidates.Rows.Count);
+        foreach (var candidate in candidates.Rows)
         {
-            PairingEnabled = config.PairingSystemEnabled,
-            AvailabilityChannelActive = pending.ChannelActive,
-            UseProfileCards = config.FrostbrandUseProfileCards,
-            OnlyWithProfiles = config.FrostbrandOnlyWithProfiles,
-            SearchQuery = config.FrostbrandProfileSearch ?? string.Empty,
-            TagQuery = config.FrostbrandRequiredTag ?? string.Empty,
-            PendingRequests = pending.Requests,
-        };
+            var profile = _profileManager.GetSummary(candidate.Ident);
+            var card = GetVisibleRpCard(candidate.Ident);
+            if (!config.ProfilesAllowNsfw && (profile?.ContentRating == ProfileContentRating.Adult
+                || card?.Themes.Contains(RpTheme.Mature) == true)) continue;
+            rows.Add(candidate with
+            {
+                Profile = profile,
+                RpCard = card,
+                DisplayName = string.IsNullOrWhiteSpace(profile?.CharacterName) ? candidate.CharacterName : profile.CharacterName,
+                Status = string.IsNullOrWhiteSpace(profile?.RpStatus) ? "Open to pairing" : profile.RpStatus,
+                VisibleTags = ProfileTagUtilities.GetVisibleTagsForViewer(profile?.Tags, viewerTags),
+            });
+        }
+        var visible = AvailabilityFilter.Apply(rows, config.FrostbrandOnlyWithProfiles,
+            config.FrostbrandProfileSearch, config.FrostbrandRequiredTag);
+        return new AvailabilityViewState(visible, rows.Count, candidates.AutoRejectedCount, _locked,
+            config.PairingSystemEnabled, pending.ChannelActive, config.FrostbrandUseProfileCards,
+            config.FrostbrandOnlyWithProfiles, config.FrostbrandProfileSearch ?? string.Empty,
+            config.FrostbrandRequiredTag ?? string.Empty, pending.Requests);
     }
 
     private (IReadOnlyList<PendingPairRequestRow> Requests, bool ChannelActive) GetPendingSnapshot()
@@ -466,19 +449,16 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         }
     }
 
-    private AvailabilityRow BuildRow(string ident, ElezenPlayerCharacterData pc,
-        IReadOnlyList<UserProfileTagDto> viewerTags)
+    private AvailabilityRow BuildRow(string ident, ElezenPlayerCharacterData pc)
     {
-        var profile = _profileManager.GetSummary(ident);
         var characterName = string.IsNullOrWhiteSpace(pc.Name) ? "Unnamed character" : pc.Name;
-        var displayName = string.IsNullOrWhiteSpace(profile?.CharacterName) ? characterName : profile.CharacterName;
         var homeWorldId = pc.HomeWorldId is > 0 and <= ushort.MaxValue ? (ushort?)pc.HomeWorldId : null;
 
         return new AvailabilityRow(
             Ident: ident,
-            DisplayName: displayName,
+            DisplayName: characterName,
             CharacterName: characterName,
-            Status: string.IsNullOrWhiteSpace(profile?.RpStatus) ? "Open to pairing" : profile.RpStatus,
+            Status: "Open to pairing",
             GenderText: GenderText(pc.Sex),
             TribeName: ResolveTribeName(pc.TribeId),
             RaceName: RaceName(pc.TribeId),
@@ -488,9 +468,9 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
             LevelText: pc.Level > 0 ? pc.Level.ToString(CultureInfo.InvariantCulture) : "-",
             HomeWorldId: homeWorldId,
             HomeWorldName: ResolveWorldName(homeWorldId),
-            Profile: profile,
-            VisibleTags: ProfileTagUtilities.GetVisibleTagsForViewer(profile?.Tags, viewerTags),
-            RpCard: GetVisibleRpCard(ident));
+            Profile: null,
+            VisibleTags: [],
+            RpCard: null);
     }
 
     private RpAvailabilityCardDto? GetVisibleRpCard(string ident)

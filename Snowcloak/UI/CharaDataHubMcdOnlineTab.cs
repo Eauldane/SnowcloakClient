@@ -1,4 +1,4 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
@@ -14,6 +14,7 @@ using Snowcloak.Services.CharaData.Models;
 using Snowcloak.Services.ServerConfiguration;
 using Snowcloak.UI.Components;
 using System.Globalization;
+using System.Text.Json;
 using System.Numerics;
 using System.Threading;
 
@@ -59,6 +60,7 @@ internal sealed class CharaDataHubMcdOnlineTab
 
     public void Draw()
     {
+        using var disconnected = ImRaii.Disabled(!_charaDataManager.OwnDataConnected);
         ModernSection.Header(FontAwesomeIcon.Cloud, "Online Character Data");
         CharaDataHubWidgets.DrawHelpFoldout(_configService, BuildIntroText());
         ImGuiHelpers.ScaledDummy(5);
@@ -101,6 +103,8 @@ internal sealed class CharaDataHubMcdOnlineTab
         {
             ElezenImgui.AttachTooltip("You can only refresh all character data from server every minute. Please wait.");
         }
+        if (_charaDataManager.OwnDataDownloadFailed)
+            CharaDataHubCard.Error("Could not refresh character data. Retry to download it again.");
     }
 
     private void DrawEntryTable()
@@ -239,9 +243,7 @@ internal sealed class CharaDataHubMcdOnlineTab
 
     private void DrawCreateControls()
     {
-        using (ImRaii.Disabled(!_charaDataManager.Initialized
-            || !_charaDataManager.DataCreation.IsIdle
-            || _charaDataManager.OwnCharaData.Count == _charaDataManager.MaxCreatableCharaData))
+        using (ImRaii.Disabled(!_charaDataManager.CanCreateCharaDataEntry))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "New Character Data Entry"))
             {
@@ -250,7 +252,7 @@ internal sealed class CharaDataHubMcdOnlineTab
             }
         }
 
-        if (!_charaDataManager.DataCreation.IsIdle)
+        if (_charaDataManager.DataCreation.IsRunning || _charaDataManager.CharaCreationOnCooldown)
         {
             ElezenImgui.AttachTooltip("You can only create new character data every few seconds. Please wait.");
         }
@@ -271,8 +273,8 @@ internal sealed class CharaDataHubMcdOnlineTab
 
         ImGui.SameLine();
         ImGui.AlignTextToFramePadding();
-        ElezenImgui.WrappedText($"Chara Data Entries on Server: {_charaDataManager.OwnCharaData.Count}/{_charaDataManager.MaxCreatableCharaData}");
-        if (_charaDataManager.OwnCharaData.Count == _charaDataManager.MaxCreatableCharaData)
+        ElezenImgui.WrappedText($"Chara Data Entries on Server: {_charaDataManager.ServerCharaDataCount}/{_charaDataManager.MaxCreatableCharaData}");
+        if (_charaDataManager.ServerCharaDataCount >= _charaDataManager.MaxCreatableCharaData)
         {
             CharaDataHubCard.Warning("You have reached the maximum number of Character Data entries and cannot create more.");
         }
@@ -338,6 +340,16 @@ internal sealed class CharaDataHubMcdOnlineTab
 
     private void DrawSavePanel(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
+        if (_charaDataManager.IsMissingDraft(dataDto.Id))
+        {
+            CharaDataHubCard.Warning("Deleted on server. Copy or discard this draft.");
+            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Clipboard, "Copy Draft"))
+                ImGui.SetClipboardText(JsonSerializer.Serialize(updateDto.BaseDto));
+            ImGui.SameLine();
+            if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Discard Draft"))
+                _charaDataManager.DiscardMissingDraft(dataDto.Id);
+            return;
+        }
         var hasPendingUpdate = updateDto.HasChanges || !_charaDataManager.CharaUpdate.IsIdle;
         if (!hasPendingUpdate && _charaDataManager.Upload.IsIdle)
         {
@@ -364,7 +376,7 @@ internal sealed class CharaDataHubMcdOnlineTab
 
     private void DrawSaveActions(CharaDataFullExtendedDto dataDto, CharaDataExtendedUpdateDto updateDto)
     {
-        using var disabled = ImRaii.Disabled(_charaDataManager.CharaUpdate.IsRunning);
+        using var disabled = ImRaii.Disabled(_charaDataManager.CharaUpdate.IsRunning || _charaDataManager.AttachingPose.IsRunning);
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowCircleUp, "Save to Server"))
         {
             _charaDataManager.UploadCharaData(dataDto.Id);
@@ -382,6 +394,8 @@ internal sealed class CharaDataHubMcdOnlineTab
         {
             ElezenImgui.ColouredWrappedText("Updating data on server, please wait.", ImGuiColors.DalamudYellow);
         }
+        else if (_charaDataManager.CharaUpdate.Faulted)
+            CharaDataHubCard.Error("Could not save character data. Your draft is retained.");
     }
 
     private void DrawUploadStatus()
@@ -784,6 +798,7 @@ internal sealed class CharaDataHubMcdOnlineTab
 
     private void DrawPoseSection(CharaDataExtendedUpdateDto updateDto)
     {
+        using var saving = ImRaii.Disabled(_charaDataManager.CharaUpdate.IsRunning);
         ModernSection.Header(FontAwesomeIcon.Running, "Poses");
         var poses = updateDto.PoseList.ToList();
         using (ImRaii.Disabled(poses.Count >= MaxPoses))
@@ -811,13 +826,13 @@ internal sealed class CharaDataHubMcdOnlineTab
 
     private void DrawPosePrerequisiteNotice()
     {
-        if (!_dalamudUtilService.IsInGpose && _charaDataManager.BrioAvailable)
+        if (!_dalamudUtilService.IsInGpose && _charaDataManager.GposeAvailable)
         {
             ImGuiHelpers.ScaledDummy(5);
             CharaDataHubCard.Warning("To attach pose and world data you need to be in GPose.");
             ImGuiHelpers.ScaledDummy(5);
         }
-        else if (!_charaDataManager.BrioAvailable)
+        else if (!_charaDataManager.GposeAvailable)
         {
             ImGuiHelpers.ScaledDummy(5);
             CharaDataHubCard.Error("To attach pose and world data, Brio must be installed.");
@@ -876,7 +891,6 @@ internal sealed class CharaDataHubMcdOnlineTab
         if (ImGui.InputTextWithHint("##description", "Description", ref description, 100))
         {
             pose.Description = description;
-            updateDto.UpdatePoseList();
         }
         ImGui.SameLine();
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Delete"))
@@ -887,14 +901,14 @@ internal sealed class CharaDataHubMcdOnlineTab
         ImGui.SameLine();
         ImGuiHelpers.ScaledDummy(10, 1);
         ImGui.SameLine();
-        DrawPoseDataControls(updateDto, pose, poseNumber);
+        DrawPoseDataControls(pose, poseNumber);
         ImGui.SameLine();
         ImGuiHelpers.ScaledDummy(10, 1);
         ImGui.SameLine();
-        DrawWorldDataControls(updateDto, pose, poseNumber);
+        DrawWorldDataControls(pose, poseNumber);
     }
 
-    private void DrawPoseDataControls(CharaDataExtendedUpdateDto updateDto, PoseEntry pose, int poseNumber)
+    private void DrawPoseDataControls(PoseEntry pose, int poseNumber)
     {
         var hasPoseData = !string.IsNullOrEmpty(pose.PoseData);
         ElezenImgui.ShowIcon(FontAwesomeIcon.Running, ElezenImgui.GetBooleanColour(hasPoseData));
@@ -903,12 +917,12 @@ internal sealed class CharaDataHubMcdOnlineTab
             : "This Pose entry has no pose data attached");
         ImGui.SameLine();
 
-        using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose || _charaDataManager.AttachingPose.IsRunning || !_charaDataManager.BrioAvailable))
+        using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose || _charaDataManager.AttachingPose.IsRunning || !_charaDataManager.GposeAvailable))
         {
             using var setId = ImRaii.PushId("poseSet" + poseNumber);
             if (ElezenImgui.IconButton(FontAwesomeIcon.Plus))
             {
-                _charaDataManager.AttachPoseData(pose, updateDto);
+                _charaDataManager.AttachPoseData(pose);
             }
             ElezenImgui.AttachTooltip("Apply current pose data to pose");
         }
@@ -919,34 +933,34 @@ internal sealed class CharaDataHubMcdOnlineTab
             if (ElezenImgui.IconButton(FontAwesomeIcon.Trash))
             {
                 pose.PoseData = string.Empty;
-                updateDto.UpdatePoseList();
             }
             ElezenImgui.AttachTooltip("Delete current pose data from pose");
         }
     }
 
-    private void DrawWorldDataControls(CharaDataExtendedUpdateDto updateDto, PoseEntry pose, int poseNumber)
+    private void DrawWorldDataControls(PoseEntry pose, int poseNumber)
     {
         var worldData = pose.WorldData ?? default;
         var hasWorldData = worldData != default;
+        var hasMap = _dalamudUtilService.Maps.TryGetValue(worldData.LocationInfo.MapId, out var mapData) && mapData.Map.RowId != 0;
         ElezenImgui.ShowIcon(FontAwesomeIcon.Globe, ElezenImgui.GetBooleanColour(hasWorldData));
         ElezenImgui.AttachTooltip(hasWorldData
-            ? "This Pose has world data attached." + ElezenImgui.TooltipSeparator + "Click to show location on map"
+            ? "This Pose has world data attached." + ElezenImgui.TooltipSeparator + (hasMap ? "Click to show location on map." : "Map unavailable.")
             : "This Pose has no world data attached.");
-        if (hasWorldData && ImGui.IsItemClicked(ImGuiMouseButton.Left))
+        if (hasWorldData && hasMap && ImGui.IsItemClicked(ImGuiMouseButton.Left))
         {
             PlayerInteractionService.SetMarkerAndOpenMap(
                 new Vector3(worldData.PositionX, worldData.PositionY, worldData.PositionZ),
-                _dalamudUtilService.Maps[worldData.LocationInfo.MapId].Map);
+                mapData.Map);
         }
         ImGui.SameLine();
 
-        using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose || _charaDataManager.AttachingPose.IsRunning || !_charaDataManager.BrioAvailable))
+        using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose || _charaDataManager.AttachingPose.IsRunning || !_charaDataManager.GposeAvailable))
         {
             using var setId = ImRaii.PushId("worldSet" + poseNumber);
             if (ElezenImgui.IconButton(FontAwesomeIcon.Plus))
             {
-                _charaDataManager.AttachWorldData(pose, updateDto);
+                _charaDataManager.AttachWorldData(pose);
             }
             ElezenImgui.AttachTooltip("Apply current world position data to pose");
         }
@@ -957,7 +971,6 @@ internal sealed class CharaDataHubMcdOnlineTab
             if (ElezenImgui.IconButton(FontAwesomeIcon.Trash))
             {
                 pose.WorldData = default(WorldData);
-                updateDto.UpdatePoseList();
             }
             ElezenImgui.AttachTooltip("Delete current world position data from pose");
         }

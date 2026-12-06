@@ -52,8 +52,8 @@ public static partial class McdfIo
         foreach (var fileData in charaFileHeader.CharaFileData.Files)
         {
             var fileName = createTempPath();
+            using var fs = new FileStream(fileName, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             extractedFiles.Add(fileName);
-            using var fs = File.OpenWrite(fileName);
             using var writer = new BinaryWriter(fs);
 
             var buffer = reader.ReadBytes(fileData.Length);
@@ -91,12 +91,12 @@ public static partial class McdfIo
         ArgumentNullException.ThrowIfNull(resolveSourcePath);
         ArgumentNullException.ThrowIfNull(logger);
 
-        var tempFilePath = filePath + ".tmp";
+        var tempFilePath = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var completed = false;
 
         try
         {
-            var fileStream = new FileStream(tempFilePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+            var fileStream = new FileStream(tempFilePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
             await using (fileStream.ConfigureAwait(false))
             {
                 using (var lz4 = new LZ4Stream(fileStream, LZ4StreamMode.Compress, LZ4StreamFlags.HighCompression | LZ4StreamFlags.IsolateInnerStream))

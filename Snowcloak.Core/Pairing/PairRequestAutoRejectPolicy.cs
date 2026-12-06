@@ -49,12 +49,12 @@ public static class PairRequestAutoRejectPolicy
             return Unavailable("appearance unavailable", deferIfUnavailable);
 
         var appearance = candidate.Appearance.Value;
-        if (appearance.Gender.HasValue && appearance.Race.HasValue && appearance.Clan.HasValue)
-        {
-            var key = new PairRequestAppearanceFilter(appearance.Race.Value, appearance.Clan.Value, appearance.Gender.Value);
-            if (settings.RejectedAppearances.Contains(key))
-                return PairRequestFilterResult.Reject("Auto rejected: This user isn't interested in your vanilla gender/clan combination.");
-        }
+        if (!appearance.Gender.HasValue || !appearance.Race.HasValue || !appearance.Clan.HasValue)
+            return Unavailable("appearance unavailable", deferIfUnavailable);
+
+        var key = new PairRequestAppearanceFilter(appearance.Race.Value, appearance.Clan.Value, appearance.Gender.Value);
+        if (settings.RejectedAppearances.Contains(key))
+            return PairRequestFilterResult.Reject("Auto rejected: This user isn't interested in your vanilla gender/clan combination.");
 
         return PairRequestFilterResult.Accept;
     }

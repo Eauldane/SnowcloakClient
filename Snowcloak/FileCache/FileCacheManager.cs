@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Interop.Ipc;
 using Snowcloak.Configuration;
@@ -50,6 +50,37 @@ public sealed class FileCacheManager : IHostedService
         _backgroundTasks = new BackgroundTaskTracker(logger);
     }
 
+    private readonly ConcurrentDictionary<string, (long Ticks, long Length, string Path)> _resourceSources = new(StringComparer.OrdinalIgnoreCase);
+    public void InvalidateResourceSource(string source)
+    {
+        foreach (var key in _resourceSources.Keys.Where(key => key.StartsWith(source + "|", StringComparison.OrdinalIgnoreCase)))
+            _resourceSources.TryRemove(key, out _);
+    }
+
+    public async Task<string> ImportResourceSourceAsync(string source, string extension, CancellationToken token)
+    {
+        var info = new FileInfo(source);
+        var key = source + "|" + extension;
+        if (_resourceSources.TryGetValue(key, out var cached) && cached.Ticks == info.LastWriteTimeUtc.Ticks && cached.Length == info.Length && File.Exists(cached.Path)) return cached.Path;
+        var temporary = GetTemporaryCacheFilePath(Guid.NewGuid().ToString("N"), extension);
+        Directory.CreateDirectory(Path.GetDirectoryName(temporary)!);
+        try
+        {
+            await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+                await input.CopyToAsync(output, token).ConfigureAwait(false);
+            var hash = await Crypto.GetFileHashAsync(temporary, token).ConfigureAwait(false);
+            var destination = GetCacheFilePath(hash, extension);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            if (!File.Exists(destination) || !string.Equals(await Crypto.GetFileHashAsync(destination, token).ConfigureAwait(false), hash, StringComparison.Ordinal))
+                File.Move(temporary, destination, overwrite: true);
+            CreateCacheEntry(destination, hash);
+            _resourceSources[key] = (info.LastWriteTimeUtc.Ticks, info.Length, destination);
+            return destination;
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
     public FileCacheEntity? CreateCacheEntry(string path, string? hash = null)
     {
         using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter();
@@ -89,61 +120,73 @@ public sealed class FileCacheManager : IHostedService
         return output;
     }
 
-    public async Task<List<FileCacheEntity>> ValidateLocalIntegrity(IProgress<(int, int, FileCacheEntity)> progress, CancellationToken cancellationToken)
+    public async Task<CacheIntegrityResult> ValidateLocalIntegrity(IProgress<(int, int, FileCacheEntity)> progress, CancellationToken cancellationToken)
     {
-        using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter();
+        using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter(cancellationToken);
+        cancellationToken = restoreAdmission.Token;
         _snowMediator.Publish(new HaltScanMessage(nameof(ValidateLocalIntegrity)));
-        _logger.LogInformation("Validating local storage");
-        var cacheEntries = _fileCaches.SelectMany(v => v.Value).Where(v => v.IsCacheEntry).ToList();
-        List<FileCacheEntity> brokenEntities = [];
-        int i = 0;
-        foreach (var fileCache in cacheEntries)
+        try
         {
-            if (cancellationToken.IsCancellationRequested) break;
-            if (fileCache.IsSubstEntry) continue;
-
-            _logger.LogInformation("Validating {file}", fileCache.ResolvedFilepath);
-
-            progress.Report((i, cacheEntries.Count, fileCache));
-            i++;
-            if (!File.Exists(fileCache.ResolvedFilepath))
+            _logger.LogInformation("Validating local storage");
+            var cacheEntries = _fileCaches.SelectMany(v => v.Value).Where(v => v.IsCacheEntry).ToList();
+            List<FileCacheEntity> brokenEntities = [];
+            var unreadableFiles = 0;
+            int i = 0;
+            foreach (var fileCache in cacheEntries)
             {
-                brokenEntities.Add(fileCache);
-                continue;
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (fileCache.IsSubstEntry) continue;
 
-            try
-            {
-                var computedHash = await Crypto.GetFileHashAsync(fileCache.ResolvedFilepath).ConfigureAwait(false);
-                if (!string.Equals(computedHash, fileCache.Hash, StringComparison.Ordinal))
+                _logger.LogInformation("Validating {file}", fileCache.ResolvedFilepath);
+
+                progress.Report((i, cacheEntries.Count, fileCache));
+                i++;
+                try
                 {
-                    _logger.LogInformation("Failed to validate {file}, got hash {hash}, expected hash {expectedHash}", fileCache.ResolvedFilepath, computedHash, fileCache.Hash);
+                    var computedHash = await Crypto.GetFileHashAsync(fileCache.ResolvedFilepath, cancellationToken).ConfigureAwait(false);
+                    if (!string.Equals(computedHash, fileCache.Hash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogInformation("Failed to validate {file}, got hash {hash}, expected hash {expectedHash}", fileCache.ResolvedFilepath, computedHash, fileCache.Hash);
+                        brokenEntities.Add(fileCache);
+                    }
+                }
+                catch (FileNotFoundException)
+                {
                     brokenEntities.Add(fileCache);
                 }
+                catch (DirectoryNotFoundException)
+                {
+                    brokenEntities.Add(fileCache);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(e, "Error during validation of {file}", fileCache.ResolvedFilepath);
+                    unreadableFiles++;
+                }
             }
-            catch (Exception e)
-            {
-                _logger.LogWarning(e, "Error during validation of {file}", fileCache.ResolvedFilepath);
-                brokenEntities.Add(fileCache);
-            }
-        }
 
-        foreach (var brokenEntity in brokenEntities)
+            foreach (var brokenEntity in brokenEntities)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RemoveHashedFile(brokenEntity.Hash, brokenEntity.PrefixedFilePath);
+
+                try
+                {
+                    File.Delete(brokenEntity.ResolvedFilepath);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Could not delete {file}", brokenEntity.ResolvedFilepath);
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return new CacheIntegrityResult(brokenEntities, unreadableFiles);
+        }
+        finally
         {
-            RemoveHashedFile(brokenEntity.Hash, brokenEntity.PrefixedFilePath);
-
-            try
-            {
-                File.Delete(brokenEntity.ResolvedFilepath);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Could not delete {file}", brokenEntity.ResolvedFilepath);
-            }
+            _snowMediator.Publish(new ResumeScanMessage(nameof(ValidateLocalIntegrity)));
         }
-
-        _snowMediator.Publish(new ResumeScanMessage(nameof(ValidateLocalIntegrity)));
-        return brokenEntities;
     }
 
     public string GetCacheFilePath(string hash, string extension)
@@ -171,8 +214,7 @@ public sealed class FileCacheManager : IHostedService
         {
             try
             {
-                var extension = Path.GetExtension(fileCache.ResolvedFilepath);
-                var fileExtension = SupportedFileTypes.ParseFileExtension(extension);
+                var fileExtension = SupportedFileTypes.GetCacheFileType(fileCache.ResolvedFilepath);
                 var metadata = CalculateFileMetadata(fileCache.ResolvedFilepath, fileExtension);
                 var compressionType = ChooseCompressionType(fileExtension);
 
@@ -190,6 +232,7 @@ public sealed class FileCacheManager : IHostedService
                     optionalMetadata: null,
                     optionalMetadataFields: optionalMetadataFields).ConfigureAwait(false);
                 fileCache.CompressedSize = ms.Length;
+                _index.UpsertMany([fileCache]);
                 ms.Position = 0;
                 return (fileHash, ms);
             }
@@ -421,23 +464,15 @@ public sealed class FileCacheManager : IHostedService
     {
         using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter();
         fileCache = ResolveFileCacheEntity(fileCache, relocateContentAddressedFile: true);
-        FileInfo fi = new(fileCache.ResolvedFilepath);
-        if (!fi.Exists)
-        {
-            return (FileState.RequireDeletion, fileCache);
-        }
-        if (!string.Equals(fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture), fileCache.LastModifiedDateTicks, StringComparison.Ordinal))
-        {
-            return (FileState.RequireUpdate, fileCache);
-        }
-
-        return (FileState.Valid, fileCache);
+        return (GetFileState(fileCache), fileCache);
     }
 
     public void WriteOutFullIndex()
     {
         _index.ReplaceAll(GetAllFileCaches());
     }
+
+    public void SaveFileCacheEntries(IReadOnlyCollection<FileCacheEntity> entries) => _index.UpsertMany(entries);
 
     internal FileCacheEntity MigrateFileHashToExtension(FileCacheEntity fileCache, string ext)
     {
@@ -511,9 +546,20 @@ public sealed class FileCacheManager : IHostedService
 
     private FileCacheEntity? GetValidatedFileCache(FileCacheEntity fileCache)
     {
-        var resultingFileCache = ResolveFileCacheEntity(fileCache, relocateContentAddressedFile: true);
-        resultingFileCache = Validate(resultingFileCache);
-        return resultingFileCache;
+        fileCache = ResolveFileCacheEntity(fileCache, relocateContentAddressedFile: true);
+        switch (GetFileState(fileCache))
+        {
+            case FileState.Unavailable:
+                return null;
+            case FileState.RequireDeletion:
+                RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
+                return null;
+            case FileState.RequireUpdate:
+                UpdateHashedFile(fileCache);
+                break;
+        }
+
+        return fileCache;
     }
 
     private FileCacheEntity ResolveFileCacheEntity(FileCacheEntity fileCache, bool relocateContentAddressedFile)
@@ -524,8 +570,9 @@ public sealed class FileCacheManager : IHostedService
             return fileCache;
         }
 
-        fileCache.SetResolvedFilePath(resolver.Resolve(reference));
-        if (!relocateContentAddressedFile || reference.Root is CachePathRoot.Penumbra || CachePathResolver.IsCanonicalObjectReference(reference))
+        var path = resolver.Resolve(reference);
+        fileCache.SetResolvedFilePath(path);
+        if (path.Length == 0 || !relocateContentAddressedFile || reference.Root is CachePathRoot.Penumbra || CachePathResolver.IsCanonicalObjectReference(reference))
         {
             return fileCache;
         }
@@ -602,21 +649,23 @@ public sealed class FileCacheManager : IHostedService
         }
     }
 
-    private FileCacheEntity? Validate(FileCacheEntity fileCache)
+    private static FileState GetFileState(FileCacheEntity fileCache)
     {
-        var file = new FileInfo(fileCache.ResolvedFilepath);
+        var path = fileCache.ResolvedFilepath;
+        if (path.Length == 0) return FileState.Unavailable;
+
+        var file = new FileInfo(path);
         if (!file.Exists)
         {
-            RemoveHashedFile(fileCache.Hash, fileCache.PrefixedFilePath);
-            return null;
+            return FileState.RequireDeletion;
         }
 
         if (!string.Equals(file.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture), fileCache.LastModifiedDateTicks, StringComparison.Ordinal))
         {
-            UpdateHashedFile(fileCache);
+            return FileState.RequireUpdate;
         }
 
-        return fileCache;
+        return FileState.Valid;
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -624,13 +673,6 @@ public sealed class FileCacheManager : IHostedService
         _logger.LogInformation("Starting FileCacheManager");
 
         var entities = _index.LoadAll();
-
-        if (entities.Count > 0 && (!_ipcManager.Penumbra.APIAvailable || string.IsNullOrEmpty(_ipcManager.Penumbra.ModDirectory)))
-        {
-            _snowMediator.Publish(new NotificationMessage("Penumbra not connected",
-                "Could not load local file cache data. Penumbra is not connected or not properly set up. Please enable and/or configure Penumbra properly to use Snowcloak. After, reload Snowcloak in the Plugin installer.",
-                Configuration.Models.NotificationType.Error));
-        }
 
         _logger.LogInformation("Found {amount} files in file cache index", entities.Count);
 

@@ -2060,23 +2060,9 @@ public sealed class PublicIpcProvider : IHostedService, IMediatorSubscriber, IDi
                 return OperationFailure(SnowcloakOperationCode.NotFound, "The target character is not available.");
             }
 
-            _charaDataManager.LoadMcdf(path);
-            var header = _charaDataManager.LoadedMcdfHeader;
-            if (header == null)
-            {
-                return OperationFailure(SnowcloakOperationCode.InvalidArgument, "The MCDF file could not be read.");
-            }
-            await header.ConfigureAwait(false);
-            _charaDataManager.McdfApplyToTarget(target.Name.TextValue);
-            var application = _charaDataManager.McdfApplication.Task;
-            if (application == null)
-            {
-                return OperationFailure(SnowcloakOperationCode.Failed, "Snowcloak did not start the MCDF application.");
-            }
-            await application.ConfigureAwait(false);
-            return application.IsCompletedSuccessfully
-                ? OperationSuccess()
-                : OperationFailure(SnowcloakOperationCode.Failed, "The MCDF application did not complete successfully.");
+            var selected = await Service.RunOnFrameworkAsync(() => (Name: target.Name.TextValue, target.Address)).ConfigureAwait(false);
+            await _charaDataManager.ApplyMcdfFileAsync(path, selected.Name, selected.Address).ConfigureAwait(false);
+            return OperationSuccess();
         }
         catch (Exception ex)
         {

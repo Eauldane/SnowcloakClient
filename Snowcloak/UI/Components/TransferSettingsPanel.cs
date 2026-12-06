@@ -52,17 +52,16 @@ public sealed class TransferSettingsPanel
 
     public void Draw()
     {
-        _fontService.BigText("Transfer Settings");
+
 
         DrawDownloadSettings();
-        ImGui.Separator();
         DrawTransferUiSettings();
-        ImGui.Separator();
         DrawCurrentTransfers();
     }
 
     private void DrawDownloadSettings()
     {
+        _fontService.SettingsHeading("Downloads");
         var maxParallelDownloads = _configService.Current.ParallelDownloads;
         var maxParallelDecompressions = _configService.Current.ParallelDecompressions;
         var downloadSpeedLimit = _configService.Current.DownloadSpeedLimitInBytes;
@@ -120,7 +119,7 @@ public sealed class TransferSettingsPanel
 
     private void DrawTransferUiSettings()
     {
-        _fontService.BigText("Transfer UI");
+        _fontService.SettingsHeading("Transfer UI");
 
         var showTransferWindow = _configService.Current.ShowTransferWindow;
         if (ImGui.Checkbox("Show separate transfer window", ref showTransferWindow))
@@ -230,7 +229,7 @@ public sealed class TransferSettingsPanel
 
     private void DrawCurrentTransfers()
     {
-        _fontService.BigText("Current Transfers");
+        _fontService.SettingsHeading("Current Transfers");
 
         var connected = _apiController.ServerState is ServerState.Connected;
         var transfersTabs = new List<string>();

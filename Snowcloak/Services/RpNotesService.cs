@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Snowcloak.API.Dto.Notes;
@@ -27,6 +28,7 @@ public sealed record RpNotesView(string Scope, string Owner, string Service, RpN
 
 public sealed class RpNotesService : BackgroundService
 {
+    private const long MaxImportFileBytes = 256L * 1024 * 1024;
     private readonly ApiController _api;
     private readonly ServerRegistry _servers;
     private readonly string _directory;
@@ -189,37 +191,81 @@ public sealed class RpNotesService : BackgroundService
 
     public Task<bool> Export(string scope, string path, bool includePending, string? target = null) => CommandResult(async () => {
         if (scope != _scope) return false;
-        var records = _notes.Values.Where(x => target == null || x.Record.TargetUid == target).Select(x => {
+        var selected = _notes.Values.Where(x => target == null || x.Record.TargetUid == target).ToList();
+        var records = selected.Select(x => {
             var record = RpNotesPolicy.Clone(x.Record);
             if (includePending && x.HasNextDraft) record.Dossier = x.NextDraft;
             else if (includePending && x.Pending != null) record.Dossier = x.Pending.Changes[0].Dossier;
             return record;
         }).Where(x => x.Dossier != null).ToList();
         var own = RpNotesPolicy.Clone(_metadata.OwnCharacters);
-        if (includePending) foreach (var entry in _notes.Values) {
+        if (includePending) foreach (var entry in selected) {
             foreach (var character in entry.NextCharacters ?? entry.Pending?.OwnCharacters ?? []) {
                 var index = own.FindIndex(x => x.Id == character.Id);
                 if (index < 0) own.Add(character); else own[index] = character;
             }
         }
+        if (target != null)
+        {
+            var perspectives = records.SelectMany(record => record.Dossier!.Characters ?? []).OfType<RpCharacterCard>()
+                .SelectMany(card => card.Perspectives ?? []).OfType<RpPerspective>()
+                .Select(perspective => perspective.OwnCharacterId).ToHashSet();
+            own = own.Where(character => perspectives.Contains(character.Id)).ToList();
+        }
         var export = new RpNotesExport { Service = _server, OwnerUid = _owner, OwnCharacters = own,
             Records = records, ExportedAtUtc = DateTime.UtcNow };
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(export, new JsonSerializerOptions { WriteIndented = true }));
-        _status = _complete ? "Notebook exported" : "Downloaded records exported (sync incomplete)"; Publish(); return true;
+        var destination = Path.GetFullPath(path);
+        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                await JsonSerializer.SerializeAsync(stream, export, new JsonSerializerOptions { WriteIndented = true });
+            File.Move(temporary, destination, overwrite: true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        _status = includePending ? "Draft rescue exported" : "Notebook exported";
+        if (!_complete) _status += " (sync incomplete)";
+        Publish(); return true;
     });
 
     public Task<RpNotesExport?> ReadImport(string scope, string path) => CommandResult<RpNotesExport?>(async () => {
         if (scope != _scope || !Authenticated()) return null;
-        if (new FileInfo(path).Length > RpNotesPolicy.MaxNotebookBytes) throw new InvalidDataException();
-        var file = JsonSerializer.Deserialize<RpNotesExport>(await File.ReadAllTextAsync(path));
-        if (file == null || file.FormatVersion != 1 || file.Service != _server || file.OwnerUid != _owner
-            || !RpNotesPolicy.ValidCharacters(file.OwnCharacters) || file.Records == null
-            || file.Records.Count > RpNotesPolicy.MaxDossiers
-            || file.Records.Select(x => x.TargetUid).Distinct(StringComparer.Ordinal).Count() != file.Records.Count
-            || file.Records.Any(x => !RpNotesPolicy.ValidUid(x.TargetUid) || !RpNotesPolicy.ValidDossier(x.Dossier,
-                file.OwnCharacters.Select(c => c.Id).ToHashSet()))) throw new InvalidDataException();
+        await using var stream = File.OpenRead(path);
+        if (stream.Length > MaxImportFileBytes)
+        { _status = "Import file exceeds the 256 MiB file limit."; Publish(); return null; }
+        await using var json = await OpenImportJsonAsync(stream);
+        var file = await JsonSerializer.DeserializeAsync<RpNotesExport>(json);
+        if (file == null || file.FormatVersion != 1 || file.Service != _server || file.OwnerUid != _owner)
+        { _status = "Export version, service or owner does not match this notebook."; Publish(); return null; }
+        if (!RpNotesPolicy.ValidCharacters(file.OwnCharacters) || file.Records == null
+            || file.Records.Count > RpNotesPolicy.MaxDossiers || file.Records.Any(record => record == null)
+            || file.Records.Select(record => record.TargetUid).Distinct(StringComparer.Ordinal).Count() != file.Records.Count)
+        { _status = "Invalid notebook content. Draft rescue exports may require editing."; Publish(); return null; }
+        var ownIds = file.OwnCharacters.Select(character => character.Id).ToHashSet();
+        long notebookBytes = 0;
+        foreach (var record in file.Records)
+        {
+            if (!RpNotesPolicy.ValidUid(record.TargetUid) || !RpNotesPolicy.ValidDossier(record.Dossier, ownIds))
+            { _status = "Invalid notebook content. Draft rescue exports may require editing."; Publish(); return null; }
+            notebookBytes += RpNotesPolicy.Bytes(record.Dossier);
+            if (notebookBytes > RpNotesPolicy.MaxNotebookBytes)
+            { _status = "Notebook content exceeds the 50 MiB limit."; Publish(); return null; }
+        }
         return file;
     });
+    private static async Task<Stream> OpenImportJsonAsync(Stream source)
+    {
+        var prefix = new byte[4];
+        await source.ReadExactlyAsync(prefix.AsMemory(0, (int)Math.Min(4, source.Length)));
+        source.Position = 0;
+        Encoding encoding = prefix.AsSpan().StartsWith(new byte[] { 0xFF, 0xFE, 0, 0 }) ? Encoding.UTF32
+            : prefix.AsSpan().StartsWith(new byte[] { 0, 0, 0xFE, 0xFF }) ? new UTF32Encoding(bigEndian: true, byteOrderMark: true)
+            : prefix.AsSpan().StartsWith(new byte[] { 0xFF, 0xFE }) ? Encoding.Unicode
+            : prefix.AsSpan().StartsWith(new byte[] { 0xFE, 0xFF }) ? Encoding.BigEndianUnicode
+            : Encoding.UTF8;
+        return Encoding.CreateTranscodingStream(source, encoding, Encoding.UTF8, leaveOpen: true);
+    }
+
     public Task<bool> Import(string scope, RpNotesExport file, bool replace, Guid expectedGeneration,
         Guid expectedCharactersVersion, Dictionary<string, Guid> expectedVersions) => CommandResult(async () => {
         if (scope != _scope || !Authenticated() || _batch != null || _notes.Values.Any(x => x.Pending != null)) return false;
@@ -290,12 +336,14 @@ public sealed class RpNotesService : BackgroundService
 
     private bool Authenticated() => _api.IsConnected && _api.UID == _owner && _servers.CurrentApiUrl == _server && _scope.Length > 0;
     private RpNotesCache Cache() => _cache ??= new RpNotesCache(_directory);
-    private void SetMetadata(RpNotesPage page)
+    private void SetMetadata(RpNotesPage page, Dictionary<string, LocalRpNote>? writes = null)
     {
         if (page.Generation == _metadata.Generation && page.SnapshotVersion < _metadata.SnapshotVersion) return;
         _metadata = new() { Generation = page.Generation, CharactersVersion = page.CharactersVersion,
             OwnCharacters = page.OwnCharacters, SnapshotVersion = page.SnapshotVersion };
-        Cache().Save(_scope, "\u0001metadata", new LocalRpNote { Metadata = _metadata });
+        var value = new LocalRpNote { Metadata = _metadata };
+        if (writes == null) Cache().Save(_scope, "\u0001metadata", value);
+        else writes["\u0001metadata"] = value;
     }
     private async Task RefreshTarget(string target)
     {
@@ -305,14 +353,15 @@ public sealed class RpNotesService : BackgroundService
         ApplyRemote(page.Records.SingleOrDefault() ?? new() { TargetUid = target }, page.Generation);
         SetMetadata(page); _status = "Server copy checked"; Publish();
     }
-    private void ApplyRemote(RpNoteRecord remote, Guid generation)
+    private void ApplyRemote(RpNoteRecord remote, Guid generation, Dictionary<string, LocalRpNote>? writes = null)
     {
         if (_notes.TryGetValue(remote.TargetUid, out var entry) && entry.Pending != null) {
             if (entry.Pending.Generation != generation || entry.Pending.Changes[0].ExpectedVersion != remote.Version) {
                 entry.HasConflict = true; entry.Conflict = remote;
             }
         } else _notes[remote.TargetUid] = new() { Record = remote };
-        Cache().Save(_scope, remote.TargetUid, _notes[remote.TargetUid]);
+        if (writes == null) Cache().Save(_scope, remote.TargetUid, _notes[remote.TargetUid]);
+        else writes[remote.TargetUid] = _notes[remote.TargetUid];
     }
     private async Task RefreshAll()
     {
@@ -329,10 +378,12 @@ public sealed class RpNotesService : BackgroundService
         } while (after.Length > 0);
         if (last == null) return;
         if (last.Generation == _metadata.Generation && last.SnapshotVersion < _metadata.SnapshotVersion) return;
-        foreach (var record in records) ApplyRemote(record, last.Generation);
+        var writes = new Dictionary<string, LocalRpNote>(StringComparer.Ordinal);
+        foreach (var record in records) ApplyRemote(record, last.Generation, writes);
         foreach (var target in _notes.Keys.Except(records.Select(x => x.TargetUid), StringComparer.Ordinal).ToArray())
-            ApplyRemote(new() { TargetUid = target }, last.Generation);
-        SetMetadata(last); _complete = true; _status = "Notebook synced"; Publish();
+            ApplyRemote(new() { TargetUid = target }, last.Generation, writes);
+        SetMetadata(last, writes); Cache().SaveBatch(_scope, writes);
+        _complete = true; _status = "Notebook synced"; Publish();
     }
     private async Task Upload(string target)
     {

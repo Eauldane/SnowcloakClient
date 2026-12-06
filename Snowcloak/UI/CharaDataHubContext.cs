@@ -9,6 +9,7 @@ using Snowcloak.Services;
 using Snowcloak.Services.CharaData;
 using Snowcloak.Services.CharaData.Models;
 using Snowcloak.Services.ServerConfiguration;
+using Snowcloak.UI.Components;
 using System.Globalization;
 using System.Text;
 using System.Threading;
@@ -80,13 +81,10 @@ internal sealed class CharaDataHubContext
 
     public string CharaName(string name)
     {
-        if (AbbreviateCharaName)
-        {
-            var split = name.Split(" ");
-            return split[0].First() + ". " + split[1].First() + ".";
-        }
-
-        return name;
+        if (string.IsNullOrWhiteSpace(name)) return "No target";
+        if (!AbbreviateCharaName) return name;
+        var words = name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return string.Join(" ", words.Take(2).Select(word => StringInfo.GetNextTextElement(word) + "."));
     }
 
     public static string GetAccessTypeString(AccessTypeDto dto) => dto switch
@@ -180,10 +178,10 @@ internal sealed class CharaDataHubContext
             sb.AppendLine("- Requires a valid GPose target");
             isDisabled = true;
         }
-        if (isSpawning && !_charaDataManager.BrioAvailable)
+        if (isSpawning && !_charaDataManager.GposeActorsAvailable)
         {
             if (!isDisabled) AddErrorStart(sb);
-            sb.AppendLine("- Requires Brio to be installed.");
+            sb.AppendLine("- Gpose actor creation unavailable.");
             isDisabled = true;
         }
 
@@ -223,10 +221,10 @@ internal sealed class CharaDataHubContext
             sb.AppendLine("- Requires a valid GPose target");
             isDisabled = true;
         }
-        if (!_charaDataManager.BrioAvailable)
+        if (!_charaDataManager.GposeAvailable)
         {
             if (!isDisabled) AddErrorStart(sb);
-            sb.AppendLine("- Requires Brio to be installed.");
+            sb.AppendLine("- Requires an available Gpose provider.");
             isDisabled = true;
         }
 
@@ -274,10 +272,10 @@ internal sealed class CharaDataHubContext
             if (!isInGpose)
             {
                 start = DrawIcon(start);
-                ElezenImgui.AttachTooltip(tooltip + ElezenImgui.TooltipSeparator + (item.HasWorldData ? GetWorldDataTooltipText(item) + ElezenImgui.TooltipSeparator + "Click to show on Map" : string.Empty));
-                if (item.HasWorldData && ImGui.IsItemClicked(ImGuiMouseButton.Left))
+                ElezenImgui.AttachTooltip(tooltip + ElezenImgui.TooltipSeparator + (item.HasWorldData ? GetWorldDataTooltipText(item) + ElezenImgui.TooltipSeparator + (item.Map.HasValue ? "Click to show on map." : "Map unavailable.") : string.Empty));
+                if (item.Map is { } map && ImGui.IsItemClicked(ImGuiMouseButton.Left))
                 {
-                    PlayerInteractionService.SetMarkerAndOpenMap(item.Position, item.Map);
+                    PlayerInteractionService.SetMarkerAndOpenMap(item.Position, map);
                 }
             }
             else
@@ -303,19 +301,20 @@ internal sealed class CharaDataHubContext
         if (metaInfo.PoseExtended.Count != 0) ImGui.NewLine();
     }
 
-    public void DrawUpdateSharedDataButton(CancellationToken token, Action? afterUpdate = null)
+    public void DrawUpdateSharedDataButton(CancellationToken token)
     {
-        using (ImRaii.Disabled(_charaDataManager.OwnDataDownloading || _charaDataManager.SharedDataOnCooldown))
+        using (ImRaii.Disabled(_charaDataManager.SharedDataDownloading || _charaDataManager.SharedDataOnCooldown))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowCircleDown, "Update Data Shared With You"))
             {
-                _ = _charaDataManager.GetAllSharedData(token).ContinueWith(_ => afterUpdate?.Invoke(),
-                    CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                _ = _charaDataManager.GetAllSharedData(token);
             }
         }
         if (_charaDataManager.SharedDataOnCooldown)
         {
             ElezenImgui.AttachTooltip("You can only refresh all character data from server every minute. Please wait.");
         }
+        if (_charaDataManager.SharedDataDownloadFailed)
+            CharaDataHubCard.Error("Could not refresh shared character data. Retry?");
     }
 }

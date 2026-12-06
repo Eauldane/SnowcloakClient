@@ -8,6 +8,11 @@ using Snowcloak.PlayerData.Handlers;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
 using System.Diagnostics;
+using System.Collections.Concurrent;
+using Newtonsoft.Json.Linq;
+using Snowcloak.API.Data.Enum;
+using Snowcloak.Core.Appearance;
+using Snowcloak.Game.Objects;
 
 using ElezenTools.Services;
 
@@ -21,12 +26,6 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
     private static readonly Version MinimumPluginVersion = new(1, 6, 1, 7);
     private const IpcCapability SupportedCapabilities = IpcCapability.Appearance;
 
-    private enum AppearanceBackend
-    {
-        None,
-        Glamourer,
-    }
-
     private const uint LockCode = 0x6D617265;
 
     private readonly ILogger<IpcCallerGlamourer> _logger;
@@ -38,14 +37,15 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
     private readonly ApiVersion _glamourerApiVersions;
     private readonly ApplyState _glamourerApplyAll;
     private readonly GetStateBase64 _glamourerGetAllCustomization;
+    private readonly GetState _structuredState;
     private readonly RevertState _glamourerRevert;
     private readonly RevertStateName _glamourerRevertByName;
     private readonly UnlockState _glamourerUnlock;
     private readonly UnlockStateName _glamourerUnlockByName;
     private readonly EventSubscriber<nint> _glamourerStateChanged;
+    private readonly ConcurrentDictionary<ObjectKind, AppearanceCapture> _commonSyncCaptures = new();
+    private sealed record AppearanceCapture(nint Address, ulong Generation, long Epoch, JObject Source, byte[] Document);
 
-    private bool _shownGlamourerUnavailable;
-    private AppearanceBackend _backend = AppearanceBackend.None;
 
     public IpcCallerGlamourer(ILogger<IpcCallerGlamourer> logger, IDalamudPluginInterface pi, DalamudUtilService dalamudUtil, SnowMediator snowMediator,
         RedrawManager redrawManager) : base(logger, snowMediator)
@@ -58,6 +58,7 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
 
         _glamourerApiVersions = new ApiVersion(pi);
         _glamourerGetAllCustomization = new GetStateBase64(pi);
+        _structuredState = new GetState(pi);
         _glamourerApplyAll = new ApplyState(pi);
         _glamourerRevert = new RevertState(pi);
         _glamourerRevertByName = new RevertStateName(pi);
@@ -67,7 +68,6 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
         _glamourerStateChanged.Enable();
 
         CheckAPI();
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => _shownGlamourerUnavailable = false);
     }
 
     public IpcStatus Status { get; private set; } = IpcStatus.Missing(IpcName, IpcRole.Required, SupportedCapabilities, RequiredVersion);
@@ -89,17 +89,14 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
         if (!glamourerPlugin.IsInstalled)
         {
             Status = IpcStatus.Missing(IpcName, IpcRole.Required, SupportedCapabilities, RequiredVersion);
-            _backend = AppearanceBackend.None;
         }
         else if (!glamourerPlugin.IsLoaded)
         {
             Status = IpcStatus.Disabled(IpcName, IpcRole.Required, SupportedCapabilities, version, "plugin is installed but not loaded");
-            _backend = AppearanceBackend.None;
         }
         else if (glamourerPlugin.Version!.CompareTo(MinimumPluginVersion) < 0)
         {
             Status = IpcStatus.VersionMismatch(IpcName, IpcRole.Required, SupportedCapabilities, version, RequiredVersion);
-            _backend = AppearanceBackend.None;
         }
         else
         {
@@ -112,24 +109,13 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
                 Status = glamourerAvailable
                     ? IpcStatus.Available(IpcName, IpcRole.Required, SupportedCapabilities, statusVersion)
                     : IpcStatus.VersionMismatch(IpcName, IpcRole.Required, SupportedCapabilities, statusVersion, RequiredVersion);
-                _backend = glamourerAvailable ? AppearanceBackend.Glamourer : AppearanceBackend.None;
             }
             catch (Exception ex)
             {
                 Status = IpcStatus.Error(IpcName, IpcRole.Required, SupportedCapabilities, ex.Message, version, RequiredVersion);
-                _backend = AppearanceBackend.None;
             }
         }
-        _shownGlamourerUnavailable = _shownGlamourerUnavailable && !APIAvailable;
 
-        if (!APIAvailable && !_shownGlamourerUnavailable)
-        {
-            _shownGlamourerUnavailable = true;
-            _snowMediator.Publish(new NotificationMessage(
-                "Glamourer inactive",
-                "Glamourer is not active or current enough for Snowcloak. Update Glamourer to continue.",
-                NotificationType.Error));
-        }
     }
 
     public async Task ApplyAllAsync(ILogger logger, IGameObjectHandle handler, string? customization, Guid applicationId, CancellationToken token, bool fireAndForget = false)
@@ -145,7 +131,7 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
         {
             try
             {
-                logger.LogDebug("[{appid}] Calling appearance apply on {backend}", applicationId, _backend);
+                logger.LogDebug("[{appid}] Calling appearance apply on {backend}", applicationId, IpcName);
                 var started = Stopwatch.GetTimestamp();
                 _glamourerApplyAll.Invoke(customization, chara.ObjectIndex, LockCode);
                 WarnIfSlow(logger, "ApplyState", started);
@@ -156,6 +142,77 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
             }
         }, token).ConfigureAwait(false);
     }
+
+    public async Task<byte[]> CaptureCommonSyncAsync(IGameObjectHandle handler, ObjectKind kind, ulong generation, long epoch)
+    {
+        var address = handler.Address;
+        var payload = await Service.RunOnFrameworkAsync(() =>
+        {
+            if (!APIAvailable || handler.ObjectIndex is not { } index
+                || _dalamudUtil.CreateGameObject(address) is not ICharacter actor || actor.ObjectIndex != index)
+                throw new InvalidOperationException("Appearance capture actor is unavailable.");
+            var (result, state) = _structuredState.Invoke(index);
+            if (result != Glamourer.Api.Enums.GlamourerApiEc.Success || state == null) throw new InvalidOperationException($"Appearance capture failed: {result}.");
+            var owned = (JObject)state.DeepClone();
+            if (owned["Customize"] is JObject custom && custom["Array"]?.Type == JTokenType.String
+                && custom["ModelId"]?.Type == JTokenType.Integer && owned["Equipment"] is JObject equipment
+                && equipment["Array"]?.Type == JTokenType.String)
+            {
+                var prefix = Convert.FromBase64String(equipment.Value<string>("Array")!);
+                if (prefix.Length == 40 && DrawStateReader.CompleteNonhumanEquipment(address, custom.Value<long>("ModelId"),
+                    Convert.FromBase64String(custom.Value<string>("Array")!), prefix) is { } complete)
+                    equipment["Array"] = Convert.ToBase64String(complete);
+            }
+            return owned;
+        }).ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            if (_commonSyncCaptures.TryGetValue(kind, out var previous) && previous.Address == address
+                && previous.Generation == generation && previous.Epoch == epoch && JToken.DeepEquals(previous.Source, payload))
+                return previous.Document;
+            var document = AppearanceSourceCodec.DecodeJson(System.Text.Encoding.UTF8.GetBytes(payload.ToString(Newtonsoft.Json.Formatting.None)), kind).Encode();
+            _commonSyncCaptures[kind] = new(address, generation, epoch, payload, document);
+            return document;
+        }).ConfigureAwait(false);
+    }
+
+    public async Task ApplyCommonSyncAsync(ILogger logger, IGameObjectHandle handler, JObject prepared, Guid applicationId, CancellationToken token, Func<bool> isCurrent)
+    {
+        if (!APIAvailable) throw new InvalidOperationException("Appearance provider is unavailable.");
+        var payload = (JObject)prepared.DeepClone();
+        await _redrawManager.RunWithRedrawSlotAsync(logger, (GameObjectHandler)handler, applicationId, actor =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (actor.Address != handler.Address || !isCurrent()) throw new InvalidOperationException("Appearance actor changed.");
+            var result = _glamourerApplyAll.Invoke(payload, actor.ObjectIndex, LockCode);
+            if (result != Glamourer.Api.Enums.GlamourerApiEc.Success && result != Glamourer.Api.Enums.GlamourerApiEc.NothingDone)
+                throw new InvalidOperationException($"Appearance application was rejected: {result}.");
+        }, token).ConfigureAwait(false);
+    }
+
+    public async Task ApplyLegacyCommonSyncAsync(ILogger logger, IGameObjectHandle handler, string source, Guid applicationId, CancellationToken token, Func<bool> isCurrent)
+    {
+        if (!APIAvailable) throw new InvalidOperationException("Appearance provider is unavailable.");
+        await _redrawManager.RunWithRedrawSlotAsync(logger, (GameObjectHandler)handler, applicationId, actor =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (actor.Address != handler.Address || !isCurrent()) throw new InvalidOperationException("Appearance actor changed.");
+            var result = _glamourerApplyAll.Invoke(source, actor.ObjectIndex, LockCode);
+            if (result != Glamourer.Api.Enums.GlamourerApiEc.Success && result != Glamourer.Api.Enums.GlamourerApiEc.NothingDone)
+                throw new InvalidOperationException($"Appearance application was rejected: {result}.");
+        }, token).ConfigureAwait(false);
+    }
+
+    public Task ReleaseCommonSyncAsync(ushort index, nint address) => Service.RunOnFrameworkAsync(() =>
+    {
+        if (!APIAvailable) throw new InvalidOperationException("Appearance provider is unavailable.");
+        var actor = _dalamudUtil.CreateGameObject(address);
+        if (actor?.ObjectIndex != index) return;
+        var unlocked = _glamourerUnlock.Invoke(index, LockCode);
+        var result = _glamourerRevert.Invoke(index, LockCode);
+        if (result != Glamourer.Api.Enums.GlamourerApiEc.Success && result != Glamourer.Api.Enums.GlamourerApiEc.NothingDone)
+            throw new InvalidOperationException($"Appearance release was rejected: {result}.");
+    });
 
     private static void WarnIfSlow(ILogger logger, string operation, long started)
     {
@@ -208,7 +265,7 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
         {
             try
             {
-                logger.LogDebug("[{appid}] Reverting appearance on {backend}", applicationId, _backend);
+                logger.LogDebug("[{appid}] Reverting appearance on {backend}", applicationId, IpcName);
                 var started = Stopwatch.GetTimestamp();
                 _glamourerUnlock.Invoke(chara.ObjectIndex, LockCode);
                 _glamourerRevert.Invoke(chara.ObjectIndex, LockCode);
@@ -245,7 +302,7 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
 
         try
         {
-            logger.LogDebug("[{appid}] Reverting appearance by name on {backend}", applicationId, _backend);
+            logger.LogDebug("[{appid}] Reverting appearance by name on {backend}", applicationId, IpcName);
             _glamourerRevertByName.Invoke(name, LockCode);
             _glamourerUnlockByName.Invoke(name, LockCode);
         }
@@ -297,7 +354,7 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
 
     private void OnGlamourerStateChanged(nint address)
     {
-        if (_backend == AppearanceBackend.Glamourer)
+        if (APIAvailable)
         {
             GlamourerChanged(address);
         }

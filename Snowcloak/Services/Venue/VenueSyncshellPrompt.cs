@@ -14,6 +14,8 @@ public sealed class VenueSyncshellPrompt
 
     public Guid PromptId { get; }
 
+    internal DateTime? DepartedAtUtc { get; set; }
+
     public VenueSyncshellDto Venue { get; }
 
     public HousingPlotLocation Location { get; }

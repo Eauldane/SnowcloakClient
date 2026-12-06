@@ -1,4 +1,4 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data;
 using Snowcloak.API.Dto.CharaData;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
@@ -88,7 +88,7 @@ public partial class ApiController
 
     public async Task<List<CharaDataFullDto>> CharaDataGetOwn()
     {
-        if (!IsConnected) return [];
+        if (!IsConnected) throw new InvalidOperationException("Snowcloak is disconnected.");
 
         try
         {
@@ -98,7 +98,7 @@ public partial class ApiController
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to get own chara data");
-            return [];
+            throw;
         }
     }
 
@@ -136,7 +136,7 @@ public partial class ApiController
 
     public async Task<string> GposeLobbyCreate()
     {
-        if (!IsConnected) return string.Empty;
+        if (!IsConnected) throw new InvalidOperationException("Snowcloak is disconnected.");
 
         try
         {
@@ -146,13 +146,13 @@ public partial class ApiController
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to create GPose lobby");
-            return string.Empty;
+            throw;
         }
     }
 
     public async Task<bool> GposeLobbyLeave()
     {
-        if (!IsConnected) return true;
+        if (!IsConnected) throw new InvalidOperationException("Snowcloak is disconnected.");
 
         try
         {
@@ -162,13 +162,13 @@ public partial class ApiController
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to leave GPose lobby");
-            return false;
+            throw;
         }
     }
 
     public async Task<List<UserData>> GposeLobbyJoin(string lobbyId)
     {
-        if (!IsConnected) return [];
+        if (!IsConnected) throw new InvalidOperationException("Snowcloak is disconnected.");
 
         try
         {
@@ -178,13 +178,13 @@ public partial class ApiController
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to join GPose lobby {id}", lobbyId);
-            return [];
+            throw;
         }
     }
 
     public async Task<List<UserData>> GposeLobbyRejoin(string lobbyId)
     {
-        if (!IsConnected) return [];
+        if (!IsConnected) throw new InvalidOperationException("Snowcloak is disconnected.");
 
         try
         {
@@ -194,7 +194,7 @@ public partial class ApiController
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to rejoin GPose lobby {id}", lobbyId);
-            return [];
+            throw;
         }
     }
 
@@ -228,32 +228,42 @@ public partial class ApiController
         }
     }
 
-    public async Task GposeLobbyPushPoseData(PoseData poseData)
+    Task Snowcloak.API.SignalR.IGposeLobbyApi.GposeLobbyPushPoseData(PoseData poseData) => GposeLobbyPushPoseData(poseData);
+
+    public async Task<bool> GposeLobbyPushPoseData(PoseData poseData)
     {
-        if (!IsConnected) return;
+        if (!IsConnected) return false;
 
         try
         {
+            poseData = Snowcloak.API.CommonSync.GposeState.Normalize(poseData);
             Logger.LogDebug("Sending Pose Data to GPose Lobby");
             await _snowHub!.InvokeAsync(nameof(GposeLobbyPushPoseData), poseData).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to send Pose Data to GPose lobby");
+            return false;
         }
     }
 
-    public async Task GposeLobbyPushWorldData(WorldData worldData)
+    Task Snowcloak.API.SignalR.IGposeLobbyApi.GposeLobbyPushWorldData(WorldData worldData) => GposeLobbyPushWorldData(worldData);
+
+    public async Task<bool> GposeLobbyPushWorldData(WorldData worldData)
     {
-        if (!IsConnected) return;
+        if (!IsConnected) return false;
 
         try
         {
+            worldData = new WorldData { CommonSyncDocument = Snowcloak.API.CommonSync.GposeState.Encode(Snowcloak.API.CommonSync.GposeState.FromWorld(worldData), Snowcloak.API.CommonSync.SyncDomain.GposeWorld) };
             await _snowHub!.InvokeAsync(nameof(GposeLobbyPushWorldData), worldData).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to send World Data to GPose lobby");
+            return false;
         }
     }
 }

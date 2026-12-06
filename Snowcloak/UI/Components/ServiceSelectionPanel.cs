@@ -105,8 +105,9 @@ public sealed class ServiceSelectionPanel
             ImGui.InputText("Custom Service URI", ref _customServerUri, 255);
             ImGui.SetNextItemWidth(250 * ImGuiHelpers.GlobalScale);
             ImGui.InputText("Custom Service Name", ref _customServerName, 255);
+            var validService = ServiceAddress.TryNormalize(_customServerUri, out var normalizedServiceUri);
             var duplicateService = _serverRegistry.HasServerUri(_customServerUri);
-            using (ImRaii.Disabled(duplicateService))
+            using (ImRaii.Disabled(!validService || duplicateService))
             {
                 if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "Add Custom Service")
                     && !string.IsNullOrEmpty(_customServerUri)
@@ -115,7 +116,7 @@ public sealed class ServiceSelectionPanel
                     _serverRegistry.AddServer(new ServerStorage
                     {
                         ServerName = _customServerName,
-                        ServerUri = _customServerUri,
+                        ServerUri = normalizedServiceUri,
                     });
                     _customServerName = string.Empty;
                     _customServerUri = string.Empty;

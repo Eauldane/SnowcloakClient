@@ -15,7 +15,6 @@ public sealed class SnowMediator : IHostedService, IDisposable
 
     private readonly Lock _subscriberLock = new();
     private readonly ConcurrentDictionary<(Type Type, string? Key), SubscriberSet> _subscribers = new();
-    private readonly ConcurrentDictionary<Subscription, DateTime> _lastErrorTime = new();
 
     private readonly Channel<MessageBase> _queue = Channel.CreateUnbounded<MessageBase>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
@@ -92,7 +91,10 @@ public sealed class SnowMediator : IHostedService, IDisposable
         lock (_subscriberLock)
         {
             if (_subscribers.TryGetValue((typeof(T), null), out var set))
+            {
                 set.RemoveBySubscriber(subscriber);
+                if (set.Snapshot.Length == 0) _subscribers.TryRemove((typeof(T), null), out _);
+            }
         }
     }
 
@@ -104,6 +106,7 @@ public sealed class SnowMediator : IHostedService, IDisposable
             {
                 if (set.RemoveBySubscriber(subscriber) > 0)
                     _logger.LogDebug("{sub} unsubscribed from {msg}", subscriber.GetType().Name, key.Type.Name);
+                if (set.Snapshot.Length == 0) _subscribers.TryRemove(key, out _);
             }
         }
     }
@@ -135,12 +138,12 @@ public sealed class SnowMediator : IHostedService, IDisposable
             catch (Exception ex)
             {
                 // Throttle repeated errors from the same subscription to once per 10s.
-                if (_lastErrorTime.TryGetValue(subscription, out var lastErrorTime) && lastErrorTime.Add(TimeSpan.FromSeconds(10)) > DateTime.UtcNow)
+                if (Environment.TickCount64 - Interlocked.Read(ref subscription.LastErrorTick) < 10_000)
                     continue;
 
                 _logger.LogError(ex.InnerException ?? ex, "Error executing {type} for subscriber {subscriber}",
                     message.GetType().Name, subscription.Subscriber.GetType().Name);
-                _lastErrorTime[subscription] = DateTime.UtcNow;
+                Interlocked.Exchange(ref subscription.LastErrorTick, Environment.TickCount64);
             }
         }
     }
@@ -177,12 +180,12 @@ public sealed class SnowMediator : IHostedService, IDisposable
             catch (Exception ex)
             {
                 // Throttle repeated errors from the same subscription to once per 10s
-                if (_lastErrorTime.TryGetValue(subscription, out var lastErrorTime) && lastErrorTime.Add(TimeSpan.FromSeconds(10)) > DateTime.UtcNow)
+                if (Environment.TickCount64 - Interlocked.Read(ref subscription.LastErrorTick) < 10_000)
                     continue;
 
                 _logger.LogError(ex.InnerException ?? ex, "Error executing {type} for subscriber {subscriber}",
                     message.GetType().Name, subscription.Subscriber.GetType().Name);
-                _lastErrorTime[subscription] = DateTime.UtcNow;
+                Interlocked.Exchange(ref subscription.LastErrorTick, Environment.TickCount64);
             }
         }
     }
@@ -323,6 +326,7 @@ public sealed class SnowMediator : IHostedService, IDisposable
 
     private sealed class Subscription
     {
+        public long LastErrorTick = Environment.TickCount64 - 10_000;
         public Subscription(IMediatorSubscriber subscriber, Action<MessageBase> invoke, Func<MessageBase, Task>? invokeAsync, MediatorPriority priority)
         {
             Subscriber = subscriber;

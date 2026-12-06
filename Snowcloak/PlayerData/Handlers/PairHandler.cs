@@ -118,6 +118,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         });
         Mediator.Subscribe<PenumbraInitializedMessage>(this, (_) =>
         {
+            if (_ipcManager.Domains.UsesNativeResources) return;
             _penumbraCollection = Guid.Empty;
             if (_appliedState.CachedData != null || Pair.LastReceivedCharacterData != null)
             {
@@ -129,6 +130,12 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
                 _charaHandler.Dispose();
                 _charaHandler = null;
             }
+            ScheduleRequiredIpcRecovery();
+        });
+        Mediator.Subscribe<CommonSyncProviderSelectionChangedMessage>(this, _ =>
+        {
+            _appliedState.RequireModRecovery();
+            _appliedState.RedrawOnNextApplication = true;
             ScheduleRequiredIpcRecovery();
         });
         Mediator.Subscribe<RequiredIpcAvailabilityChangedMessage>(this, message =>
@@ -149,16 +156,19 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         {
             if (IsVisible && _dataReceivedInDowntime != null)
             {
-                ApplyCharacterData(_dataReceivedInDowntime.ApplicationId,
-                    _dataReceivedInDowntime.CharacterData, _dataReceivedInDowntime.Forced);
+                var forced = _dataReceivedInDowntime.Forced;
                 _dataReceivedInDowntime = null;
+                Pair.ApplyLastReceivedData(forced);
             }
         });
         Mediator.Subscribe<CombatOrPerformanceStartMessage>(this, _ =>
         {
             if (ShouldHoldApplicationForCombatOrPerformance())
             {
-                _dataReceivedInDowntime = null;
+                var interrupted = PendingApplicationTask is { IsCompleted: false };
+                if (interrupted) _appliedState.RequireModRecovery();
+                if (Pair.LastReceivedCharacterData is { } latest)
+                    _dataReceivedInDowntime = new(Guid.NewGuid(), latest, interrupted || (_dataReceivedInDowntime?.Forced ?? false));
                 _downloadFlight.Cancel();
                 _applicationFlight.Cancel();
             }
@@ -209,6 +219,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     public Guid PenumbraCollection { get => _penumbraCollection; set => _penumbraCollection = value; }
     internal Guid Deferred { get => _deferred; set => _deferred = value; }
     internal bool ApplyAttemptedWhileReady { get => _applyAttemptedWhileReady; set => _applyAttemptedWhileReady = value; }
+    internal Task? PendingApplicationTask { get; set; }
     internal Task? ApplicationTask { get => _applicationTask; set => _applicationTask = value; }
     internal Task? PairDownloadTask { get => _pairDownloadTask; set => _pairDownloadTask = value; }
     internal Guid ApplicationId { get => _applicationId; set => _applicationId = value; }
@@ -227,19 +238,13 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         }
 
         var attempt = Interlocked.Increment(ref _modRecoveryRetryAttempt);
-        if (attempt > 5)
-        {
-            Volatile.Write(ref _modRecoveryRetryScheduled, 0);
-            return;
-        }
-
         var delay = attempt switch
         {
             1 => TimeSpan.FromMilliseconds(500),
             2 => TimeSpan.FromSeconds(1),
             3 => TimeSpan.FromSeconds(2),
             4 => TimeSpan.FromSeconds(5),
-            _ => TimeSpan.FromSeconds(10),
+            _ => TimeSpan.FromSeconds(15),
         };
 
         _ = _backgroundTasks.Run(async () =>
@@ -283,7 +288,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
 
         // PvP state can clear before visible pairs are disposed during logout. Never
         // start a fresh appearance operation against a tearing-down game session.
-        if (Volatile.Read(ref _disposed) != 0 || !_dalamudUtil.CanReadCharacterObjects) return;
+        if (Volatile.Read(ref _disposed) != 0 || Pair.SynchronisationSuspended || !_dalamudUtil.CanReadCharacterObjects) return;
 
         if (IsSyncSuppressedForPvP)
         {
@@ -303,7 +308,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Warning,
                 "Cannot apply character data: you are in combat or performing music, deferring application")));
             LogReceivedInCombat(Logger);
-            _dataReceivedInDowntime = new(applicationBase, characterData, forceApplyCustomization);
+            _dataReceivedInDowntime = new(applicationBase, characterData, forceApplyCustomization || (_dataReceivedInDowntime?.Forced ?? false));
             SetUploading(isUploading: false);
             Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, SnowcloakApplicationState.Blocked, "Application is deferred during combat or performance."));
             return;
@@ -355,12 +360,14 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             return;
         }
 
-        if (_dalamudUtil.IsInCutscene || _dalamudUtil.IsInGpose || !_ipcManager.Penumbra.APIAvailable || !_ipcManager.Glamourer.APIAvailable)
+        var unavailableReason = _dalamudUtil.IsInCutscene || _dalamudUtil.IsInGpose
+            ? "Exit GPose or the cutscene to apply character data."
+            : !_ipcManager.Initialized ? "Appearance or Resource provider unavailable." : null;
+        if (unavailableReason != null)
         {
-            Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Warning,
-                "Cannot apply character data: you are in GPose, a Cutscene or Penumbra/Glamourer is not available")));
-            LogApplyUnavailable(Logger, this);
-            Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, SnowcloakApplicationState.Blocked, "Application is unavailable in the current game or plugin state."));
+            Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Warning, unavailableReason)));
+            LogApplyUnavailable(Logger, this, unavailableReason);
+            Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, SnowcloakApplicationState.Blocked, unavailableReason));
             return;
         }
 
@@ -550,6 +557,14 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         SetUploading(isUploading: false);
     }
 
+    internal void SuspendSynchronisation()
+    {
+        _applicationFlight.Cancel();
+        _downloadFlight.Cancel();
+        _dataReceivedInDowntime = null;
+        _deferred = Guid.Empty;
+    }
+
     internal void InvalidateAfterEnvironmentRestore()
     {
         _applicationFlight.Cancel(); _downloadFlight.Cancel();
@@ -595,8 +610,8 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     [LoggerMessage(Level = LogLevel.Debug, Message = "Hash for data is {newHash}, current cache hash is {oldHash}")]
     private static partial void LogHashForData(ILogger logger, string? newHash, string oldHash);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Application of data for {player} while in cutscene/gpose or Penumbra/Glamourer unavailable, returning")]
-    private static partial void LogApplyUnavailable(ILogger logger, object player);
+    [LoggerMessage(Level = LogLevel.Information, Message = "Application of data for {player} deferred. {Reason}")]
+    private static partial void LogApplyUnavailable(ILogger logger, object player, string reason);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Downloading and applying character for {name}")]
     private static partial void LogDownloadingAndApplying(ILogger logger, object name);

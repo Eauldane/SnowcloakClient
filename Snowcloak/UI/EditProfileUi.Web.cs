@@ -76,7 +76,7 @@ public sealed partial class EditProfileUi
             }
         }
         if (host.Connected && DateTime.UtcNow >= _webNextState) { _webNextState = DateTime.UtcNow.AddMilliseconds(250); SendWebState(); }
-        ImGui.Separator(); DrawSaveControls(compact: true);
+        ImGui.Separator(); DrawSaveControls();
         return true;
     }
 
@@ -114,13 +114,59 @@ public sealed partial class EditProfileUi
         while (_webBuilder is { } host && host.TryRead(out var message)) ConsumeWebCommand(message);
     }
 
+    private Snowcloak.Game.Scheduling.IFrameTickHandle? _webCloseTick;
+    private bool _webCloseRequested;
+    private bool _allowCloseReopen = true;
+
+    private void CancelCloseIfReopened()
+    {
+        _allowCloseReopen = true;
+        if (!_webCloseRequested) return;
+        _webCloseRequested = false;
+        _webCloseTick?.Dispose();
+        _webCloseTick = null;
+    }
+
+    private void PollClosingEditor()
+    {
+        if (IsOpen) { CancelCloseIfReopened(); return; }
+        DrainWebCommands();
+        if (_webCloseRequested && (_webBuilder?.Failure != null || _webFlushRequest?.Expired(DateTime.UtcNow) == true))
+            FinishEditorClose(false);
+    }
+
+    private void FinishEditorClose(bool flushed)
+    {
+        _webCloseRequested = false;
+        _webFlushRequest = null;
+        _webCloseTick?.Dispose();
+        _webCloseTick = null;
+        SaveCurrentDraftImmediately();
+        _webBuilder?.Hide();
+        if (!flushed || _backupService.SaveFailed)
+        {
+            SetStatus(!flushed ? "Editor changes could not be saved. Retry" : "Draft save failed. Retry.", true);
+            if (_allowCloseReopen) IsOpen = true;
+        }
+    }
+
     public override void OnClose()
     {
+        CancelFListFetch();
+        _pendingFListOpen = false;
         _webPublishRequested = false;
         DrainWebCommands();
-        SaveCurrentDraftImmediately();
         _webFlushRequest = null; _pendingProfilePresentation = null;
-        _webBuilder?.Hide();
+        if (!IsBusy && !_useNativeEditor && !ProfilePresentationPolicy.UsesTraditional(_session.Builder)
+            && _webBuilder is { Ready: true, Connected: true, Failure: null })
+        {
+            _webCloseRequested = true;
+            BeginWebFlush();
+            _webCloseTick?.Dispose();
+            _webCloseTick = _frameScheduler.Register("Profile editor close", Snowcloak.Core.Scheduling.TickInterval.EveryMilliseconds(50),
+                Snowcloak.Core.Scheduling.TickPriority.Normal, PollClosingEditor);
+        }
+        else FinishEditorClose(true);
         base.OnClose();
     }
 
@@ -148,6 +194,7 @@ public sealed partial class EditProfileUi
             {
                 if (_webFlushRequest?.Matches(message) != true) return;
                 _webFlushRequest = null;
+                if (_webCloseRequested) { FinishEditorClose(type == "flushComplete" && !IsBusy); return; }
                 if (type == "flushCancelled" || IsBusy)
                 {
                     var reason = message.TryGetProperty("reason", out var explanation) ? explanation.GetString() : null;
@@ -156,6 +203,7 @@ public sealed partial class EditProfileUi
                     return;
                 }
                 if (_pendingProfilePresentation is { } presentation) { ApplyProfilePresentation(presentation); return; }
+                if (_pendingFListOpen) { OpenFListImport(); return; }
                 if (_webPublishRequested)
                 {
                     _webPublishRequested = false; _webPublishConfirmed = true;
@@ -232,10 +280,6 @@ public sealed partial class EditProfileUi
             if (_imageTransferService.TryGetImage(hash, out var cached)) bytes = cached;
             else
             {
-                var path = Path.Combine(_configService.ConfigurationDirectory, "rp-profile-draft-images", hash + ".png");
-                try { if (File.Exists(path) && new FileInfo(path).Length <= 8 * 1024 * 1024) bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
                 if (bytes == null)
                 {
                     var until = DateTime.UtcNow.AddSeconds(5);

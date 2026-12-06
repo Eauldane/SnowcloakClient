@@ -26,14 +26,14 @@ internal sealed class RecordingPenumbraIpc(IPenumbraIpc inner, IpcTraceRecorder 
         return coll;
     }
 
-    public async Task AssignTemporaryCollectionAsync(ILogger logger, Guid collName, int idx)
+    public async Task AssignTemporaryCollectionAsync(ILogger logger, Guid collName, (ushort Index, nint Address, ulong GameObjectId) target)
     {
         if (recorder.IsCapturing)
         {
-            recorder.Record(new PenumbraAssignTemporaryCollection(recorder.Collection(collName), recorder.HandleIndex(idx)));
+            recorder.Record(new PenumbraAssignTemporaryCollection(recorder.Collection(collName), recorder.HandleIndex(target.Index)));
         }
 
-        await inner.AssignTemporaryCollectionAsync(logger, collName, idx).ConfigureAwait(false);
+        await inner.AssignTemporaryCollectionAsync(logger, collName, target).ConfigureAwait(false);
     }
 
     public async Task SetTemporaryModsAsync(ILogger logger, Guid applicationId, Guid collId, Dictionary<string, string> modPaths)

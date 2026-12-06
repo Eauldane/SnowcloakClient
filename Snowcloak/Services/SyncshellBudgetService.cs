@@ -56,22 +56,15 @@ public sealed class SyncshellBudgetService
 
             var appliedVramBytes = Math.Max(-1L, pair.LastAppliedApproximateVRAMBytes);
             var appliedTriangleCount = Math.Max(-1L, pair.LastAppliedDataTris);
-            var displayVramBytes = appliedVramBytes >= 0 ? appliedVramBytes : pair.LastReportedApproximateVRAMBytes ?? -1L;
-            var displayTriangleCount = appliedTriangleCount >= 0 ? appliedTriangleCount : pair.LastReportedTriangles ?? -1L;
+            var displayVramBytes = GetDisplayVramBytes(pair);
+            var displayTriangleCount = GetDisplayTriangleCount(pair);
             var usesReportedVram = appliedVramBytes < 0 && pair.LastReportedApproximateVRAMBytes.HasValue;
             var usesReportedTriangles = appliedTriangleCount < 0 && pair.LastReportedTriangles.HasValue;
 
             if (presence == SyncshellMemberPresence.Visible)
             {
-                if (!pair.IsApplicationBlocked && appliedVramBytes > 0)
-                {
-                    visibleVramBytes += appliedVramBytes;
-                }
-
-                if (!pair.IsApplicationBlocked && appliedTriangleCount > 0)
-                {
-                    visibleTriangleCount += appliedTriangleCount;
-                }
+                visibleVramBytes += GetAppliedVramBytes(pair);
+                visibleTriangleCount += GetAppliedTriangleCount(pair);
             }
 
             memberSnapshots.Add(new SyncshellBudgetMemberSnapshot(
@@ -118,6 +111,22 @@ public sealed class SyncshellBudgetService
             topTriangleMembers,
             autoBlockedMembers);
     }
+
+    internal static long GetAppliedVramBytes(Pair pair)
+        => pair.IsApplicationBlocked ? 0 : Math.Max(0, pair.LastAppliedApproximateVRAMBytes);
+
+    internal static long GetAppliedTriangleCount(Pair pair)
+        => pair.IsApplicationBlocked ? 0 : Math.Max(0, pair.LastAppliedDataTris);
+
+    internal static long GetDisplayVramBytes(Pair pair)
+        => pair.LastAppliedApproximateVRAMBytes >= 0
+            ? pair.LastAppliedApproximateVRAMBytes
+            : pair.LastReportedApproximateVRAMBytes ?? -1;
+
+    internal static long GetDisplayTriangleCount(Pair pair)
+        => pair.LastAppliedDataTris >= 0
+            ? pair.LastAppliedDataTris
+            : pair.LastReportedTriangles ?? -1;
 
     public static string FormatTriangles(long triangleCount)
     {

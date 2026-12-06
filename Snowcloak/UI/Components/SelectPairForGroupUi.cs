@@ -1,5 +1,6 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Snowcloak.PlayerData.Pairs;
 using Snowcloak.UI.Handlers;
 using System.Numerics;
@@ -54,6 +55,7 @@ public class SelectPairForGroupUi
                 .OrderBy(p => PairName(p), StringComparer.OrdinalIgnoreCase)
                 .ToList())
             {
+                using var uid = ImRaii.PushId(item.UserData.UID);
                 var isInGroup = _peopleInGroup.Contains(item.UserData.UID);
                 if (ImGui.Checkbox(PairName(item), ref isInGroup))
                 {

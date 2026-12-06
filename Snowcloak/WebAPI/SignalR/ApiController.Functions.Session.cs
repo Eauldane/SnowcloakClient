@@ -37,10 +37,56 @@ public partial class ApiController
         await hub.InvokeAsync(nameof(SessionEnd)).ConfigureAwait(false);
     }
 
+    private CancellationTokenSource _pairConnectionCts = new();
+    private readonly Lock _connectionStateLock = new();
+    private readonly SemaphoreSlim _pairCallbackGate = new(1, 1);
+    private long _pairEventRevision;
+    private long _snapshotEventRevision;
+
+    private void ExpirePairConnection()
+    {
+        lock (_connectionStateLock)
+        {
+            _chatPairStateReady = false;
+            _pairConnectionCts.Cancel();
+            _pairConnectionCts.Dispose();
+            _pairConnectionCts = new();
+            _manifestResolutionsInFlight.Clear();
+            _inboundDispatcher.ExpireConnection();
+            _pairManager.SuspendSynchronisation();
+        }
+    }
+
+    private (long Generation, CancellationToken Token) CapturePairConnection()
+    {
+        lock (_connectionStateLock) return (_inboundDispatcher.Generation, _pairConnectionCts.Token);
+    }
+
+    internal bool IsCurrentCallbackTransport(HubConnection hub) => ReferenceEquals(_snowHub, hub);
+
     internal Task RouteSessionEvent<T>(T payload, Func<T, Task> handler)
         where T : ISequencedSessionEvent
     {
-        return _sessionResumeState.RouteAsync(payload, () => handler(payload));
+        if (payload is RoomMemberJoinedDto or RoomMemberLeftDto)
+            return _sessionResumeState.RouteAsync(payload, () => handler(payload), coveredByPairSnapshot: false);
+        var revision = Interlocked.Increment(ref _pairEventRevision);
+        var generation = _inboundDispatcher.Generation;
+        return _sessionResumeState.RouteAsync(payload, async () =>
+        {
+            await _pairCallbackGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (generation != _inboundDispatcher.Generation || revision <= _snapshotEventRevision) return;
+                if (payload is ManifestNotificationDto manifest && revision != Volatile.Read(ref _pairEventRevision))
+                {
+                    if (_chatPairStateReady)
+                        _ = _backgroundTasks.Run(() => RequestPairManifest(manifest.User), nameof(RequestPairManifest));
+                    return;
+                }
+                await handler(payload).ConfigureAwait(false);
+            }
+            finally { _pairCallbackGate.Release(); }
+        });
     }
 
     private async Task<bool> TryResumeSessionAsync(ConnectionDto connection)
@@ -50,10 +96,12 @@ public partial class ApiController
         {
             _sessionResumeState.AbandonBuffer();
             _sessionResumeState.Establish(connection.SessionId);
+            var boundary = await SessionResume(new SessionResumeRequestDto { SessionId = connection.SessionId }).ConfigureAwait(false);
+            _sessionResumeState.BeginFullResync(connection.SessionId, boundary.ReplayThrough);
             return false;
         }
 
-        _connectionLifecycle.MovePhase(ConnectionLifecyclePhase.Resuming);
+        Logger.LogDebug("Resuming session");
         ServerState = ConnectionServerState.Resuming;
         var response = await SessionResume(_sessionResumeState.CreateRequest()).ConfigureAwait(false);
         if (response.Result != SessionResumeResult.Resumed)
@@ -69,12 +117,12 @@ public partial class ApiController
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "Session replay failed; falling back to a full authoritative resynchronization");
+            Logger.LogWarning(ex, "Session replay failed; requesting full re-sync");
             _sessionResumeState.BeginFullResync(connection.SessionId, response.ReplayThrough);
             ServerState = ConnectionServerState.Connected;
             return false;
         }
-        _connectionLifecycle.MovePhase(ConnectionLifecyclePhase.Resynced);
+        Logger.LogDebug("Session replay completed");
         ServerState = ConnectionServerState.Connected;
         return true;
     }
@@ -89,7 +137,7 @@ public partial class ApiController
             SessionEventKind.UserRemoveClientPair => Client_UserRemoveClientPair(Deserialize<UserDto>(entry)),
             SessionEventKind.UserUpdateSelfPairPermissions => Client_UserUpdateSelfPairPermissions(Deserialize<UserPermissionsDto>(entry)),
             SessionEventKind.UserUpdateOtherPairPermissions => Client_UserUpdateOtherPairPermissions(Deserialize<UserPermissionsDto>(entry)),
-            SessionEventKind.UserReceiveManifest => Client_UserReceiveManifest(Deserialize<ManifestNotificationDto>(entry)),
+            SessionEventKind.UserReceiveManifest => Task.CompletedTask,
             SessionEventKind.UserUpdateProfile => Client_UserUpdateProfile(Deserialize<UserDto>(entry)),
             SessionEventKind.CharacterProfileChanged => Client_CharacterProfileChanged(Deserialize<CharacterProfileChangedDto>(entry)),
             SessionEventKind.GroupSendInfo => Client_GroupSendInfo(Deserialize<GroupInfoDto>(entry)),

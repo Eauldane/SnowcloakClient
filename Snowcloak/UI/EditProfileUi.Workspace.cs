@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Snowcloak.API.Profiles;
@@ -11,7 +12,7 @@ namespace Snowcloak.UI;
 
 public sealed partial class EditProfileUi
 {
-    private enum EditorSection { Layout, Identity, Fields, Story, Interests, Media, Tags, Boundaries, Visibility, Review, History, Reusable }
+    private enum EditorSection { Layout, Identity, Fields, Story, Interests, Media, Tags, Boundaries, Visibility, Review, History, Reusable, Import }
     private EditorSection _editorSection = EditorSection.Identity;
     private bool _compactPreview;
     private bool _previewCompactLayout;
@@ -19,7 +20,7 @@ public sealed partial class EditProfileUi
     private string? _webStartupFailure;
     private static readonly string[] EditorSections =
     ["Back to designer", "Character card", "Character fields", "Story and hooks", "Interests", "Images and theme",
-        "Discovery tags", "Scene boundaries", "Visibility", "Publish review", "History and recovery", "Reusable sections"];
+        "Discovery tags", "Scene boundaries", "Visibility", "Publish review", "History and recovery", "Reusable sections", "Import F-List"];
 
     private void DrawEditorWorkspace()
     {
@@ -27,6 +28,7 @@ public sealed partial class EditProfileUi
         ImGui.TextUnformatted("Profile editor");
         ImGui.TextDisabled($"Revision {_session.LoadedRevision} - Local draft");
         DrawProfilePresentationChoice();
+        DrawFListImportEntry();
         if (ProfilePresentationPolicy.UsesTraditional(_session.Builder))
         {
             _showProfileSettings = true;
@@ -50,7 +52,7 @@ public sealed partial class EditProfileUi
         if (!_useNativeEditor)
         {
             if (_session.Builder.LayoutMode == Snowcloak.API.Dto.User.ProfileLayoutMode.Canvas)
-            { _webBuilder?.Hide(); ImGui.TextWrapped("Convert to responsive flow to use Design page."); if (ImGui.Button("Keep positioned layout in native editor")) _useNativeEditor = true; DrawSaveControls(compact: true); return; }
+            { _webBuilder?.Hide(); ImGui.TextWrapped("Convert to responsive flow to use Design page."); if (ImGui.Button("Keep positioned layout in native editor")) _useNativeEditor = true; DrawSaveControls(); return; }
             if (_webStartupFailure != null)
             {
                 ImGui.TextWrapped(_webStartupFailure);
@@ -79,7 +81,7 @@ public sealed partial class EditProfileUi
                     if (kind == Snowcloak.API.Dto.User.ProfileBlockKind.Hooks) ProfileDetailsEditorSection.DrawHooksEditor(_session, MarkDirty);
                     else ProfileBoundariesEditorSection.Draw(_session, MarkDirty);
                 });
-        ImGui.Separator(); DrawSaveControls(compact: true);
+        ImGui.Separator(); DrawSaveControls();
     }
 
     private void DrawDesignPage(ProfilePageEditingContext? editing)
@@ -135,7 +137,10 @@ public sealed partial class EditProfileUi
                     {
                         for (var index = ProfilePresentationPolicy.UsesTraditional(_session.Builder) ? 1 : 0; index < EditorSections.Length; index++)
                             if (ImGui.Selectable(EditorSections[index], (int)_editorSection == index))
-                            { _editorSection = (EditorSection)index; _compactPreview = false; if (index == 0) _showProfileSettings = false; }
+                            {
+                                if (index == (int)EditorSection.Import) RequestFListImport();
+                                else { _editorSection = (EditorSection)index; _compactPreview = false; if (index == 0) _showProfileSettings = false; }
+                            }
                         ImGui.Separator();
 
                     }
@@ -155,7 +160,7 @@ public sealed partial class EditProfileUi
             }
         }
         ImGui.Separator();
-        DrawSaveControls(compact: true);
+        DrawSaveControls();
     }
 
     private void DrawStudioPreview(float height)
@@ -211,10 +216,15 @@ public sealed partial class EditProfileUi
                 _publishSection.DrawContentControls(_session, MarkDirty);
                 _publishSection.DrawChecklist(_session);
                 DrawVisibilityInventory();
-                DrawSaveControls();
+                using (ImRaii.Disabled(IsBusy || _webFlushRequest != null))
+                {
+                    if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Trash, "Delete published profile"))
+                        DeletePublishedProfile();
+                }
                 break;
             case EditorSection.History: DrawLocalBackups(); ImGui.Separator(); DrawServerHistory(); break;
             case EditorSection.Reusable: DrawReusableSections(); break;
+            case EditorSection.Import: DrawFListImport(); break;
         }
     }
 

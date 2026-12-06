@@ -1,4 +1,4 @@
-﻿using Dalamud.Game.Command;
+using Dalamud.Game.Command;
 using Dalamud.Game.Text;
 using Dalamud.Plugin.Services;
 using ElezenTools.Services;
@@ -16,6 +16,7 @@ using System.Text;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Services.Chat;
 using Snowcloak.Core.Chat;
+using Snowcloak.Utils;
 
 namespace Snowcloak.Services;
 
@@ -43,7 +44,7 @@ public sealed class CommandManagerService : IDisposable
     private readonly List<string> _snowCommandOrder = [];
     private readonly ChatClientService _chatService;
     private readonly SnowProfileManager _snowProfileManager;
-    private readonly BackgroundTaskTracker _backgroundTasks;
+    private readonly ILogger<CommandManagerService> _logger;
 
     public CommandManagerService(ILogger<CommandManagerService> logger, ICommandManager commandManager, IChatGui chatGui, DalamudUtilService dalamudService, PerformanceCollectorService performanceCollectorService,
         ServerRegistry serverRegistry, CacheMonitor periodicFileScanner,
@@ -63,7 +64,7 @@ public sealed class CommandManagerService : IDisposable
         _venueRegistrationService = venueRegistrationService;
         _chatService = chatService;
         _snowProfileManager = snowProfileManager;
-        _backgroundTasks = new BackgroundTaskTracker(logger);
+        _logger = logger;
 
         RegisterSnowCommands();
         RegisterDalamudCommands();
@@ -191,7 +192,7 @@ public sealed class CommandManagerService : IDisposable
         }
 
         var text = string.Join(' ', args[messageStart..]);
-        _ = _backgroundTasks.Run(() => _chatService.Store.SendAsync(key.Value, text), nameof(SendChatMessage));
+        _ = TaskObservation.ObserveAsync(_chatService.Store.SendAsync(key.Value, text), _logger, nameof(SendChatMessage));
     }
 
     private void ToggleSync(string[] args)
@@ -200,14 +201,23 @@ public sealed class CommandManagerService : IDisposable
         {
             _mediator.Publish(new NotificationMessage(
                 "Snowcloak disconnecting",
-                "Cannot use /toggle while Snowcloak is still disconnecting",
+                "Cannot use /snow toggle while Snowcloak is still disconnecting",
                 NotificationType.Error));
+            return;
+        }
+
+        if (args.Length > 1 || (args.Length == 1
+            && !string.Equals(args[0], "on", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(args[0], "off", StringComparison.OrdinalIgnoreCase)))
+        {
+            _chatGui.PrintError("[Snowcloak] Usage: /snow toggle [on|off]");
+            return;
         }
 
         if (_serverRegistry.CurrentServer == null) return;
-        var fullPause = args.Length > 0
-            ? ResolveFullPause(args[0])
-            : !_serverRegistry.CurrentServer.FullPause;
+        var fullPause = args.Length == 0
+            ? !_serverRegistry.CurrentServer.FullPause
+            : string.Equals(args[0], "off", StringComparison.OrdinalIgnoreCase);
 
         if (fullPause != _serverRegistry.CurrentServer.FullPause)
         {
@@ -228,20 +238,22 @@ public sealed class CommandManagerService : IDisposable
         var status = args.Length == 1 && string.Equals(args[0], "clear", StringComparison.OrdinalIgnoreCase)
             ? string.Empty
             : string.Join(' ', args).Trim();
-        _ = _backgroundTasks.Run(async () =>
+        _ = TaskObservation.ObserveAsync(SetRpStatusAsync(status), _logger, nameof(SetRpStatus));
+    }
+
+    private async Task SetRpStatusAsync(string status)
+    {
+        try
         {
-            try
-            {
-                await _snowProfileManager.SetOwnRpStatusAsync(status).ConfigureAwait(false);
-                _chatGui.Print(string.IsNullOrEmpty(status)
-                    ? "[Snowcloak] RP status cleared."
-                    : $"[Snowcloak] RP status set to: {status}");
-            }
-            catch (Exception ex)
-            {
-                _chatGui.PrintError("[Snowcloak] Could not update RP status: " + ex.Message);
-            }
-        }, nameof(SetRpStatus));
+            await _snowProfileManager.SetOwnRpStatusAsync(status).ConfigureAwait(false);
+            _chatGui.Print(string.IsNullOrEmpty(status)
+                ? "[Snowcloak] RP status cleared."
+                : $"[Snowcloak] RP status set to: {status}");
+        }
+        catch (Exception ex)
+        {
+            _chatGui.PrintError("[Snowcloak] Could not update RP status: " + ex.Message);
+        }
     }
 
     private void PrintPerformanceStats(string[] args)
@@ -250,17 +262,6 @@ public sealed class CommandManagerService : IDisposable
             _performanceCollectorService.PrintPerformanceStats(limitBySeconds);
         else
             _performanceCollectorService.PrintPerformanceStats();
-    }
-
-    private bool ResolveFullPause(string value)
-    {
-        if (string.Equals(value, "on", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        if (string.Equals(value, "off", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        return !_serverRegistry.CurrentServer!.FullPause;
     }
 
     private void TogglePanicMode(string[] args)

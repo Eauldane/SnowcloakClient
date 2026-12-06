@@ -184,6 +184,7 @@ internal sealed class PairVisibilityTracker
         Mediator.Subscribe<HonorificReadyMessage>(_handler, msg =>
         {
             if (_handler.IsSyncSuppressedForPvP) return;
+            if (_appliedState.CachedData?.CommonSyncVersion >= 2) { Pair.ApplyLastReceivedData(forced: true); return; }
             if (string.IsNullOrEmpty(_appliedState.CachedData?.HonorificData)) return;
             Logger.LogTrace("Reapplying Honorific data for {this}", _handler);
             _ = _backgroundTasks.Run(async () => await _ipcManager.Honorific.SetTitleAsync(_handler.PlayerCharacter, _appliedState.CachedData.HonorificData).ConfigureAwait(false), nameof(HonorificReadyMessage));
@@ -192,6 +193,7 @@ internal sealed class PairVisibilityTracker
         Mediator.Subscribe<PetNamesReadyMessage>(_handler, msg =>
         {
             if (_handler.IsSyncSuppressedForPvP) return;
+            if (_appliedState.CachedData?.CommonSyncVersion >= 2) { Pair.ApplyLastReceivedData(forced: true); return; }
             if (string.IsNullOrEmpty(_appliedState.CachedData?.PetNamesData)) return;
             Logger.LogTrace("Reapplying Pet Names data for {this}", _handler);
             _ = _backgroundTasks.Run(async () => await _ipcManager.PetNames.SetPlayerData(_handler.PlayerCharacter, _appliedState.CachedData.PetNamesData).ConfigureAwait(false), nameof(PetNamesReadyMessage));

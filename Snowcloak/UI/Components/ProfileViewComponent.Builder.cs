@@ -109,7 +109,6 @@ public sealed partial class ProfileViewComponent
             ImGui.SetWindowFontScale(1); ImGui.EndChild();
         }
         request?.PageEditing?.AfterElement(block, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
-        if (_readerSearchTarget?.BlockId == block.Id) { ImGui.SetScrollHereY(.15f); _readerSearchTarget = null; }
     }
 
     private void DrawPreferenceComparisonControls(ProfileBuilderDto builder, CharacterProfileDocumentDto? mine, ProfileViewRequest? request)
@@ -160,7 +159,7 @@ public sealed partial class ProfileViewComponent
                     {
                         foreach (var child in block.Children.Where(b => request?.PageEditing != null || HasContent(b, document)))
                             if (ImGui.BeginTabItem((string.IsNullOrWhiteSpace(child.Title) ? child.Kind.ToString() : child.Title) + "###" + child.Id,
-                                _readerSearchTarget?.BlockId is { } target && Snowcloak.Core.Profiles.ProfileUsabilityPolicy.Walk([child]).Any(node => node.Id == target) ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+                                ImGuiTabItemFlags.None))
                             { DrawBlock(child, document, mine, prefix, request, depth + 1); ImGui.EndTabItem(); }
                         ImGui.EndTabBar();
                     }

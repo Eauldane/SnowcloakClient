@@ -1,4 +1,5 @@
 using Snowcloak.API.Dto.Account;
+using Snowcloak.API.Protocol;
 using System.Net.Http.Json;
 
 namespace Snowcloak.WebAPI;
@@ -10,8 +11,11 @@ public sealed partial class AccountRegistrationService
         ArgumentNullException.ThrowIfNull(username);
         ArgumentNullException.ThrowIfNull(password);
 
-        var charaIdent = await _dalamudUtilService.GetPlayerNameHashedAsync().ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(charaIdent))
+        var server = _serverManager.CurrentServer;
+        var serviceUri = server.ServerUri;
+        var character = await _dalamudUtilService.GetCurrentCharacterIdentityAsync().ConfigureAwait(false);
+        EnsureCurrentService(server, serviceUri);
+        if (!character.IsValid)
         {
             return new AccountOperationResult
             {
@@ -24,7 +28,7 @@ public sealed partial class AccountRegistrationService
         {
             Username = username.Trim(),
             Password = password,
-            CharaIdent = charaIdent
+            CharaIdent = CharacterIdentityProtocol.FromContentId(character.ContentId)
         };
 
         using var response = await _httpClient.PostAsJsonAsync(new Uri(GetApiBaseUri(), PasswordLoginRoute), payload, token).ConfigureAwait(false);
@@ -47,14 +51,8 @@ public sealed partial class AccountRegistrationService
             };
         }
 
-        var accountToken = string.IsNullOrWhiteSpace(account.AccessTokens.AuthToken) ? account.Token : account.AccessTokens.AuthToken;
-        var accountKeys = await GetAccountKeys(token, accountToken).ConfigureAwait(false);
-        if (accountKeys == null || !accountKeys.Success)
-        {
-            return CreateAccountKeyDownloadFailure();
-        }
-
-        var imported = await StoreAccountSecretKeysAsync(accountKeys.SecretKeys, account.Uid, assignCurrentCharacter: true).ConfigureAwait(false);
+        EnsureCurrentService(server, serviceUri);
+        var imported = StoreAccountSecretKeys(server, account.SecretKeys, account.Uid, character);
         MarkCurrentServerAccountLinked(account.UserAccountId);
         return new AccountOperationResult
         {
@@ -70,6 +68,8 @@ public sealed partial class AccountRegistrationService
     {
         ArgumentNullException.ThrowIfNull(username);
         ArgumentNullException.ThrowIfNull(password);
+        var server = _serverManager.CurrentServer;
+        var serviceUri = server.ServerUri;
 
         using var request = await CreateAuthorizedRequest(HttpMethod.Post, new Uri(GetApiBaseUri(), AccountPasswordRoute), token).ConfigureAwait(false);
         request.Content = JsonContent.Create(new AttachPasswordRequestDto
@@ -98,14 +98,8 @@ public sealed partial class AccountRegistrationService
             };
         }
 
-        var accountToken = string.IsNullOrWhiteSpace(account.AccessTokens.AuthToken) ? account.Token : account.AccessTokens.AuthToken;
-        var accountKeys = await GetAccountKeys(token, accountToken).ConfigureAwait(false);
-        if (accountKeys == null || !accountKeys.Success)
-        {
-            return CreateAccountKeyDownloadFailure();
-        }
-
-        var imported = await StoreAccountSecretKeysAsync(accountKeys.SecretKeys, account.Uid, assignCurrentCharacter: false).ConfigureAwait(false);
+        EnsureCurrentService(server, serviceUri);
+        var imported = StoreAccountSecretKeys(server, account.SecretKeys, account.Uid);
         MarkCurrentServerAccountLinked(account.UserAccountId);
 
         return new AccountOperationResult
@@ -120,6 +114,10 @@ public sealed partial class AccountRegistrationService
 
     public async Task<AccountOperationResult> CreateAccountUid(CancellationToken token)
     {
+        var server = _serverManager.CurrentServer;
+        var serviceUri = server.ServerUri;
+        var character = await _dalamudUtilService.GetCurrentCharacterIdentityAsync().ConfigureAwait(false);
+        EnsureCurrentService(server, serviceUri);
         using var request = await CreateAccountAuthorizedRequest(HttpMethod.Post, new Uri(GetApiBaseUri(), AccountUidRoute), token).ConfigureAwait(false);
         using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
@@ -141,7 +139,8 @@ public sealed partial class AccountRegistrationService
             };
         }
 
-        var imported = await StoreAccountSecretKeysAsync(account.SecretKeys, account.Uid, assignCurrentCharacter: true).ConfigureAwait(false);
+        EnsureCurrentService(server, serviceUri);
+        var imported = StoreAccountSecretKeys(server, account.SecretKeys, account.Uid, character);
         MarkCurrentServerAccountLinked(account.UserAccountId);
         return new AccountOperationResult
         {

@@ -7,6 +7,7 @@ namespace Snowcloak.Configuration.Configurations;
 public class ServerConfig : ISnowcloakConfiguration
 {
     public int CurrentServer { get; set; } = 0;
+    public Dictionary<string, string> PendingRegistrations { get; set; } = new(StringComparer.Ordinal);
 
     public List<ServerStorage> ServerStorage { get; set; } = new()
     {

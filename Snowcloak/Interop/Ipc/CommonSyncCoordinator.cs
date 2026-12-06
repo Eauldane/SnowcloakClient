@@ -1,0 +1,211 @@
+using System.Collections.Immutable;
+using System.Text.Json;
+using CommonSync.Contracts;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Ipc;
+using Dalamud.Plugin.Services;
+using Microsoft.Extensions.Logging;
+using Snowcloak.Services.Mediator;
+
+namespace Snowcloak.Interop.Ipc;
+
+public sealed class CommonSyncCoordinator : IAsyncDisposable
+{
+    public sealed class Provider
+    {
+        public required string Token { get; init; }
+        public required string Name { get; init; }
+        public required ProviderManifest Manifest { get; init; }
+        public required ICallGateSubscriber<string, ulong, byte[], object> Completed { get; init; }
+        public required Action<string, ulong, byte[]> OnCompleted { get; init; }
+        public required ICallGateSubscriber<object> Disposed { get; init; }
+        public required Action OnDisposed { get; init; }
+    }
+    private readonly IDalamudPluginInterface _plugin;
+    private readonly IFramework _framework;
+    private readonly IObjectTable _objects;
+    private readonly SnowMediator _mediator;
+    private readonly ILogger<CommonSyncCoordinator> _logger;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Provider> _providers = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Token, string Lease, ulong Request), TaskCompletionSource<ApplyResult>> _pending = [];
+    private readonly Dictionary<ushort, (nint Address, ulong Id, ulong Generation)> _actors = [];
+    private readonly List<Action> _unregister = [];
+    private readonly ICallGateProvider<object> _initialized, _disposedEvent;
+    private ulong _generation, _request;
+    private bool _disposed;
+    private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
+    public event Action? ProvidersChanged;
+    public Func<string, string[]> SelectedDomains { get; set; } = _ => [];
+
+    public CommonSyncCoordinator(IDalamudPluginInterface plugin, IFramework framework, IObjectTable objects, SnowMediator mediator, ILogger<CommonSyncCoordinator> logger)
+    {
+        _plugin = plugin; _framework = framework; _objects = objects; _mediator = mediator; _logger = logger;
+        _initialized = plugin.GetIpcProvider<object>("CommonSync.Initialized.V1");
+        _disposedEvent = plugin.GetIpcProvider<object>("CommonSync.Disposed.V1");
+        var version = plugin.GetIpcProvider<(int, int)>("CommonSync.ApiVersion.V1"); version.RegisterFunc(() => (1, 0)); _unregister.Add(version.UnregisterFunc);
+        var generation = plugin.GetIpcProvider<ushort, ulong>("CommonSync.GetActorGeneration.V1"); generation.RegisterFunc(ActorGeneration); _unregister.Add(generation.UnregisterFunc);
+        var register = plugin.GetIpcProvider<string, string, string>("CommonSync.RegisterProvider.V1"); register.RegisterFunc(Register); _unregister.Add(register.UnregisterFunc);
+        var unregister = plugin.GetIpcProvider<string, string>("CommonSync.UnregisterProvider.V1"); unregister.RegisterFunc(Unregister); _unregister.Add(unregister.UnregisterFunc);
+        var status = plugin.GetIpcProvider<string, string>("CommonSync.GetProviderStatus.V1"); status.RegisterFunc(Status); _unregister.Add(status.UnregisterFunc);
+        var changed = plugin.GetIpcProvider<string, ushort, ulong, byte[], object>("CommonSync.ProviderChanged.V1"); changed.RegisterAction(Changed); _unregister.Add(changed.UnregisterAction);
+        framework.Update += Update;
+        framework.RunOnFrameworkThread(() => _initialized.SendMessage());
+    }
+
+    public Provider[] Providers => _providers.Values.ToArray();
+    public Provider? Find(string prefix, string domain) => _providers.Values.SingleOrDefault(p => p.Manifest.IpcPrefix == prefix && p.Manifest.Domains.Any(d => d.Id == domain));
+    public ulong NextRequest() => ++_request;
+    public ulong ActorGeneration(ushort index)
+    {
+        if (_disposed || index >= _objects.Length || _objects[index] is not { } actor) { _actors.Remove(index); return 0; }
+        if (_actors.TryGetValue(index, out var previous) && previous.Address == actor.Address && previous.Id == actor.GameObjectId) return previous.Generation;
+        var generation = ++_generation; _actors[index] = (actor.Address, actor.GameObjectId, generation); return generation;
+    }
+    public bool IsCurrent(ushort index, ulong generation, nint address) => ActorGeneration(index) == generation && _objects[index]?.Address == address;
+    public T OnFramework<T>(Func<T> action)
+    {
+        if (!_framework.IsInFrameworkUpdateThread) throw new InvalidOperationException("CommonSync call requires the framework thread.");
+        return action();
+    }
+
+    private string Register(string name, string json)
+    {
+        if (!_framework.IsInFrameworkUpdateThread) return Result(false, "InvalidManifest", null, "Registration requires the framework thread.");
+        var installed = IpcPluginProbe.Find(_plugin, name);
+        if (!installed.IsInstalled) return Result(false, "NotInstalled");
+        if (!installed.IsLoaded) return Result(false, "NotLoaded");
+        try
+        {
+            if (json.Length > 65536) throw new InvalidDataException("Manifest is too large.");
+            var manifest = JsonSerializer.Deserialize<ProviderManifest>(json, Json) ?? throw new InvalidDataException("Manifest is absent.");
+            Validate(name, manifest);
+            if (_providers.Values.Any(p => p.Manifest.IpcPrefix == manifest.IpcPrefix)) return Result(false, "DuplicateProvider");
+            var prefix = manifest.IpcPrefix;
+            if (!_plugin.GetIpcSubscriber<ushort, ulong, byte[], byte[]>($"{prefix}.Capture.V1").HasFunction
+                || !_plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{prefix}.Apply.V1").HasFunction
+                || !_plugin.GetIpcSubscriber<string, byte[]>($"{prefix}.Release.V1").HasFunction
+                || manifest.ResourceExchange == 1 && (!_plugin.GetIpcSubscriber<ushort, ulong, byte[]>($"{prefix}.CaptureResources.V1").HasFunction
+                    || !_plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{prefix}.BindResources.V1").HasFunction
+                    || !_plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{prefix}.RequestRedraw.V1").HasFunction))
+                return Result(false, "EndpointUnavailable");
+            if (manifest.GposeActors == 1 && (!_plugin.GetIpcSubscriber<ulong, byte[]>($"{prefix}.SpawnActor.V1").HasFunction
+                || !_plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{prefix}.DespawnActor.V1").HasFunction)) return Result(false, "EndpointUnavailable");
+            var token = Guid.NewGuid().ToString("N");
+            var completed = _plugin.GetIpcSubscriber<string, ulong, byte[], object>($"{prefix}.ApplicationCompleted.V1");
+            Action<string, ulong, byte[]> onCompleted = (lease, request, bytes) => Complete(token, lease, request, bytes);
+            var disposed = _plugin.GetIpcSubscriber<object>($"{prefix}.Disposed.V1"); Action onDisposed = () => Unregister(token);
+            completed.Subscribe(onCompleted); disposed.Subscribe(onDisposed);
+            _providers.TryAdd(token, new() { Token = token, Name = name, Manifest = manifest, Completed = completed, OnCompleted = onCompleted, Disposed = disposed, OnDisposed = onDisposed });
+            ProvidersChanged?.Invoke(); return Result(true, "Ok", token);
+        }
+        catch (Exception exception) { _logger.LogDebug(exception, "CommonSync registration rejected"); return Result(false, "InvalidManifest", null, exception.Message); }
+    }
+
+    private static void Validate(string name, ProviderManifest manifest)
+    {
+        if (manifest.ApiMajor != 1 || manifest.ApiMinor != 0 || !manifest.GameProfiles.Contains(1)
+            || !manifest.IpcPrefix.StartsWith(name + ".", StringComparison.Ordinal) || manifest.IpcPrefix.Length > 128
+            || manifest.Domains.IsDefaultOrEmpty || manifest.Modules.IsDefaultOrEmpty)
+            throw new InvalidDataException("Unsupported provider manifest.");
+        var owned = new HashSet<ushort>();
+        foreach (var domain in manifest.Domains)
+        {
+            ushort[] expected = domain.Id switch { "appearance" => [1, 2, 3, 4, 5], "resources" => [6, 7], "morphs" => [8], "positionals" => [9], "title" => [10], "status-displays" => [11], "pet" => [12], "gpose-pose" => [13], "gpose-world" => [14], _ => throw new InvalidDataException("Unsupported provider domain.") };
+            if (!domain.Atomic || !domain.OwnedModules.Order().SequenceEqual(expected) || domain.OwnedModules.Any(id => !owned.Add(id))
+                || domain.Redraw != (domain.Id is "appearance" or "resources" ? domain.Id : "none")) throw new InvalidDataException("Invalid domain ownership.");
+        }
+        if (!manifest.Modules.Select(m => m.Id).Order().SequenceEqual(owned.Order()) || manifest.ResourceExchange != (owned.Contains(6) ? 1 : 0))
+            throw new InvalidDataException("Invalid resource exchange or module claims.");
+        if (manifest.GposeActors is < 0 or > 1 || manifest.GposeActors == 1 && !owned.Contains(13)) throw new InvalidDataException("Invalid Gpose actor capability.");
+        foreach (var module in manifest.Modules)
+            if (!module.Capture || !module.Apply || !module.Release || module.Write != new ProviderSchemaVersion(1, 0)
+                || module.Id is 13 or 14 && !module.Gpose
+                || !module.Read.Any(r => r.Major == 1 && r.MinMinor == 0 && r.MaxMinor >= r.MinMinor) || !module.ActorRoles.Contains(0))
+                throw new InvalidDataException("Required provider operations are unavailable.");
+    }
+    private string Status(string token) => _providers.ContainsKey(token)
+        ? JsonSerializer.Serialize(new { success = true, code = "Ok", token, detail = "", selectedDomains = SelectedDomains(token), availability = "Available" })
+        : Result(false, "NotRegistered");
+    private string Unregister(string token)
+    {
+        if (!_providers.TryRemove(token, out var provider)) return Result(false, "NotRegistered");
+        provider.Completed.Unsubscribe(provider.OnCompleted); provider.Disposed.Unsubscribe(provider.OnDisposed);
+        foreach (var key in _pending.Keys.Where(k => k.Token == token).ToArray())
+        { _pending[key].TrySetException(new InvalidOperationException("CommonSync provider was unloaded.")); _pending.Remove(key); }
+        ProvidersChanged?.Invoke(); return Result(true, "Ok", token);
+    }
+    private static string Result(bool success, string code, string? token = null, string detail = "") => JsonSerializer.Serialize(new { success, code, token, detail });
+    private void Changed(string token, ushort index, ulong generation, byte[] ids)
+    {
+        if (!_providers.TryGetValue(token, out var provider) || generation == 0 || ActorGeneration(index) != generation) return;
+        var modules = ProviderCodec.DecodeModuleIds(ids);
+        if (modules.Any(id => !provider.Manifest.Modules.Any(m => m.Id == id))) return;
+        _mediator.Publish(new CommonSyncChangedMessage(_objects[index]!.Address));
+    }
+    private void Complete(string token, string lease, ulong request, byte[] bytes)
+    {
+        if (!_pending.TryGetValue((token, lease, request), out var completion)) return;
+        try
+        {
+            var result = ProviderCodec.DecodeResult(bytes);
+            if (result.RequestId != request || result.Outcome == ApplyOutcome.Submitted) return;
+            completion.TrySetResult(result);
+        }
+        catch (Exception error) { completion.TrySetException(error); }
+    }
+    public async Task<ApplyResult> Call(Provider provider, string lease, ulong request, Func<byte[]> invoke, CancellationToken token, bool release = false)
+    {
+        var key = (provider.Token, lease, request);
+        var completion = new TaskCompletionSource<ApplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var initial = await _framework.RunOnFrameworkThread(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_providers.ContainsKey(provider.Token)) throw new InvalidOperationException("CommonSync provider is unavailable.");
+            _pending.Add(key, completion);
+            try { return ProviderCodec.DecodeResult(invoke()); }
+            catch { _pending.Remove(key); throw; }
+        }).ConfigureAwait(false);
+        try
+        {
+            if (initial.RequestId != request && !(release && initial.RequestId == 0 && initial.Outcome == ApplyOutcome.Released)) throw new InvalidDataException("Provider returned a different request ID.");
+            var result = initial.Outcome == ApplyOutcome.Submitted
+                ? await completion.Task.WaitAsync(TimeSpan.FromSeconds(60), token).ConfigureAwait(false) : initial;
+            if (result.Modules.Any(module => !module.UnsupportedFeatures.IsDefaultOrEmpty || module.Outcome != (release ? ApplyOutcome.Released : ApplyOutcome.Applied)) || result.Outcome != (release ? ApplyOutcome.Released : ApplyOutcome.Applied))
+                throw new InvalidOperationException($"CommonSync operation {result.Outcome}: {string.Join("; ", result.Issues.Select(i => i.Detail))}");
+            return result;
+        }
+        finally { await _framework.RunOnFrameworkThread(() => _pending.Remove(key)).ConfigureAwait(false); }
+    }
+    public byte[] Apply(Provider p, ushort index, ulong generation, string lease, LocalApply apply)
+        => _plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Apply.V1").InvokeFunc(index, generation, lease, ProviderCodec.Encode(apply));
+    public byte[] Bind(Provider p, ushort index, ulong generation, string lease, LocalResourceBinding binding)
+        => _plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.BindResources.V1").InvokeFunc(index, generation, lease, ProviderCodec.Encode(binding));
+    public byte[] Redraw(Provider p, ushort index, ulong generation, string lease, ulong request)
+        => _plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.RequestRedraw.V1").InvokeFunc(index, generation, lease, request);
+    public byte[] Release(Provider p, string lease) => _plugin.GetIpcSubscriber<string, byte[]>($"{p.Manifest.IpcPrefix}.Release.V1").InvokeFunc(lease);
+    public CaptureResult Capture(Provider p, ushort index, ulong generation, ushort[]? modules = null)
+        => ProviderCodec.DecodeCapture(_plugin.GetIpcSubscriber<ushort, ulong, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Capture.V1").InvokeFunc(index, generation, ProviderCodec.EncodeModuleIds(modules == null ? [1, 2, 3, 4, 5] : modules.ToImmutableArray())));
+    public LocalResourceCapture CaptureResources(Provider p, ushort index, ulong generation)
+        => ProviderCodec.DecodeResources(_plugin.GetIpcSubscriber<ushort, ulong, byte[]>($"{p.Manifest.IpcPrefix}.CaptureResources.V1").InvokeFunc(index, generation));
+    public LocalActorResult Spawn(Provider p, ulong request)
+        => ActorOperationCodec.Decode(_plugin.GetIpcSubscriber<ulong, byte[]>($"{p.Manifest.IpcPrefix}.SpawnActor.V1").InvokeFunc(request));
+    public byte[] Despawn(Provider p, ushort index, ulong generation, string operation, ulong request)
+        => _plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.DespawnActor.V1").InvokeFunc(index, generation, operation, request);
+    public nint ActorAddress(ushort index, ulong generation) => ActorGeneration(index) == generation ? _objects[index]?.Address ?? nint.Zero : nint.Zero;
+    private void Update(IFramework framework)
+    {
+        foreach (var index in _actors.Keys.ToArray()) ActorGeneration(index);
+        foreach (var provider in _providers.Values.Where(p => !IpcPluginProbe.Find(_plugin, p.Name).IsLoaded).ToArray()) Unregister(provider.Token);
+    }
+    public async ValueTask DisposeAsync()
+    {
+        await _framework.RunOnFrameworkThread(DisposeCore).ConfigureAwait(false);
+    }
+    private void DisposeCore()
+    {
+        if (_disposed) return; _disposed = true;
+        _disposedEvent.SendMessage(); _framework.Update -= Update;
+        foreach (var token in _providers.Keys.ToArray()) Unregister(token);
+        foreach (var action in _unregister) action(); _unregister.Clear(); _actors.Clear();
+    }
+}

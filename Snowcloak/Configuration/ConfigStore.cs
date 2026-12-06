@@ -152,37 +152,46 @@ public sealed class ConfigStore : IHostedService, IDisposable
 
     private void Flush()
     {
-        Dictionary<IConfigDocument, string> payloads;
         lock (_lock)
         {
-            if (_dirty.Count == 0)
-                return;
-
-            payloads = _dirty.ToDictionary(d => d, d => d.SerializeCurrent());
-            _dirty.Clear();
+            foreach (var document in _dirty.ToArray())
+            {
+                try
+                {
+                    Flush(document);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Error during config save of {file}", document.FileName);
+                }
+            }
         }
+    }
 
-        foreach (var (document, json) in payloads)
+    public void Flush(IConfigDocument document)
+    {
+        lock (_lock)
         {
-            try
-            {
-                WriteAtomic(document, json);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Error during config save of {file}", document.FileName);
-                lock (_lock) _dirty.Add(document);
-            }
+            _dirty.Add(document);
+            WriteAtomic(document, document.SerializeCurrent());
+            _dirty.Remove(document);
         }
     }
 
     private void WriteAtomic(IConfigDocument document, string json)
     {
         var path = Path.Combine(ConfigurationDirectory, document.FileName);
+        if (File.Exists(path) && string.Equals(File.ReadAllText(path), json, StringComparison.Ordinal))
+            return;
         Backup(document, path);
 
         var temp = path + ".tmp";
-        File.WriteAllText(temp, json);
+        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false), leaveOpen: true))
+                writer.Write(json);
+            stream.Flush(true);
+        }
         File.Move(temp, path, overwrite: true);
     }
 

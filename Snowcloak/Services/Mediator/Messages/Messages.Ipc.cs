@@ -11,6 +11,10 @@ public record PenumbraDisposedMessage : MessageBase;
 
 public record PenumbraRedrawMessage(IntPtr Address, int ObjTblIdx, bool WasRequested) : SameThreadMessage;
 
+public record CommonSyncProviderSelectionChangedMessage : MessageBase;
+public record CommonSyncChangedMessage(IntPtr Address) : MessageBase;
+public record NativeResourceSourcesMessage(Snowcloak.API.Data.Enum.ObjectKind Kind, string[] Paths) : MessageBase;
+public record NativeResourceFilesChangedMessage(Snowcloak.API.Data.Enum.ObjectKind Kind) : MessageBase;
 public record GlamourerChangedMessage(IntPtr Address) : MessageBase;
 public record HeelsOffsetMessage : MessageBase;
 

@@ -40,6 +40,8 @@ internal sealed class CharaDataHubDataApplicationTab
     private bool _favoritePoseOnly;
     private bool _favoriteWorldOnly;
     private string _sharedOwnerFilter = string.Empty;
+    private bool _openSharedOwnerOnce;
+    private long _sharedRevision = -1;
     private string _sharedDescriptionFilter = string.Empty;
     private bool _sharedDownloadableOnly;
     private string _importCode = string.Empty;
@@ -68,11 +70,15 @@ internal sealed class CharaDataHubDataApplicationTab
     {
         _sharedOwnerFilter = ownerFilter;
         _ctx.OpenDataApplicationShared = true;
+        _applyDataTab = "Shared With You";
+        _openSharedOwnerOnce = true;
         UpdateSharedFilter();
     }
 
     public void ResetTransientState()
     {
+        _ctx.OpenDataApplicationShared = false;
+        _openSharedOwnerOnce = false;
         _sharedOwnerFilter = string.Empty;
         _sharedDescriptionFilter = string.Empty;
         _sharedDownloadableOnly = false;
@@ -103,11 +109,6 @@ internal sealed class CharaDataHubDataApplicationTab
         ImGuiHelpers.ScaledDummy(5);
         DrawTargetStatus();
         ImGuiHelpers.ScaledDummy(10);
-
-        if (_ctx.OpenDataApplicationShared)
-        {
-            _applyDataTab = "Shared With You";
-        }
 
         _applyDataTab = ModernTabBar.Draw("ApplyDataTabs", ApplyDataTabs, _applyDataTab);
         ImGuiHelpers.ScaledDummy(3);
@@ -455,7 +456,7 @@ internal sealed class CharaDataHubDataApplicationTab
         ImGuiHelpers.ScaledDummy(5);
         DrawUpdateSharedDataButton();
         DrawSharedFilters();
-        if (_filteredShared.Count == 0 && _charaDataManager.SharedWithYouData.Count > 0 && !_charaDataManager.SharedDataDownloading)
+        if (_sharedRevision != _charaDataManager.SharedDataRevision && !_charaDataManager.SharedDataDownloading)
         {
             UpdateSharedFilter();
         }
@@ -464,9 +465,22 @@ internal sealed class CharaDataHubDataApplicationTab
 
         using var child = ImRaii.Child("sharedWithYouChild", new(0, 0), false, ImGuiWindowFlags.AlwaysAutoResize);
         ImGuiHelpers.ScaledDummy(5);
+        var openOwner = _openSharedOwnerOnce;
+        _openSharedOwnerOnce = false;
+        if (_filteredShared.Count == 0 && !_charaDataManager.SharedDataDownloading)
+        {
+            CharaDataHubCard.Info("No matching shared character data.");
+            if (CountSharedFilters() != 0 && ElezenImgui.ShowIconButton(FontAwesomeIcon.Eraser, "Clear Filters"))
+            {
+                _sharedOwnerFilter = string.Empty;
+                _sharedDescriptionFilter = string.Empty;
+                _sharedDownloadableOnly = false;
+                UpdateSharedFilter();
+            }
+        }
         foreach (var entry in _filteredShared)
         {
-            var open = entry.Key.Contains(_sharedOwnerFilter, StringComparison.OrdinalIgnoreCase) && _ctx.OpenDataApplicationShared;
+            var open = openOwner;
             if (open)
             {
                 ImGui.SetNextItemOpen(true);
@@ -481,27 +495,24 @@ internal sealed class CharaDataHubDataApplicationTab
                 ImGuiHelpers.ScaledDummy(5);
             });
 
-            if (open)
-            {
-                _ctx.OpenDataApplicationShared = false;
-            }
         }
     }
 
     private void DrawUpdateSharedDataButton()
     {
-        using (ImRaii.Disabled(_charaDataManager.OwnDataDownloading || _charaDataManager.SharedDataOnCooldown))
+        using (ImRaii.Disabled(_charaDataManager.SharedDataDownloading || _charaDataManager.SharedDataOnCooldown))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowCircleDown, "Update Data Shared With You"))
             {
-                _ = _charaDataManager.GetAllSharedData(_disposalToken).ContinueWith(_ => UpdateSharedFilter(),
-                    CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                _ = _charaDataManager.GetAllSharedData(_disposalToken);
             }
         }
         if (_charaDataManager.SharedDataOnCooldown)
         {
             ElezenImgui.AttachTooltip("You can only refresh all character data from server every minute. Please wait.");
         }
+        if (_charaDataManager.SharedDataDownloadFailed)
+            CharaDataHubCard.Error("Could not refresh shared character data. Retry to download it again.");
     }
 
     private void DrawSharedFilters()
@@ -533,15 +544,17 @@ internal sealed class CharaDataHubDataApplicationTab
             return;
         }
 
+        _sharedRevision = _charaDataManager.SharedDataRevision;
         _filteredShared = _charaDataManager.SharedWithYouData
             .SelectMany(static entry => entry.Value)
             .Where(PassesSharedFilter)
             .GroupBy(static entry => entry.Uploader)
-            .ToDictionary(FormatSharedOwner, static group => group.ToList(), StringComparer.OrdinalIgnoreCase)
+            .Select(group => (Owner: group.Key, Display: FormatSharedOwner(group), Data: group.ToList()))
             .Where(entry => string.IsNullOrEmpty(_sharedOwnerFilter)
-                || entry.Key.Contains(_sharedOwnerFilter, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(static entry => entry.Key, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(StringComparer.OrdinalIgnoreCase);
+                || entry.Owner.UID.Contains(_sharedOwnerFilter, StringComparison.OrdinalIgnoreCase)
+                || entry.Display.Contains(_sharedOwnerFilter, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(static entry => entry.Display, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static entry => entry.Display, static entry => entry.Data, StringComparer.OrdinalIgnoreCase);
     }
 
     private bool PassesSharedFilter(CharaDataMetaInfoExtendedDto metaInfo)
@@ -579,12 +592,14 @@ internal sealed class CharaDataHubDataApplicationTab
         }
         ElezenImgui.AttachTooltip("Load MCDF Metadata into memory");
 
-        if (_charaDataManager.LoadedMcdfHeader?.IsFaulted == true || _charaDataManager.McdfApplication.Faulted)
+        if (_charaDataManager.LoadedMcdfHeader?.IsFaulted == true)
         {
             DrawMcdfFailure();
             return;
         }
-        if (_charaDataManager.LoadedMcdfHeader?.IsCompleted == true)
+        if (_charaDataManager.McdfApplication.Faulted)
+            CharaDataHubCard.Error("Could not apply MCDF. " + _charaDataManager.McdfApplication.Error);
+        if (_charaDataManager.LoadedMcdfHeader?.IsCompletedSuccessfully == true)
         {
             DrawLoadedMcdf();
         }
@@ -611,7 +626,7 @@ internal sealed class CharaDataHubDataApplicationTab
         DrawSummaryRow("Description", result.LoadedFile.CharaFileData.Description);
         ImGuiHelpers.ScaledDummy(5);
 
-        using (ImRaii.Disabled(!_ctx.HasValidGposeTarget))
+        using (ImRaii.Disabled(!_ctx.HasValidGposeTarget || _charaDataManager.McdfApplication.IsRunning))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowRight, "Apply"))
             {
@@ -619,7 +634,7 @@ internal sealed class CharaDataHubDataApplicationTab
             }
             ElezenImgui.AttachTooltip($"Apply to {_ctx.GposeTarget}");
             ImGui.SameLine();
-            using (ImRaii.Disabled(!_charaDataManager.BrioAvailable))
+            using (ImRaii.Disabled(!_charaDataManager.GposeActorsAvailable))
             {
                 if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "Spawn Actor and Apply"))
                 {

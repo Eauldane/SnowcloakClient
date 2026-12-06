@@ -5,7 +5,7 @@ using System.Threading;
 
 namespace Snowcloak.Services;
 
-public sealed partial class UsageStatisticsService
+public sealed partial class UsageStatisticsService : IDisposable
 {
     private const string DownloadedBytesMetric = "downloaded_bytes";
     private const string UploadedBytesMetric = "uploaded_bytes";
@@ -15,6 +15,11 @@ public sealed partial class UsageStatisticsService
 
     private readonly SqliteDatabase _db;
     private readonly ILogger<UsageStatisticsService> _logger;
+    private readonly Lock _metricsLock = new();
+    private readonly Dictionary<string, long> _pendingMetrics = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _lifetimeMetrics;
+    private readonly Timer _flushTimer;
+    private bool _lifetimeLoaded;
     private long _sessionDownloadedBytes;
     private long _sessionUploadedBytes;
     private long _sessionAppliedDataBytes;
@@ -25,6 +30,10 @@ public sealed partial class UsageStatisticsService
     {
         _db = db;
         _logger = logger;
+        var lifetime = LoadLifetimeTotals();
+        _lifetimeLoaded = lifetime != null;
+        _lifetimeMetrics = lifetime ?? new(StringComparer.Ordinal);
+        _flushTimer = new Timer(_ => FlushPending(false), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
     }
 
     public void RecordDownloadedBytes(long bytes)
@@ -65,7 +74,11 @@ public sealed partial class UsageStatisticsService
 
     public UsageStatisticsSnapshot GetSnapshot()
     {
-        var lifetime = LoadLifetimeTotals();
+        UsageStatisticsTotals lifetime;
+        lock (_metricsLock)
+        {
+            lifetime = GetTotals(_lifetimeMetrics);
+        }
         var session = new UsageStatisticsTotals(
             Interlocked.Read(ref _sessionDownloadedBytes),
             Interlocked.Read(ref _sessionUploadedBytes),
@@ -76,7 +89,7 @@ public sealed partial class UsageStatisticsService
         return new UsageStatisticsSnapshot(lifetime, session);
     }
 
-    private UsageStatisticsTotals LoadLifetimeTotals()
+    private Dictionary<string, long>? LoadLifetimeTotals()
     {
         Dictionary<string, long> metrics = new(StringComparer.Ordinal);
 
@@ -95,8 +108,14 @@ public sealed partial class UsageStatisticsService
         catch (Exception ex)
         {
             LogFailedLoad(_logger, ex);
+            return null;
         }
 
+        return metrics;
+    }
+
+    private static UsageStatisticsTotals GetTotals(Dictionary<string, long> metrics)
+    {
         return new UsageStatisticsTotals(
             GetMetric(metrics, DownloadedBytesMetric),
             GetMetric(metrics, UploadedBytesMetric),
@@ -114,48 +133,78 @@ public sealed partial class UsageStatisticsService
 
     private void AddMetrics(params (string Metric, long Value)[] metrics)
     {
-        var positiveMetrics = metrics.Where(metric => metric.Value > 0).ToArray();
-        if (positiveMetrics.Length == 0) return;
-
-        try
+        lock (_metricsLock)
         {
-            using var writeScope = _db.TryEnterWrite(TimeSpan.Zero);
-            if (writeScope == null)
+            foreach (var (metric, value) in metrics)
             {
-                return;
+                if (value <= 0) continue;
+                _pendingMetrics[metric] = GetMetric(_pendingMetrics, metric) + value;
+                _lifetimeMetrics[metric] = GetMetric(_lifetimeMetrics, metric) + value;
             }
+        }
+    }
 
-            using var connection = _db.Open();
-            using var transaction = connection.BeginTransaction();
+    public void Dispose()
+    {
+        _flushTimer.Dispose();
+        FlushPending(true);
+    }
 
-            using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = @"INSERT INTO usage_statistics (metric, value)
+    private void FlushPending(bool waitForWriter)
+    {
+        lock (_metricsLock)
+        {
+            if (!_lifetimeLoaded)
+            {
+                var lifetime = LoadLifetimeTotals();
+                if (lifetime == null) return;
+                foreach (var (metric, value) in lifetime)
+                    _lifetimeMetrics[metric] = GetMetric(_lifetimeMetrics, metric) + value;
+                _lifetimeLoaded = true;
+            }
+            if (_pendingMetrics.Count == 0) return;
+
+            try
+            {
+                using var writeScope = waitForWriter ? _db.EnterWrite() : _db.TryEnterWrite(TimeSpan.Zero);
+                if (writeScope == null)
+                {
+                    return;
+                }
+
+                using var connection = _db.Open();
+                using var transaction = connection.BeginTransaction();
+
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = @"INSERT INTO usage_statistics (metric, value)
 VALUES ($metric, $value)
 ON CONFLICT(metric) DO UPDATE SET value = usage_statistics.value + excluded.value;";
 
-            var metricParameter = command.CreateParameter();
-            metricParameter.ParameterName = "$metric";
-            metricParameter.SqliteType = SqliteType.Text;
-            command.Parameters.Add(metricParameter);
+                var metricParameter = command.CreateParameter();
+                metricParameter.ParameterName = "$metric";
+                metricParameter.SqliteType = SqliteType.Text;
+                command.Parameters.Add(metricParameter);
 
-            var valueParameter = command.CreateParameter();
-            valueParameter.ParameterName = "$value";
-            valueParameter.SqliteType = SqliteType.Integer;
-            command.Parameters.Add(valueParameter);
+                var valueParameter = command.CreateParameter();
+                valueParameter.ParameterName = "$value";
+                valueParameter.SqliteType = SqliteType.Integer;
+                command.Parameters.Add(valueParameter);
 
-            foreach (var metric in positiveMetrics)
-            {
-                metricParameter.Value = metric.Metric;
-                valueParameter.Value = metric.Value;
-                command.ExecuteNonQuery();
+                foreach (var metric in _pendingMetrics)
+                {
+                    metricParameter.Value = metric.Key;
+                    valueParameter.Value = metric.Value;
+                    command.ExecuteNonQuery();
+                }
+
+                transaction.Commit();
+                _pendingMetrics.Clear();
             }
-
-            transaction.Commit();
-        }
-        catch (Exception ex)
-        {
-            LogFailedPersist(_logger, ex);
+            catch (Exception ex)
+            {
+                LogFailedPersist(_logger, ex);
+            }
         }
     }
 

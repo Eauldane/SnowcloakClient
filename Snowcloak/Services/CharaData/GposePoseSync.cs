@@ -16,46 +16,44 @@ internal sealed class GposePoseSync : IDisposable
 {
     private readonly ILogger _logger;
     private readonly GposeLobbySession _session;
-    private readonly IpcCallerBrio _brio;
+    private readonly CommonSyncDomains _domains;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly ApiController _apiController;
     private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly CancellationTokenSource _loopCts = new();
-    private volatile bool _forceResend;
+    private int _forceResendVersion;
     private int _disposed;
 
-    public GposePoseSync(ILogger logger, GposeLobbySession session, IpcCallerBrio brio,
+    public GposePoseSync(ILogger logger, GposeLobbySession session, CommonSyncDomains domains,
         DalamudUtilService dalamudUtil, ApiController apiController)
     {
         _logger = logger;
         _session = session;
-        _brio = brio;
+        _domains = domains;
         _dalamudUtil = dalamudUtil;
         _apiController = apiController;
         _backgroundTasks = new BackgroundTaskTracker(logger);
         _ = _backgroundTasks.Run(() => CaptureLoop(_loopCts.Token), nameof(GposePoseSync));
     }
 
-    public void ForceResend() => _forceResend = true;
+    public void ForceResend() => Interlocked.Increment(ref _forceResendVersion);
 
     public void OnReceivePose(UserData userData, PoseData poseData)
     {
-        if (_session.TryGetUser(userData.UID, out var member))
+        if (_session.TryGetUser(userData, out var member))
             member.FullPoseData = poseData;
     }
 
-    public async Task ApplyPose(GposeLobbyUserData member)
+    public Task<bool> ApplyPose(nint address, PoseData poseData, CancellationToken token)
     {
-        if (member.ApplicablePoseData == null || member.Address == nint.Zero)
-            return;
-
-        await _brio.SetPoseAsync(member.Address, PoseDataCodec.ToBrioJson(member.ApplicablePoseData.Value)).ConfigureAwait(false);
+        return _domains.SetGposeTogetherPoseAsync(address, PoseDataCodec.ToBrioJson(poseData), token);
     }
 
     private async Task CaptureLoop(CancellationToken ct)
     {
         var sinceChange = Stopwatch.StartNew();
         PoseData? lastSentPose = null;
+        var sentForceVersion = 0;
 
         while (!ct.IsCancellationRequested)
         {
@@ -64,6 +62,7 @@ internal sealed class GposePoseSync : IDisposable
 
             if (!_dalamudUtil.IsInGpose) continue;
             if (!_session.IsInLobby || !_session.HasMembers) continue;
+            if (!_domains.GposeTogetherAvailable) continue;
 
             try
             {
@@ -74,23 +73,23 @@ internal sealed class GposePoseSync : IDisposable
                     .GetGposeCharacterFromObjectTableByNameAsync(chara.Name.TextValue, true).ConfigureAwait(false);
                 if (gposeChara == null || gposeChara.Address == nint.Zero) continue;
 
-                var poseJson = await _brio.GetPoseAsync(gposeChara.Address).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(poseJson)) continue;
-
-                var poseData = PoseDataCodec.FromBrioJson(poseJson);
-                if (poseData.Bones.Count == 0 && poseData.MainHand.Count == 0 && poseData.OffHand.Count == 0)
-                    continue;
+                var document = await _domains.CaptureGposeTogetherPose(gposeChara.Address).ConfigureAwait(false);
+                if (document == null) continue;
+                var poseData = new PoseData { CommonSyncDocument = document };
 
                 var changed = lastSentPose == null || !PoseEquals(poseData, lastSentPose.Value);
                 if (changed)
                     sinceChange.Restart();
 
-                if (!changed && !_forceResend)
+                var forceVersion = Volatile.Read(ref _forceResendVersion);
+                if (!changed && forceVersion == sentForceVersion)
                     continue;
 
-                _forceResend = false;
-                await _apiController.GposeLobbyPushPoseData(poseData).ConfigureAwait(false);
-                lastSentPose = poseData;
+                if (await _apiController.GposeLobbyPushPoseData(poseData).ConfigureAwait(false))
+                {
+                    lastSentPose = poseData;
+                    sentForceVersion = forceVersion;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -105,7 +104,7 @@ internal sealed class GposePoseSync : IDisposable
 
     private static bool PoseEquals(PoseData a, PoseData b)
     {
-        return BonesEqual(a.Bones, b.Bones) && BonesEqual(a.MainHand, b.MainHand) && BonesEqual(a.OffHand, b.OffHand);
+        return (a.CommonSyncDocument ?? []).AsSpan().SequenceEqual(b.CommonSyncDocument ?? []);
     }
 
     private static bool BonesEqual(Dictionary<string, BoneData>? x, Dictionary<string, BoneData>? y)

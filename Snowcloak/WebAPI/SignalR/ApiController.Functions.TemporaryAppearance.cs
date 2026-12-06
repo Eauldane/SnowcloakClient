@@ -7,8 +7,22 @@ namespace Snowcloak.WebAPI;
 
 public partial class ApiController
 {
+    private object? _renewedDescriptorConnection;
+    private TemporaryAppearanceDescriptor? _renewedDescriptor;
+
+    public async Task<TemporaryAppearanceDescriptor> TemporaryAppearanceRenew()
+    {
+        var connection = _connectionContext.Dto;
+        var descriptor = await _snowHub!.InvokeAsync<TemporaryAppearanceDescriptor>(nameof(TemporaryAppearanceRenew), _connectionLifecycle.ConnectionToken).ConfigureAwait(false);
+        if (!ReferenceEquals(connection, _connectionContext.Dto)) throw new OperationCanceledException("The connection changed during renewal.");
+        _renewedDescriptor = descriptor;
+        _renewedDescriptorConnection = connection;
+        return descriptor;
+    }
+
     public TemporaryAppearanceDescriptor? TemporaryAppearanceDescriptor
-        => _connectionContext.Dto?.TemporaryAppearance;
+        => ReferenceEquals(_renewedDescriptorConnection, _connectionContext.Dto) && _renewedDescriptor != null
+            ? _renewedDescriptor : _connectionContext.Dto?.TemporaryAppearance;
 
     public bool SupportsTemporaryAppearance => IsConnected
         && TemporaryAppearanceDescriptor is not null;

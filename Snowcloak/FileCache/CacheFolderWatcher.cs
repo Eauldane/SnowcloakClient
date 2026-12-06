@@ -17,13 +17,14 @@ public sealed class CacheFolderWatcher : IDisposable
     private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly ILogger _logger;
     private readonly string _operationName;
+    private readonly bool _filterSupportedTypes;
     private readonly SingleFlightCts _drainFlight = new();
 
     public string Path { get; }
 
     internal CacheFolderWatcher(string path, bool includeSubdirectories, bool watchModifications, TimeSpan debounce,
         CacheScanPauseGate pauseGate, Action<Dictionary<string, WatcherChange>> onChanges,
-        BackgroundTaskTracker backgroundTasks, ILogger logger, string operationName)
+        BackgroundTaskTracker backgroundTasks, ILogger logger, string operationName, int bufferSize = InternalBufferSize, bool filterSupportedTypes = true)
     {
         Path = path;
         _debounce = debounce;
@@ -32,17 +33,18 @@ public sealed class CacheFolderWatcher : IDisposable
         _backgroundTasks = backgroundTasks;
         _logger = logger;
         _operationName = operationName;
+        _filterSupportedTypes = filterSupportedTypes;
 
         _watcher = new FileSystemWatcher
         {
             Path = path,
-            InternalBufferSize = InternalBufferSize,
+            InternalBufferSize = bufferSize,
             NotifyFilter = NotifyFilters.CreationTime
                 | NotifyFilters.LastWrite
                 | NotifyFilters.FileName
                 | NotifyFilters.DirectoryName
                 | NotifyFilters.Size,
-            Filter = "*.*",
+            Filter = filterSupportedTypes ? "*.*" : "*",
             IncludeSubdirectories = includeSubdirectories,
         };
 
@@ -78,7 +80,7 @@ public sealed class CacheFolderWatcher : IDisposable
     private void OnFileSystemEvent(object sender, FileSystemEventArgs e)
     {
         if (Directory.Exists(e.FullPath)) return;
-        if (!SupportedFileTypes.IsAllowedPath(e.FullPath)) return;
+        if (_filterSupportedTypes && !SupportedFileTypes.IsAllowedPath(e.FullPath)) return;
         if (e.ChangeType is not (WatcherChangeTypes.Changed or WatcherChangeTypes.Deleted or WatcherChangeTypes.Created))
             return;
 
@@ -101,7 +103,7 @@ public sealed class CacheFolderWatcher : IDisposable
             {
                 foreach (var file in directoryFiles)
                 {
-                    if (!SupportedFileTypes.IsAllowedPath(file)) continue;
+                    if (_filterSupportedTypes && !SupportedFileTypes.IsAllowedPath(file)) continue;
                     var oldPath = file.Replace(e.FullPath, e.OldFullPath, StringComparison.OrdinalIgnoreCase);
 
                     _changes.Remove(oldPath);
@@ -112,12 +114,19 @@ public sealed class CacheFolderWatcher : IDisposable
         }
         else
         {
-            if (!SupportedFileTypes.IsAllowedPath(e.FullPath)) return;
+            var oldSupported = !_filterSupportedTypes || SupportedFileTypes.IsAllowedPath(e.OldFullPath);
+            var newSupported = !_filterSupportedTypes || SupportedFileTypes.IsAllowedPath(e.FullPath);
+            if (!oldSupported && !newSupported) return;
 
             lock (_changes)
             {
                 _changes.Remove(e.OldFullPath);
-                _changes[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath);
+                if (oldSupported && newSupported)
+                    _changes[e.FullPath] = new(WatcherChangeTypes.Renamed, e.OldFullPath);
+                else if (oldSupported)
+                    _changes[e.OldFullPath] = new(WatcherChangeTypes.Deleted, e.OldFullPath);
+                else
+                    _changes[e.FullPath] = new(WatcherChangeTypes.Created, null);
             }
 
             _logger.LogTrace("FSW Renamed: {path} -> {new}", e.OldFullPath, e.FullPath);

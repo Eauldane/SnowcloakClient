@@ -98,11 +98,6 @@ public sealed partial class ProfileViewComponent
             }
         }
         if (host.Connected && now >= _webViewNextState) { _webViewNextState = now.AddMilliseconds(250); SendWebViewState(request); }
-        if (host.Ready && _readerSearchTarget is { } hit)
-        {
-            host.Send(new { type = "navigate", pageId = hit.PageId, blockId = hit.BlockId });
-            _readerSearchTarget = null;
-        }
         return true;
     }
 

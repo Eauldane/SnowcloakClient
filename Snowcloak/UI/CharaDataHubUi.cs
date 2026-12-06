@@ -1,4 +1,4 @@
-﻿using System.Numerics;
+using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
@@ -70,7 +70,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase, ISt
         Mediator.Subscribe<OpenCharaDataHubWithFilterMessage>(this, (msg) =>
         {
             IsOpen = true;
-            _dataApplicationTab.OpenSharedWithOwner(msg.UserData.AliasOrUID);
+            _dataApplicationTab.OpenSharedWithOwner(msg.UserData.UID);
         });
     }
 
@@ -196,10 +196,10 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase, ISt
         QueueGposeStateRefresh();
         nint gposeTargetAddress = _ctx.GposeTargetAddress;
 
-        if (!_charaDataManager.BrioAvailable)
+        if (!_charaDataManager.GposeAvailable && !_gposeTogetherTab.PoseSyncAvailable)
         {
             ImGuiHelpers.ScaledDummy(3);
-            CharaDataHubCard.Warning("Brio is not installed. Posing and spawning characters will be unavailable until you install and enable it.");
+            CharaDataHubCard.Warning("Gpose provider unavailable.");
             SnowcloakUi.DistanceSeparator();
         }
 
@@ -237,6 +237,7 @@ internal sealed partial class CharaDataHubUi : WindowMediatorSubscriberBase, ISt
         {
             _topLevelTab = "Data Application";
             _applicationTab = "Apply Data";
+            _ctx.OpenDataApplicationShared = false;
         }
         if (_ctx.OpenMcdOnlineOnNextRun)
         {

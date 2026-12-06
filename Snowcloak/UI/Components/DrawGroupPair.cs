@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
@@ -54,6 +54,39 @@ public class DrawGroupPair : DrawPairBase
         return _group.GroupUserPermissions.IsPaused() || _fullInfoDto.OwnGroupUserPermissions.IsPaused();
     }
 
+    private void DrawPauseAction(float originalY, string entryUID)
+    {
+        var direct = PairEntry.UserPair;
+        var paused = direct?.OwnPermissions.IsPaused() ?? _fullInfoDto.OwnGroupUserPermissions.IsPaused();
+        var shellPaused = direct == null && _group.GroupUserPermissions.IsPaused();
+        var icon = shellPaused ? FontAwesomeIcon.Lock : paused ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
+        ImGui.SetCursorPosY(originalY);
+        using (ImRaii.Disabled(shellPaused))
+        {
+            if (DrawRowActionButton(icon, "pause"))
+            {
+                if (direct != null)
+                {
+                    var permissions = direct.OwnPermissions;
+                    permissions.SetPaused(!paused);
+                    _ = ApiController.UserSetPairPermissions(new(PairEntry.UserData, permissions, UserPermissions.Paused));
+                }
+                else
+                {
+                    var permissions = _fullInfoDto.OwnGroupUserPermissions;
+                    permissions.SetPaused(!paused);
+                    _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(_group.Group, PairEntry.UserData, permissions, GroupUserPermissions.Paused));
+                }
+            }
+        }
+        var tooltip = shellPaused ? "Syncshell paused."
+            : direct != null
+                ? string.Format(CultureInfo.CurrentCulture, paused ? "Resume direct pairing with {0}" : "Pause direct pairing with {0}", entryUID)
+                : string.Format(CultureInfo.CurrentCulture, paused ? "Resume this member in {0}" : "Pause this member in {0}", _group.Group.AliasOrGID);
+        ElezenImgui.AttachTooltip(tooltip);
+        ImGui.SameLine();
+    }
+
     private bool IsPausedByOther()
     {
         if (PairEntry.UserPair != null)
@@ -72,7 +105,7 @@ public class DrawGroupPair : DrawPairBase
         var entryIsPinned = _fullInfoDto.GroupPairStatusInfo.IsPinned();
         var pausedByYou = IsPausedByYou();
         var pausedByOther = IsPausedByOther();
-        var showAsOffline = pausedByOther && !pausedByYou;
+        var showAsOffline = pausedByOther && !pausedByYou && PairEntry.IsPaused;
         var isOnlineForDisplay = PairEntry.IsOnline && !showAsOffline;
         var isVisibleForDisplay = PairEntry.IsVisible && !showAsOffline;
         var presenceIcon = isVisibleForDisplay ? FontAwesomeIcon.Eye : (isOnlineForDisplay ? FontAwesomeIcon.Link : FontAwesomeIcon.Unlink);
@@ -83,7 +116,11 @@ public class DrawGroupPair : DrawPairBase
         {
             presenceIcon = FontAwesomeIcon.PauseCircle;
             presenceColor = ImGuiColors.DalamudYellow;
-            presenceText = string.Format(CultureInfo.CurrentCulture, "Pairing status with {0} is paused", entryUID);
+            presenceText = PairEntry.UserPair != null
+                ? string.Format(CultureInfo.CurrentCulture, "Direct pairing with {0} is paused", entryUID)
+                : _group.GroupUserPermissions.IsPaused()
+                    ? string.Format(CultureInfo.CurrentCulture, "Syncshell {0} is paused", _group.Group.AliasOrGID)
+                    : string.Format(CultureInfo.CurrentCulture, "Member is paused in {0}", _group.Group.AliasOrGID);
         }
 
         if (!pausedByYou && isOnlineForDisplay && !isVisibleForDisplay)
@@ -161,7 +198,6 @@ public class DrawGroupPair : DrawPairBase
     {
         var pausedByYou = IsPausedByYou();
         var pausedByOther = IsPausedByOther();
-        var pauseIcon = pausedByYou ? FontAwesomeIcon.Play : FontAwesomeIcon.Pause;
         var spacingX = ImGui.GetStyle().ItemSpacing.X;
         var actionSpacing = spacingX + (6f * ImGuiHelpers.GlobalScale);
         var entryUID = _fullInfoDto.UserAliasOrUID;
@@ -220,7 +256,7 @@ public class DrawGroupPair : DrawPairBase
             ImGui.SameLine();
         }
 
-        if (individualAnimDisabled || individualSoundsDisabled)
+        if (individualAnimDisabled || individualSoundsDisabled || individualVFXDisabled)
         {
             ImGui.SetCursorPosY(inlineIconPosY);
             ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudYellow);
@@ -322,36 +358,8 @@ public class DrawGroupPair : DrawPairBase
             ElezenImgui.AttachTooltip(string.Format(CultureInfo.CurrentCulture, "Pair with {0} individually", entryUID));
             ImGui.SameLine();
         }
-        if (showPause)
-        {
-            ImGui.SetCursorPosY(originalY);
+        if (showPause) DrawPauseAction(originalY, entryUID);
 
-            if (DrawRowActionButton(pauseIcon, "pause"))
-            {
-                if (PairEntry.UserPair != null)
-                {
-                    var perm = PairEntry.UserPair.OwnPermissions;
-                    perm.SetPaused(!perm.IsPaused());
-                    _ = ApiController.UserSetPairPermissions(new(PairEntry.UserData, perm));
-                }
-                else
-                {
-                    var groupPerm = _fullInfoDto.OwnGroupUserPermissions;
-                    groupPerm.SetPaused(!pausedByYou);
-                    _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(
-                        _group.Group,
-                        PairEntry.UserData,
-                        groupPerm
-                    ));
-                }
-            }
-
-            ElezenImgui.AttachTooltip(!pausedByYou
-                ? string.Format(CultureInfo.CurrentCulture, "Pause pairing with {0}", entryUID)
-                : string.Format(CultureInfo.CurrentCulture, "Resume pairing with {0}", entryUID));
-            ImGui.SameLine();
-
-        }
         if (showBars)
         {
             ImGui.SetCursorPosY(originalY);
@@ -378,7 +386,8 @@ public class DrawGroupPair : DrawPairBase
                     _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(
                         _group.Group,
                         PairEntry.UserData,
-                        permissions
+                        permissions,
+                        GroupUserPermissions.DisableSounds
                     ));
                 }
                 ElezenImgui.AttachTooltip("Whether or not sound synchronisation is allowed for this Syncshell member." +
@@ -394,7 +403,8 @@ public class DrawGroupPair : DrawPairBase
                     _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(
                         _group.Group,
                         PairEntry.UserData,
-                        permissions
+                        permissions,
+                        GroupUserPermissions.DisableAnimations
                     ));
                 }
                 ElezenImgui.AttachTooltip("Whether or not animation sync is allowed for this Syncshell member." +
@@ -410,7 +420,8 @@ public class DrawGroupPair : DrawPairBase
                     _ = ApiController.GroupChangeIndividualPermissionState(new GroupPairUserPermissionDto(
                         _group.Group,
                         PairEntry.UserData,
-                        permissions
+                        permissions,
+                        GroupUserPermissions.DisableVFX
                     ));
                 }
                 ElezenImgui.AttachTooltip("Whether or not VFX sync is allowed for this Syncshell member." +

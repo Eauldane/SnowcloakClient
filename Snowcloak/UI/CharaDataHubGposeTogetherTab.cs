@@ -24,6 +24,7 @@ internal sealed class CharaDataHubGposeTogetherTab
     private readonly NotesStore _notesStore;
     private readonly ApiController _apiController;
     private string _joinLobbyId = string.Empty;
+    internal bool PoseSyncAvailable => _session.PoseSyncAvailable;
 
     public CharaDataHubGposeTogetherTab(CharaDataHubContext ctx, CharaDataConfigService configService,
         CharaDataManager charaDataManager, GposeLobbySession session,
@@ -41,10 +42,16 @@ internal sealed class CharaDataHubGposeTogetherTab
 
     public void Draw()
     {
-        if (!_charaDataManager.BrioAvailable)
+        if (!_session.PoseSyncAvailable)
         {
             ImGuiHelpers.ScaledDummy(5);
-            CharaDataHubCard.Error("Brio is required for GPose Together. Install and enable Brio to use this feature.");
+            CharaDataHubCard.Error("Enable Brio or an available GPose provider to use GPose Together.");
+            ImGuiHelpers.ScaledDummy(5);
+        }
+        else if (_session.UsesKtisis)
+        {
+            ImGuiHelpers.ScaledDummy(5);
+            CharaDataHubCard.Warning("Enable posing in Ktisis and assign existing actors. Remember: Ktisis support is experimental!.");
             ImGuiHelpers.ScaledDummy(5);
         }
 
@@ -57,19 +64,35 @@ internal sealed class CharaDataHubGposeTogetherTab
 
         ModernSection.Header(FontAwesomeIcon.Users, "GPose Together");
         CharaDataHubWidgets.DrawHelpFoldout(_configService, "GPose together is a way to do multiplayer GPose sessions and collaborations." + (Environment.NewLine + Environment.NewLine)
-            + "GPose together requires Brio to function. Only Brio is also supported for the actual posing interactions. Attempting to pose using other tools will lead to conflicts and exploding characters." + (Environment.NewLine + Environment.NewLine)
+            + "GPose Together supports Brio. With experimental Ktisis interop enabled, Ktisis can sync body and face poses when Brio is disabled or absent." + (Environment.NewLine + Environment.NewLine)
             + "To use GPose together you either create or join a GPose Together Lobby. After you and other people have joined, make sure that everyone is on the same map. "
             + "It is not required for you to be on the same server, DC or instance. Users that are on the same map will be drawn as moving purple wisps in the overworld, so you can easily find each other." + (Environment.NewLine + Environment.NewLine)
             + "Once you are close to each other you can initiate GPose. You must either assign or spawn characters for each of the lobby users. Their own poses and positions to their character will be automatically applied." + Environment.NewLine
-            + "Pose and location data during GPose are updated approximately every few seconds." + (Environment.NewLine + Environment.NewLine)
-            + "If you delete an actor that is assigned to a user, it will be unassigned automatically. You can also unassign it manually with the trash button before deleting.");
+            + "Pose and location data during GPose are updated approximately every few seconds." + (Environment.NewLine + Environment.NewLine));
 
-        using var disabled = ImRaii.Disabled(!_charaDataManager.BrioAvailable || !_apiController.IsConnected);
+        if (!string.IsNullOrEmpty(_session.LobbyError))
+            CharaDataHubCard.Error(_session.LobbyError);
+
+        if (!_apiController.IsConnected && !string.IsNullOrEmpty(_session.CurrentGPoseLobbyId))
+        {
+            using (ImRaii.Disabled(_session.IsLobbyOperationRunning || !ElezenImgui.CtrlPressed()))
+            {
+                if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowLeft, "Leave Lobby"))
+                    _session.LeaveGPoseLobbyLocally();
+            }
+            ElezenImgui.AttachTooltip("Clear this lobby and actor assignments on this client." + ElezenImgui.TooltipSeparator + "Hold CTRL and click to leave.");
+        }
+
+        using var disabled = ImRaii.Disabled(!_apiController.IsConnected || _session.IsLobbyOperationRunning);
 
         SnowcloakUi.DistanceSeparator();
         ModernSection.Header(FontAwesomeIcon.DoorOpen, "Lobby Controls");
+        if (_session.CanRetryLobbyOperation && !string.IsNullOrEmpty(_session.LobbyError)
+            && ElezenImgui.ShowIconButton(FontAwesomeIcon.Redo, "Retry Lobby Request"))
+            _session.RetryLobbyOperation();
         if (string.IsNullOrEmpty(_session.CurrentGPoseLobbyId))
         {
+            using var providerDisabled = ImRaii.Disabled(!_session.PoseSyncAvailable);
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Plus, "Create New GPose Together Lobby"))
             {
                 _session.CreateNewLobby();
@@ -82,7 +105,6 @@ internal sealed class CharaDataHubGposeTogetherTab
                 if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowRight, "Join GPose Together Lobby"))
                 {
                     _session.JoinGPoseLobby(_joinLobbyId);
-                    _joinLobbyId = string.Empty;
                 }
             }
             if (!string.IsNullOrEmpty(_session.LastGPoseLobbyId)
@@ -120,6 +142,7 @@ internal sealed class CharaDataHubGposeTogetherTab
         if (string.IsNullOrEmpty(_session.CurrentGPoseLobbyId))
             return;
 
+        using var lobbyDisabled = ImRaii.Disabled(!_session.IsLobbyReady || !_session.PoseSyncAvailable);
         SnowcloakUi.DistanceSeparator();
         if (ElezenImgui.ShowIconButton(FontAwesomeIcon.ArrowUp, "Send Updated Character Data"))
         {
@@ -185,15 +208,14 @@ internal sealed class CharaDataHubGposeTogetherTab
             }
             ElezenImgui.AttachTooltip("Apply newly received character data to selected actor." + ElezenImgui.TooltipSeparator + "Note: If the button is grayed out, the latest data has already been applied.");
             ImGui.SameLine();
-            using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose || user.CharaData == null || sameMapAndServer.SameEverything))
+            using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose || user.CharaData == null || !_charaDataManager.GposeActorsAvailable))
             {
                 if (ElezenImgui.IconButton(FontAwesomeIcon.Plus))
                 {
                     _ = _session.SpawnAndApplyData(user);
                 }
             }
-            ElezenImgui.AttachTooltip("Spawn new actor, apply character data and assign it to this user." + ElezenImgui.TooltipSeparator + "Note: If the button is grayed out, " +
-                                                                               "the user has not sent any character data or you are on the same map, server and instance. If the latter is the case, join a group with that user and assign the character to them.");
+            ElezenImgui.AttachTooltip("Spawn actor and apply character data. Public instance cannot be determined from location data.");
 
 
             using (ImRaii.Group())
@@ -205,24 +227,27 @@ internal sealed class CharaDataHubGposeTogetherTab
             ElezenImgui.AttachTooltip(user.WorldDataDescriptor + ElezenImgui.TooltipSeparator);
 
             ImGui.SameLine();
-            ElezenImgui.ShowIcon(FontAwesomeIcon.Map, sameMapAndServer.SameMap ? ImGuiColors.ParsedGreen : ImGuiColors.DalamudRed);
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && user.WorldData != null)
-            {
-                PlayerInteractionService.SetMarkerAndOpenMap(new(user.WorldData.Value.PositionX, user.WorldData.Value.PositionY, user.WorldData.Value.PositionZ), user.Map);
-            }
-            ElezenImgui.AttachTooltip(string.Format("{0}" + ElezenImgui.TooltipSeparator + "Note: Click to open the users location on your map." + Environment.NewLine + "Note: For GPose synchronisation to work properly, you must be on the same map.",
-                sameMapAndServer.SameMap ? "You are on the same map." : "You are not on the same map."));
+            ElezenImgui.ShowIcon(FontAwesomeIcon.Map, !sameMapAndServer.IsKnown ? ImGuiColors.DalamudGrey
+                : sameMapAndServer.SameMap ? ImGuiColors.ParsedGreen : ImGuiColors.DalamudRed);
+            var worldLocation = user.WorldLocation;
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Left) && worldLocation is { Map: { } map, Source: { } worldData })
+                PlayerInteractionService.SetMarkerAndOpenMap(new(worldData.PositionX, worldData.PositionY, worldData.PositionZ), map);
+            ElezenImgui.AttachTooltip(!sameMapAndServer.IsKnown ? "Waiting for location"
+                : (sameMapAndServer.SameMap ? "Same map." : "Different map.") + ElezenImgui.TooltipSeparator
+                    + (worldLocation.Map.HasValue ? "Click to open map." : "Map unavailable."));
 
             ImGui.SameLine();
-            ElezenImgui.ShowIcon(FontAwesomeIcon.Globe, sameMapAndServer.SameServer ? ImGuiColors.ParsedGreen : ImGuiColors.DalamudRed);
-            ElezenImgui.AttachTooltip(string.Format("{0}" + ElezenImgui.TooltipSeparator + "Note: GPose synchronisation is not dependent on the current server, but you will have to spawn a character for the other lobby users.",
-                sameMapAndServer.SameServer ? "You are on the same server." : "You are not on the same server."));
+            ElezenImgui.ShowIcon(FontAwesomeIcon.Globe, !sameMapAndServer.IsKnown ? ImGuiColors.DalamudGrey
+                : sameMapAndServer.SameServer ? ImGuiColors.ParsedGreen : ImGuiColors.DalamudRed);
+            ElezenImgui.AttachTooltip(!sameMapAndServer.IsKnown ? "Waiting for location"
+                : sameMapAndServer.SameServer ? "Same server." : "Different server.");
 
             ImGui.SameLine();
-            ElezenImgui.ShowIcon(FontAwesomeIcon.Running, sameMapAndServer.SameEverything ? ImGuiColors.ParsedGreen : ImGuiColors.DalamudRed);
-            ElezenImgui.AttachTooltip((sameMapAndServer.SameEverything ? "You are in the same instanced area." : "You are not in the same instanced area.") + ElezenImgui.TooltipSeparator +
-                                          "Note: Users not in your instance, but on the same map, will be drawn as floating wisps." + Environment.NewLine
-                                              + "Note: GPose synchronisation is not dependent on the current instance, but you will have to spawn a character for the other lobby users.");
+            ElezenImgui.ShowIcon(FontAwesomeIcon.Running, !sameMapAndServer.IsKnown ? ImGuiColors.DalamudGrey
+                : sameMapAndServer.SameLocation ? ImGuiColors.DalamudYellow : ImGuiColors.DalamudRed);
+            ElezenImgui.AttachTooltip(!sameMapAndServer.IsKnown ? "Waiting for location"
+                : (sameMapAndServer.SameLocation ? "Location details match." : "Location details differ.")
+                    + ElezenImgui.TooltipSeparator + "Public instance is unknown. Assign an existing actor or spawn one manually.");
 
             using (ImRaii.Disabled(!_dalamudUtilService.IsInGpose))
             {
@@ -247,7 +272,7 @@ internal sealed class CharaDataHubGposeTogetherTab
                     }
                 }
                 ImGui.SameLine();
-                using (ImRaii.Disabled(user.Address == nint.Zero))
+                using (ImRaii.Disabled(user.Address == nint.Zero && string.IsNullOrEmpty(user.AssociatedCharaName)))
                 {
                     if (ElezenImgui.IconButton(FontAwesomeIcon.Trash))
                     {

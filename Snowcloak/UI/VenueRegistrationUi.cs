@@ -11,6 +11,7 @@ using Snowcloak.PlayerData.Pairs;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
 using Snowcloak.Services.Venue;
+using Snowcloak.Services.ServerConfiguration;
 using Snowcloak.UI.Components;
 using Snowcloak.Utils;
 using Snowcloak.WebAPI;
@@ -39,17 +40,23 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
     private string? _statusMessage;
     private bool _isSubmitting;
     private bool _isEditingExistingVenue;
-    private CancellationTokenSource? _prefillCancellation;
+    private readonly ServerRegistry _serverRegistry;
+    private Task<(VenueInfoResponseDto? Response, string? Error)>? _prefillTask;
+    private Task<(VenueRegistrationResponseDto? Response, string? Error)>? _submitTask;
+    private bool _prefillReady;
+    private string _formUid = string.Empty;
+    private string _formServer = string.Empty;
 
     public VenueRegistrationUi(ILogger<VenueRegistrationUi> logger, SnowMediator mediator, UiFontService fontService,
         BbCodeRenderService bbCodeRenderService,
-        ApiController apiController, PairManager pairManager, PerformanceCollectorService performanceCollectorService)
+        ApiController apiController, PairManager pairManager, ServerRegistry serverRegistry, PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator, "Snowcloak Venue Registration###SnowcloakVenueRegistration", performanceCollectorService)
     {
         _fontService = fontService;
         _bbCodeRenderService = bbCodeRenderService;
         _apiController = apiController;
         _pairManager = pairManager;
+        _serverRegistry = serverRegistry;
         _logger = logger;
 
         SetScaledSizeConstraints(new Vector2(500, 400), new Vector2(1000, 1200));
@@ -59,33 +66,16 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
     
     private void OnOpenRegistrationWindow(OpenVenueRegistrationWindowMessage message)
     {
-        _prefillCancellation?.Cancel();
-        _prefillCancellation?.Dispose();
-        _prefillCancellation = null;
+        _prefillTask = null;
+        _submitTask = null;
+        _prefillReady = false;
 
         _context = message.Context;
         _statusMessage = null;
         _isSubmitting = false;
         _isEditingExistingVenue = false;
         
-        _venueName = string.Empty;
-        _venueHost = string.Empty;
-        _venueDescription = string.Empty;
-        _venueWebsite = string.Empty;
-        _venueWebhookUrl = string.Empty;
-        _syncshellAlias = string.Empty;
-        _venueNameColour = Vector3.One;
-        _selectedGroupGid = null;
-
-
         RefreshAdminGroups();
-        if (_selectedGroupGid == null && _adminGroups.Count > 0)
-            _selectedGroupGid = _adminGroups[0].Group.GID;
-
-        _syncshellAlias = GetSyncshellAliasOrDefault(_selectedGroupGid);
-        
-        ApplyOwnerDefaults();
-
         BeginPrefillExistingVenue();
 
         IsOpen = true;
@@ -101,6 +91,7 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
         }
 
         RefreshAdminGroups();
+        ConsumeOperations();
 
         _fontService.BigText("Plot details");
         ImGui.TextUnformatted(_context.Location.FriendlyName);
@@ -116,6 +107,7 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
         }
 
         ImGui.Separator();
+        ImGui.BeginDisabled(!_prefillReady || _isSubmitting);
         _fontService.BigText("Select syncshell");
 
         if (_adminGroups.Count == 0)
@@ -185,9 +177,10 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
             _bbCodeRenderService.Render(_venueDescription, ImGui.GetContentRegionAvail().X);
         }
         ImGui.EndChild();
+        ImGui.EndDisabled();
 
         ImGui.Separator();
-        var canSubmit = !_isSubmitting && _context != null && _adminGroups.Count > 0 && !string.IsNullOrWhiteSpace(_venueName)
+        var canSubmit = _prefillReady && !_isSubmitting && _context != null && _adminGroups.Count > 0 && !string.IsNullOrWhiteSpace(_venueName)
                         && !string.IsNullOrWhiteSpace(_selectedGroupGid) && _apiController.IsConnected;
 
         if (!_apiController.IsConnected)
@@ -195,6 +188,11 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
             ElezenImgui.ColouredWrappedText("You must be connected to Snowcloak to submit a venue registration.",
                 ImGuiColors.DalamudYellow);
         }
+
+        if (_prefillTask != null)
+            ImGui.TextUnformatted("Loading venue details...");
+        else if (!_prefillReady && ImGui.Button("Retry"))
+            BeginPrefillExistingVenue();
 
         if (_statusMessage != null)
         {
@@ -245,59 +243,41 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
 
     private void SubmitRegistration()
     {
-        if (_context == null || string.IsNullOrWhiteSpace(_selectedGroupGid))
+        if (!_prefillReady || _isSubmitting || !_apiController.IsConnected || _context == null
+            || string.IsNullOrWhiteSpace(_selectedGroupGid) || string.IsNullOrWhiteSpace(_venueName) || !IsCurrentFormAccount())
             return;
 
+        var context = _context;
+        var location = new VenueLocationDto(context.Location.WorldId, context.Location.TerritoryId,
+            context.Location.DivisionId, context.Location.WardId, context.Location.PlotId, context.Location.RoomId,
+            context.Location.IsApartment);
+        var request = new VenueRegistrationRequestDto(location, _selectedGroupGid, _venueName.Trim())
+        {
+            VenueDescription = TrimToNull(_venueDescription),
+            VenueWebsite = TrimToNull(_venueWebsite),
+            VenueWebhookUrl = TrimToNull(_venueWebhookUrl),
+            VenueHost = TrimToNull(_venueHost),
+            Alias = TrimToNull(_syncshellAlias),
+            HexString = GetVenueNameColourHex(),
+            IsFreeCompanyPlot = context.IsFreeCompanyPlot,
+            FreeCompanyTag = context.FreeCompanyTag,
+            OwnerName = context.OwnerName
+        };
         _isSubmitting = true;
         _statusMessage = null;
-
-        var context = _context;
-        var selectedGid = _selectedGroupGid;
-        var venueName = _venueName.Trim();
-        var venueHost = TrimToNull(_venueHost);
-        var venueDescription = TrimToNull(_venueDescription);
-        var venueWebsite = TrimToNull(_venueWebsite);
-        var venueWebhookUrl = TrimToNull(_venueWebhookUrl);
-        var syncshellAlias = TrimToNull(_syncshellAlias);
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                var location = new VenueLocationDto(context.Location.WorldId, context.Location.TerritoryId,
-                    context.Location.DivisionId, context.Location.WardId, context.Location.PlotId, context.Location.RoomId,
-                    context.Location.IsApartment);
-
-                var request = new VenueRegistrationRequestDto(location, selectedGid, venueName)
-                {
-                    VenueDescription = venueDescription,
-                    VenueWebsite = venueWebsite,
-                    VenueWebhookUrl = venueWebhookUrl,
-                    VenueHost = venueHost,
-                    Alias = syncshellAlias,
-                    HexString = GetVenueNameColourHex(),
-                    IsFreeCompanyPlot = context.IsFreeCompanyPlot,
-                    FreeCompanyTag = context.FreeCompanyTag,
-                    OwnerName = context.OwnerName
-                };
-
-                var response = await _apiController.VenueRegister(request).ConfigureAwait(false);
-                _statusMessage = response.Success
-                    ? (response.WasUpdate ? "Venue registration updated." : "Venue registration submitted.")
-                    : (response.ErrorMessage ?? "Registration failed.");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to submit venue registration");
-                _statusMessage = "An error occurred while submitting the registration.";
-            }
-            finally
-            {
-                _isSubmitting = false;
-            }
-        });
+        _submitTask = SubmitRegistrationAsync(request);
     }
-    
+
+    private async Task<(VenueRegistrationResponseDto? Response, string? Error)> SubmitRegistrationAsync(VenueRegistrationRequestDto request)
+    {
+        try { return (await _apiController.VenueRegister(request).ConfigureAwait(false), null); }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to submit venue registration");
+            return (null, "An error occurred while submitting the registration.");
+        }
+    }
+
     private static string? TrimToNull(string value)
     {
         var trimmed = value.Trim();
@@ -317,65 +297,103 @@ public sealed class VenueRegistrationUi : WindowMediatorSubscriberBase, IStaticW
         return string.Equals(hex, "FFFFFF", StringComparison.Ordinal) ? null : hex;
     }
 
+    private bool IsCurrentFormAccount()
+        => string.Equals(_formUid, _apiController.UID, StringComparison.Ordinal)
+            && string.Equals(_formServer, _serverRegistry.CurrentApiUrl, StringComparison.Ordinal);
+
     private void BeginPrefillExistingVenue()
     {
+        _prefillReady = false;
+        _prefillTask = null;
+        _isEditingExistingVenue = false;
+        _venueName = string.Empty;
+        _venueHost = string.Empty;
+        _venueDescription = string.Empty;
+        _venueWebsite = string.Empty;
+        _venueWebhookUrl = string.Empty;
+        _venueNameColour = Vector3.One;
+        _selectedGroupGid = _adminGroups.FirstOrDefault()?.Group.GID;
+        _syncshellAlias = GetSyncshellAliasOrDefault(_selectedGroupGid);
+        _statusMessage = null;
+        _formUid = _apiController.UID;
+        _formServer = _serverRegistry.CurrentApiUrl;
         if (_context == null || !_apiController.IsConnected)
         {
-            ApplyOwnerDefaults();
+            _statusMessage = "Connect to Snowcloak to load venue details.";
             return;
         }
 
         var location = new VenueLocationDto(_context.Location.WorldId, _context.Location.TerritoryId,
             _context.Location.DivisionId, _context.Location.WardId, _context.Location.PlotId, _context.Location.RoomId,
             _context.Location.IsApartment);
+        _prefillTask = LoadExistingVenueAsync(location);
+    }
 
-        var cancellation = new CancellationTokenSource();
-        _prefillCancellation = cancellation;
-
-        _ = Task.Run(async () =>
+    private async Task<(VenueInfoResponseDto? Response, string? Error)> LoadExistingVenueAsync(VenueLocationDto location)
+    {
+        try { return (await _apiController.VenueGetInfoForPlot(new VenueInfoRequestDto(location)).ConfigureAwait(false), null); }
+        catch (Exception ex)
         {
-            try
+            _logger.LogError(ex, "Failed to prefill existing venue info");
+            return (null, "Could not load venue details. Retry to continue.");
+        }
+    }
+
+    private void ConsumeOperations()
+    {
+        if (!IsCurrentFormAccount())
+        {
+            _prefillTask = null;
+            _submitTask = null;
+            _prefillReady = false;
+            _isSubmitting = false;
+            _statusMessage = "Connection changed. Reload venue details.";
+            return;
+        }
+
+        if (_prefillTask is { IsCompleted: true } prefill)
+        {
+            _prefillTask = null;
+            var (response, error) = prefill.GetAwaiter().GetResult();
+            if (response == null || response.HasVenue && response.Venue == null)
             {
-                var response = await _apiController.VenueGetInfoForPlot(new VenueInfoRequestDto(location))
-                    .ConfigureAwait(false);
-
-                if (cancellation.IsCancellationRequested)
-                    return;
-
-                if (response.HasVenue && response.Venue != null)
+                _statusMessage = error ?? "Could not load venue details. Retry to continue.";
+            }
+            else
+            {
+                if (response.HasVenue && response.Venue is { } venue)
                 {
-                    _venueName = response.Venue.VenueName ?? string.Empty;
-                    _venueDescription = response.Venue.VenueDescription ?? string.Empty;
-                    _venueWebsite = response.Venue.VenueWebsite ?? string.Empty;
-                    _venueWebhookUrl = response.Venue.VenueWebhookUrl ?? string.Empty;
-                    _venueHost = response.Venue.VenueHost ?? string.Empty;
-                    _syncshellAlias = response.Venue.JoinInfo.Group.AliasOrGID;
-
-                    _venueNameColour = Colour.HexToVector3OrDefault(response.Venue.HexString, Vector3.One);
-                    _isEditingExistingVenue = true;
-                    
-                    var existingGid = response.Venue.JoinInfo.Group.GID;
-                    if (_adminGroups.Any(g => string.Equals(g.Group.GID, existingGid, StringComparison.Ordinal)))
+                    _venueName = venue.VenueName ?? string.Empty;
+                    _venueDescription = venue.VenueDescription ?? string.Empty;
+                    _venueWebsite = venue.VenueWebsite ?? string.Empty;
+                    _venueWebhookUrl = venue.VenueWebhookUrl ?? string.Empty;
+                    _venueHost = venue.VenueHost ?? string.Empty;
+                    _venueNameColour = Colour.HexToVector3OrDefault(venue.HexString, Vector3.One);
+                    var existingGid = venue.JoinInfo.Group.GID;
+                    _isEditingExistingVenue = _adminGroups.Any(g => string.Equals(g.Group.GID, existingGid, StringComparison.Ordinal));
+                    if (_isEditingExistingVenue)
                         _selectedGroupGid = existingGid;
+                    _syncshellAlias = _isEditingExistingVenue ? venue.JoinInfo.Group.AliasOrGID : GetSyncshellAliasOrDefault(_selectedGroupGid);
                 }
                 else
                 {
+                    _isEditingExistingVenue = false;
                     ApplyOwnerDefaults();
                 }
+                _prefillReady = true;
+                _statusMessage = null;
             }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to prefill existing venue info");
-                ApplyOwnerDefaults();
-            }
-            finally
-            {
-                cancellation.Dispose();
+        }
 
-                if (ReferenceEquals(_prefillCancellation, cancellation))
-                    _prefillCancellation = null;
-            }
-        }, cancellation.Token);
+        if (_submitTask is { IsCompleted: true } submit)
+        {
+            _submitTask = null;
+            _isSubmitting = false;
+            var (response, error) = submit.GetAwaiter().GetResult();
+            _statusMessage = response == null ? error : response.Success
+                ? response.WasUpdate ? "Venue registration updated." : "Venue registration submitted."
+                : response.ErrorMessage ?? "Registration failed.";
+        }
     }
 
     private void ApplyOwnerDefaults()

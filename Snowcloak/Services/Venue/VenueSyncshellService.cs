@@ -29,6 +29,9 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
     private readonly Dictionary<string, AutoJoinedVenue> _autoJoinedVenues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _pendingRemovalTokens = new(StringComparer.Ordinal);
     private readonly Lock _syncRoot = new();
+    private HousingPlotLocation? _currentLocation;
+    private long _locationVersion;
+    private bool _rosterReady;
     private VenueSyncshellPrompt? _activePrompt;
     private VenueJoinPhase _joinPhase = VenueJoinPhase.Idle;
 
@@ -42,7 +45,16 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
 
         Mediator.Subscribe<HousingPlotEnteredMessage>(this, msg => _ = HandleHousingPlotEntered(msg.Location));
         Mediator.Subscribe<HousingPlotLeftMessage>(this, msg => HandleHousingPlotLeft(msg.Location));
-        Mediator.Subscribe<ConnectedMessage>(this, _ => RestorePersistedVenueState());
+        Mediator.Subscribe<ChatPairStateReadyMessage>(this, _ =>
+        {
+            _rosterReady = true;
+            RestorePersistedVenueState();
+        });
+        Mediator.Subscribe<ChatMembershipChangedMessage>(this, _ =>
+        {
+            if (_rosterReady) RemoveStaleAutoJoinedVenues();
+        });
+        Mediator.Subscribe<ConnectionLostMessage>(this, _ => _rosterReady = false);
         Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearRuntimeState());
     }
 
@@ -71,6 +83,7 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
             if (_joinPhase == VenueJoinPhase.Joining)
                 return false;
 
+            if (!_currentLocation.HasValue || !IsSamePlot(_currentLocation.Value, _activePrompt.Location)) return false;
             prompt = _activePrompt;
             _joinPhase = VenueJoinPhase.Joining;
         }
@@ -80,8 +93,11 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
         {
             lock (_syncRoot)
             {
-                _activePrompt = null;
-                _joinPhase = VenueJoinPhase.Idle;
+                if (_activePrompt?.PromptId == promptId)
+                {
+                    _activePrompt = null;
+                    _joinPhase = VenueJoinPhase.Idle;
+                }
             }
 
             return true;
@@ -99,11 +115,20 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
                 lock (_syncRoot)
                 {
                     _autoJoinedVenues[joinGroupId] = autoJoinedVenue;
-                    _activePrompt = null;
-                    _joinPhase = VenueJoinPhase.Idle;
+                    if (_activePrompt?.PromptId == promptId)
+                    {
+                        _activePrompt = null;
+                        _joinPhase = VenueJoinPhase.Idle;
+                    }
                 }
 
-                UpsertPersistedVenue(autoJoinedVenue, leaveAfterUtc: null);
+                lock (_syncRoot)
+                {
+                    if (_currentLocation.HasValue && IsSamePlot(_currentLocation.Value, prompt.Location))
+                        UpsertPersistedVenue(autoJoinedVenue, leaveAfterUtc: null);
+                    else
+                        ScheduleAutoLeave(autoJoinedVenue, (prompt.DepartedAtUtc ?? DateTime.UtcNow).Add(AutoLeaveGracePeriod), persistDeadline: true);
+                }
             }
             else
             {
@@ -140,7 +165,7 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
         try
         {
             await _apiController.GroupChangeIndividualPermissionState(
-                new GroupPairUserPermissionDto(prompt.Venue.JoinInfo.Group, new UserData(_apiController.UID), initialPermissions))
+                new GroupPairUserPermissionDto(prompt.Venue.JoinInfo.Group, new UserData(_apiController.UID), initialPermissions, initialPermissions & PermissionChanges.MemberFields & ~GroupUserPermissions.Paused))
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -158,6 +183,11 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
         return permissions.IsDisableSounds()
             || permissions.IsDisableAnimations()
             || permissions.IsDisableVFX();
+    }
+
+    internal bool IsPromptCurrent(Guid promptId)
+    {
+        lock (_syncRoot) return _activePrompt?.PromptId == promptId;
     }
 
     internal bool IsAutoJoined(GroupData group)
@@ -180,6 +210,8 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
 
             _pendingRemovalTokens.Clear();
             _autoJoinedVenues.Clear();
+            _rosterReady = false;
+            _locationVersion++;
             _activePrompt = null;
             _joinPhase = VenueJoinPhase.Idle;
         }
@@ -219,8 +251,17 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
 
     private async Task HandleHousingPlotEntered(HousingPlotLocation location)
     {
+        long locationVersion;
+        lock (_syncRoot)
+        {
+            _currentLocation = location;
+            locationVersion = ++_locationVersion;
+            if (_activePrompt != null) _activePrompt.DepartedAtUtc ??= DateTime.UtcNow;
+            _activePrompt = null;
+            _joinPhase = VenueJoinPhase.Idle;
+        }
         CancelPendingRemovalForLocation(location);
-        RemoveStaleAutoJoinedVenues();
+        if (_rosterReady) RemoveStaleAutoJoinedVenues();
 
         if (!_configService.Current.AutoJoinVenueSyncshells)
         {
@@ -256,19 +297,21 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
             return;
         }
 
+        var prompt = new VenueSyncshellPrompt(response.Venue, location);
         lock (_syncRoot)
         {
+            if (locationVersion != _locationVersion || !_currentLocation.HasValue || !IsSamePlot(_currentLocation.Value, location)) return;
             if (_autoJoinedVenues.ContainsKey(joinGroupId))
             {
                 Logger.LogDebug("Already auto-joined venue syncshell {GID}; skipping prompt", joinGroupId);
                 return;
             }
 
-            _activePrompt = new VenueSyncshellPrompt(response.Venue, location);
+            _activePrompt = prompt;
             _joinPhase = VenueJoinPhase.Prompted;
         }
 
-        Mediator.Publish(new OpenVenueSyncshellPopupMessage(_activePrompt));
+        Mediator.Publish(new OpenVenueSyncshellPopupMessage(prompt));
     }
 
     private void HandleHousingPlotLeft(HousingPlotLocation location)
@@ -276,6 +319,14 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
         List<AutoJoinedVenue> venuesToLeave;
         lock (_syncRoot)
         {
+            if (_currentLocation.HasValue && IsSamePlot(_currentLocation.Value, location)) _currentLocation = null;
+            _locationVersion++;
+            if (_activePrompt != null && IsSamePlot(_activePrompt.Location, location))
+            {
+                _activePrompt.DepartedAtUtc ??= DateTime.UtcNow;
+                _activePrompt = null;
+                _joinPhase = VenueJoinPhase.Idle;
+            }
             venuesToLeave = _autoJoinedVenues.Values.Where(v => IsSamePlot(v.Location, location)).ToList();
             
         }
@@ -328,6 +379,7 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
                     return;
                 }
 
+                if (!_rosterReady) return;
                 if (!IsGroupMember(venue.Group.GID))
                 {
                     RemovePersistedVenue(venue.Group.GID);
@@ -340,12 +392,11 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
                 }
 
                 await _apiController.GroupLeave(new GroupDto(venue.Group)).ConfigureAwait(false);
-                Logger.LogInformation("Auto-left venue syncshell {GID} after grace period", venue.Group.GID);
+                var roster = await _apiController.GroupsGetAll().ConfigureAwait(false);
+                if (roster.Any(g => g.Group.GID == venue.Group.GID))
+                    throw new InvalidOperationException("Venue syncshell leave was not confirmed.");
                 RemovePersistedVenue(venue.Group.GID);
-                lock (_syncRoot)
-                {
-                    _autoJoinedVenues.Remove(venue.Group.GID);
-                }
+                lock (_syncRoot) _autoJoinedVenues.Remove(venue.Group.GID);
             }
             catch (TaskCanceledException)
             {
@@ -424,10 +475,10 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
                     new HousingPlotLocation(entry.WorldId, entry.TerritoryId, entry.DivisionId, entry.WardId, entry.PlotId, entry.RoomId, entry.IsApartment));
 
                 _autoJoinedVenues[entry.GroupGid] = venue;
-                if (entry.LeaveAfterUtc.HasValue)
-                {
+                if (_currentLocation.HasValue && IsSamePlot(_currentLocation.Value, venue.Location))
+                    ClearPersistedLeaveDeadline(entry.GroupGid);
+                else if (entry.LeaveAfterUtc.HasValue)
                     venuesWithPendingLeave.Add(venue);
-                }
             }
         }
 
@@ -440,7 +491,7 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
             }
         }
 
-        if (_apiController.IsConnected)
+        if (_apiController.IsConnected && _rosterReady)
         {
             RemoveStaleAutoJoinedVenues();
         }

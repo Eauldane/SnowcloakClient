@@ -9,7 +9,7 @@ public enum FileDownloadPurpose
     OptionalPrefetch,
 }
 
-public sealed record DownloadFileRequest(Uri DownloadUri, string Hash, long ExpectedBytes,
+public sealed record DownloadFileRequest(Uri DownloadUri, string Hash, long ExpectedBytes, string ServiceScope,
     FileDownloadPurpose Purpose = FileDownloadPurpose.Interactive);
 
 public sealed class FileDownloadUnavailableException : HttpRequestException

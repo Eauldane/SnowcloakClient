@@ -1,4 +1,4 @@
-﻿using Snowcloak.API.Data;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Comparer;
 using Snowcloak.API.Data.Extensions;
 using Snowcloak.API.Dto.Group;
@@ -38,11 +38,12 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
     private readonly Lock _projectionLock = new();
     private List<Pair> _directPairsCache = [];
     private Dictionary<GroupFullInfoDto, List<Pair>> _groupPairsCache = new();
-    private volatile bool _projectionsDirty = true;
+    private long _builtProjectionVersion = -1;
     private long _projectionVersion;
     public long ProjectionVersion => Volatile.Read(ref _projectionVersion);
     private volatile bool _panicModeEnabled;
     private int _disposed;
+    private volatile bool _synchronisationSuspended;
 
     public PairManager(ILogger<PairManager> logger, PairFactory pairFactory,
                 SnowcloakConfigService configurationService, SnowMediator mediator) : base(logger, mediator)
@@ -106,6 +107,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
             _allClientPairs[dto.User.UID] = _pairFactory.Create(dto.User);
 
         _allClientPairs[dto.User.UID].GroupPair[group] = dto;
+        if (_synchronisationSuspended) _allClientPairs[dto.User.UID].SuspendSynchronisation();
         ApplyPanicHold(_allClientPairs[dto.User.UID]);
         InvalidateProjections();
         DrainPendingPairState(_allClientPairs[dto.User.UID]);
@@ -142,6 +144,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
 
         _allClientPairs[dto.User.UID].UserPair = dto;
         var suppressNotePopup = _suppressedNotePairs.TryRemove(dto.User.UID, out _);
+        if (_synchronisationSuspended) _allClientPairs[dto.User.UID].SuspendSynchronisation();
         ApplyPanicHold(_allClientPairs[dto.User.UID]);
 
         if (addToLastAddedUser && !suppressNotePopup)
@@ -194,50 +197,44 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
         InvalidateProjections();
     }
 
+    internal void SuspendSynchronisation()
+    {
+        _synchronisationSuspended = true;
+        foreach (var pair in _allClientPairs.Values) pair.SuspendSynchronisation();
+    }
+
+    internal void ResumeSynchronisation()
+    {
+        _synchronisationSuspended = false;
+        foreach (var pair in _allClientPairs.Values) pair.ResumeSynchronisation();
+    }
+
     internal void ReconcileServerState(IReadOnlyCollection<UserPairDto> userPairs,
         IReadOnlyCollection<GroupFullInfoDto> groups,
         IReadOnlyCollection<GroupPairFullInfoDto> groupPairs,
         IReadOnlyCollection<OnlineUserIdentDto> onlineUsers)
     {
+        _pendingGroupPairs.Clear();
+        _pendingOnlineUsers.Clear();
+        _pendingCharacterData.Clear();
         var desiredGroups = groups.Select(group => group.Group.GID).ToHashSet(StringComparer.Ordinal);
-        foreach (var group in _allGroups.Keys.Where(group => !desiredGroups.Contains(group.GID)).ToList())
-        {
-            RemoveGroup(group);
-        }
-
-        foreach (var group in groups)
-        {
-            AddGroup(group);
-        }
-
         var desiredDirect = userPairs.Select(pair => pair.User.UID).ToHashSet(StringComparer.Ordinal);
-        foreach (var pair in _allClientPairs.Values.Where(pair => pair.UserPair != null && !desiredDirect.Contains(pair.UserData.UID)).ToList())
-        {
-            RemoveUserPair(new UserDto(pair.UserData));
-        }
+        var desiredGroupPairs = groupPairs.Select(pair => (pair.Group.GID, pair.User.UID)).ToHashSet();
 
-        foreach (var pair in userPairs)
-        {
-            AddUserPair(pair, addToLastAddedUser: false);
-        }
+        foreach (var group in groups) AddGroup(group);
+        foreach (var pair in userPairs) AddUserPair(pair, addToLastAddedUser: false);
+        foreach (var pair in groupPairs) AddGroupPair(pair);
 
-        var desiredGroupPairs = groupPairs
-            .Select(pair => (pair.Group.GID, pair.User.UID))
-            .ToHashSet();
         foreach (var pair in _allClientPairs.Values.ToList())
         {
+            if (pair.UserPair != null && !desiredDirect.Contains(pair.UserData.UID))
+                RemoveUserPair(new UserDto(pair.UserData));
             foreach (var groupPair in pair.GroupPair.Values
-                         .Where(entry => !desiredGroupPairs.Contains((entry.Group.GID, entry.User.UID)))
-                         .ToList())
-            {
+                         .Where(entry => !desiredGroupPairs.Contains((entry.Group.GID, entry.User.UID))).ToList())
                 RemoveGroupPair(new GroupPairDto(groupPair.Group, groupPair.User));
-            }
         }
-
-        foreach (var pair in groupPairs)
-        {
-            AddGroupPair(pair);
-        }
+        foreach (var group in _allGroups.Keys.Where(group => !desiredGroups.Contains(group.GID)).ToList())
+            RemoveGroup(group);
 
         ReconcileOnlineState(onlineUsers);
     }
@@ -285,6 +282,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
         foreach (var peer in desired.Values)
         {
             var pair = _allClientPairs.GetOrAdd(peer.User.UID, _ => _pairFactory.Create(peer.User));
+            if (_synchronisationSuspended) pair.SuspendSynchronisation();
             pair.UpdateUserData(peer.User);
             pair.TemporaryAppearance = peer;
             MarkPairOnline(pair, new OnlineUserIdentDto(peer.User, peer.CharacterIdent), sendNotif: false);
@@ -453,6 +451,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
 
             if (!item.Value.HasAnyConnection() && _allClientPairs.TryRemove(item.Key, out var pair))
             {
+                _pendingOnlineUsers.TryRemove(item.Key, out _);
+                _pendingCharacterData.TryRemove(item.Key, out _);
                 Mediator.Publish(new ClearProfileDataMessage(pair.UserData));
                 pair.Dispose();
             }
@@ -473,6 +473,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
 
             if (!pair.HasAnyConnection() && _allClientPairs.TryRemove(dto.User.UID, out var removedPair))
             {
+                _pendingOnlineUsers.TryRemove(dto.User.UID, out _);
+                _pendingCharacterData.TryRemove(dto.User.UID, out _);
                 Mediator.Publish(new ClearProfileDataMessage(removedPair.UserData));
                 removedPair.Dispose();
             }
@@ -489,6 +491,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
 
             if (!pair.HasAnyConnection() && _allClientPairs.TryRemove(dto.User.UID, out var removedPair))
             {
+                _pendingOnlineUsers.TryRemove(dto.User.UID, out _);
+                _pendingCharacterData.TryRemove(dto.User.UID, out _);
                 Mediator.Publish(new ClearProfileDataMessage(removedPair.UserData));
                 removedPair.Dispose();
             }
@@ -524,14 +528,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
             return false;
         }
 
-        var pairingChanged = pair.UserPair.OtherPermissions.IsPaired() != dto.Permissions.IsPaired();
-        if (pair.UserPair.OtherPermissions.IsPaused() != dto.Permissions.IsPaused()
+        var permissions = pair.UserPair.OtherPermissions.ApplyChanges(dto.Permissions, dto.ChangedFields);
+        var pairingChanged = pair.UserPair.OtherPermissions.IsPaired() != permissions.IsPaired();
+        if (pair.UserPair.OtherPermissions.IsPaused() != permissions.IsPaused()
             || pairingChanged)
         {
             Mediator.Publish(new ClearProfileDataMessage(dto.User));
         }
 
-        pair.UserPair.OtherPermissions = dto.Permissions;
+        pair.UserPair.OtherPermissions = permissions;
 
         Logger.LogTrace("Paused: {paused}, Anims: {anims}, Sounds: {sounds}, VFX: {vfx}",
             pair.UserPair.OtherPermissions.IsPaused(),
@@ -560,13 +565,14 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
             return;
         }
 
-        if (pair.UserPair.OwnPermissions.IsPaused() != dto.Permissions.IsPaused()
-            || pair.UserPair.OwnPermissions.IsPaired() != dto.Permissions.IsPaired())
+        var permissions = pair.UserPair.OwnPermissions.ApplyChanges(dto.Permissions, dto.ChangedFields);
+        if (pair.UserPair.OwnPermissions.IsPaused() != permissions.IsPaused()
+            || pair.UserPair.OwnPermissions.IsPaired() != permissions.IsPaired())
         {
             Mediator.Publish(new ClearProfileDataMessage(dto.User));
         }
 
-        pair.UserPair.OwnPermissions = dto.Permissions;
+        pair.UserPair.OwnPermissions = permissions;
 
         Logger.LogTrace("Paused: {paused}, Anims: {anims}, Sounds: {sounds}, VFX: {vfx}",
             pair.UserPair.OwnPermissions.IsPaused(),
@@ -746,15 +752,15 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
         if (!TryGetGroupPairInfo(dto.Group, dto.User, out var pair, out var groupPairInfo)) return;
         var prevOwnPermissions = groupPairInfo.OwnGroupUserPermissions;
         var prevOtherPermissions = groupPairInfo.OtherGroupUserPermissions;
-        groupPairInfo.GroupUserPermissions = dto.GroupPairPermissions;
-        groupPairInfo.OwnGroupUserPermissions = dto.OwnGroupPairPermissions;
-        groupPairInfo.OtherGroupUserPermissions = dto.OtherGroupPairPermissions;
-        if (prevOwnPermissions.IsDisableAnimations() != dto.OwnGroupPairPermissions.IsDisableAnimations()
-            || prevOwnPermissions.IsDisableSounds() != dto.OwnGroupPairPermissions.IsDisableSounds()
-            || prevOwnPermissions.IsDisableVFX() != dto.OwnGroupPairPermissions.IsDisableVFX()
-            || prevOtherPermissions.IsDisableAnimations() != dto.OtherGroupPairPermissions.IsDisableAnimations()
-            || prevOtherPermissions.IsDisableSounds() != dto.OtherGroupPairPermissions.IsDisableSounds()
-            || prevOtherPermissions.IsDisableVFX() != dto.OtherGroupPairPermissions.IsDisableVFX())
+        groupPairInfo.GroupUserPermissions = groupPairInfo.GroupUserPermissions.ApplyChanges(dto.GroupPairPermissions, dto.ChangedFields);
+        groupPairInfo.OwnGroupUserPermissions = groupPairInfo.OwnGroupUserPermissions.ApplyChanges(dto.OwnGroupPairPermissions, dto.ChangedFields);
+        groupPairInfo.OtherGroupUserPermissions = groupPairInfo.OtherGroupUserPermissions.ApplyChanges(dto.OtherGroupPairPermissions, dto.OtherChangedFields);
+        if (prevOwnPermissions.IsDisableAnimations() != groupPairInfo.OwnGroupUserPermissions.IsDisableAnimations()
+            || prevOwnPermissions.IsDisableSounds() != groupPairInfo.OwnGroupUserPermissions.IsDisableSounds()
+            || prevOwnPermissions.IsDisableVFX() != groupPairInfo.OwnGroupUserPermissions.IsDisableVFX()
+            || prevOtherPermissions.IsDisableAnimations() != groupPairInfo.OtherGroupUserPermissions.IsDisableAnimations()
+            || prevOtherPermissions.IsDisableSounds() != groupPairInfo.OtherGroupUserPermissions.IsDisableSounds()
+            || prevOtherPermissions.IsDisableVFX() != groupPairInfo.OtherGroupUserPermissions.IsDisableVFX())
         {
             pair.ApplyLastReceivedData();
         }
@@ -770,10 +776,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
         }
 
         var prevPermissions = group.GroupPermissions;
-        group.GroupPermissions = dto.Permissions;
-        if (prevPermissions.IsDisableAnimations() != dto.Permissions.IsDisableAnimations()
-            || prevPermissions.IsDisableSounds() != dto.Permissions.IsDisableSounds()
-            || prevPermissions.IsDisableVFX() != dto.Permissions.IsDisableVFX())
+        var permissions = group.GroupPermissions.ApplyChanges(dto.Permissions, dto.ChangedFields);
+        group.GroupPermissions = permissions;
+        if (prevPermissions.IsDisableAnimations() != permissions.IsDisableAnimations()
+            || prevPermissions.IsDisableSounds() != permissions.IsDisableSounds()
+            || prevPermissions.IsDisableVFX() != permissions.IsDisableVFX())
         {
             InvalidateProjections();
             GroupPairs[group].ForEach(p => p.ApplyLastReceivedData());
@@ -812,10 +819,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
         }
 
         var prevPermissions = group.GroupUserPermissions;
-        group.GroupUserPermissions = dto.GroupPairPermissions;
-        if (prevPermissions.IsDisableAnimations() != dto.GroupPairPermissions.IsDisableAnimations()
-            || prevPermissions.IsDisableSounds() != dto.GroupPairPermissions.IsDisableSounds()
-            || prevPermissions.IsDisableVFX() != dto.GroupPairPermissions.IsDisableVFX())
+        var permissions = group.GroupUserPermissions.ApplyChanges(dto.GroupPairPermissions, dto.ChangedFields);
+        group.GroupUserPermissions = permissions;
+        if (prevPermissions.IsDisableAnimations() != permissions.IsDisableAnimations()
+            || prevPermissions.IsDisableSounds() != permissions.IsDisableSounds()
+            || prevPermissions.IsDisableVFX() != permissions.IsDisableVFX())
         {
             InvalidateProjections();
             GroupPairs[group].ForEach(p => p.ApplyLastReceivedData());
@@ -902,30 +910,30 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
         }
     }
 
-    private void InvalidateProjections()
-    {
-        _projectionsDirty = true;
-        Interlocked.Increment(ref _projectionVersion);
-    }
+    private void InvalidateProjections() => Interlocked.Increment(ref _projectionVersion);
 
     private void RebuildProjectionsIfDirty()
     {
-        if (!_projectionsDirty) return;
+        if (Volatile.Read(ref _builtProjectionVersion) == ProjectionVersion) return;
         lock (_projectionLock)
         {
-            if (!_projectionsDirty) return;
-
-            _directPairsCache = _allClientPairs.Select(k => k.Value).Where(k => k.UserPair != null).ToList();
-
-            var groupDict = new Dictionary<GroupFullInfoDto, List<Pair>>();
-            foreach (var group in _allGroups)
+            var version = ProjectionVersion;
+            if (_builtProjectionVersion == version) return;
+            var directPairs = new List<Pair>();
+            var groupsById = _allGroups.ToDictionary(static group => group.Key.GID, static group => group.Value, StringComparer.Ordinal);
+            var groupPairs = groupsById.Values.ToDictionary(static group => group, static _ => new List<Pair>());
+            foreach (var pair in _allClientPairs.Values)
             {
-                groupDict[group.Value] = _allClientPairs.Select(p => p.Value)
-                    .Where(p => p.GroupPair.Any(g => GroupDataComparer.Instance.Equals(group.Key, g.Key.Group))).ToList();
+                if (pair.UserPair != null) directPairs.Add(pair);
+                foreach (var membership in pair.GroupPair.Keys)
+                {
+                    if (groupsById.TryGetValue(membership.Group.GID, out var group))
+                        groupPairs[group].Add(pair);
+                }
             }
-            _groupPairsCache = groupDict;
-
-            _projectionsDirty = false;
+            _directPairsCache = directPairs;
+            _groupPairsCache = groupPairs;
+            Volatile.Write(ref _builtProjectionVersion, version);
         }
     }
 

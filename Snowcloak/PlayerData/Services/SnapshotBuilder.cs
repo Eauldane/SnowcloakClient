@@ -1,3 +1,7 @@
+using System.Collections.Immutable;
+using CommonSync.Contracts;
+using Snowcloak.API.CommonSync;
+using Snowcloak.Core.Appearance;
 using ElezenTools.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using Microsoft.Extensions.Logging;
@@ -47,21 +51,20 @@ public sealed class SnapshotBuilder
         _snowMediator = snowMediator;
     }
 
-    public ValueProgress<SnapshotBuildProgress> Progress { get; } = new();
-
     public async Task<CharacterDataFragment?> BuildCharacterData(GameObjectHandler playerRelatedObject, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(playerRelatedObject);
 
         if (!_ipcManager.Initialized)
         {
-            throw new InvalidOperationException("Penumbra or Glamourer is not connected");
+            throw new InvalidOperationException("Appearance or Resource provider is unavailable");
         }
 
         if (await HasNullDrawObject(playerRelatedObject).ConfigureAwait(false))
         {
             _logger.LogTrace("Pointer was zero for {objectKind}", playerRelatedObject.ObjectKind);
-            return null;
+            if (playerRelatedObject.Address == nint.Zero) return null;
+            throw new InvalidOperationException("Actor drawing is unavailable for capture.");
         }
 
         try
@@ -79,9 +82,8 @@ public sealed class SnapshotBuilder
         catch (Exception e)
         {
             _logger.LogWarning(e, "Failed to create {object} data", playerRelatedObject);
+            throw;
         }
-
-        return null;
     }
 
     private async Task<bool> HasNullDrawObject(GameObjectHandler playerRelatedObject)
@@ -114,8 +116,8 @@ public sealed class SnapshotBuilder
         await RunStage(objectKind, SnapshotBuildStage.MergeTransients, ct => MergeTransients(state, ct), token).ConfigureAwait(false);
         await RunStage(objectKind, SnapshotBuildStage.Fragment, ct => PopulateFragment(state, ct), token).ConfigureAwait(false);
 
+        await _ipcManager.Domains.ValidateCapturedActor(state.Handler, state.Identity).ConfigureAwait(false);
         _logger.LogInformation("Building character data for {obj} took {time}ms", objectKind, stopwatch.Elapsed.TotalMilliseconds);
-        Progress.Report(new(objectKind, SnapshotBuildStage.Idle, stopwatch.Elapsed));
 
         return state.Fragment;
     }
@@ -140,11 +142,30 @@ public sealed class SnapshotBuilder
                 ? null
                 : await Service.RunOnFrameworkAsync(() => _modelAnalyzer.GetSkeletonBoneIndices(playerRelatedObject)).ConfigureAwait(false);
 
-        return new(playerRelatedObject, CreateFragment(playerRelatedObject.ObjectKind), boneIndices);
+        var identity = await _ipcManager.Domains.CaptureActorIdentity(playerRelatedObject).ConfigureAwait(false);
+        return new(playerRelatedObject, CreateFragment(playerRelatedObject.ObjectKind), boneIndices, identity);
     }
 
     private async Task Resolve(SnapshotBuildState state, CancellationToken ct)
     {
+        if (_ipcManager.Domains.UsesNativeResources)
+        {
+            var capture = await _ipcManager.Domains.CaptureResources(state.Handler).ConfigureAwait(false);
+            _snowMediator.Publish(new NativeResourceSourcesMessage(state.ObjectKind,
+                capture.Redirects.Where(redirect => redirect.Kind == LocalRedirectKind.SourceFile).Select(redirect => redirect.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()));
+            var imported = new List<FileReplacement>();
+            foreach (var group in capture.Redirects.GroupBy(r => (r.Target, r.Kind)))
+            {
+                var gamePaths = group.Select(r => r.GamePath).ToArray();
+                var path = group.Key.Kind == LocalRedirectKind.SourceFile
+                    ? await _fileCacheManager.ImportResourceSourceAsync(group.Key.Target, SupportedFileTypes.GetCacheExtension(gamePaths), ct).ConfigureAwait(false)
+                    : group.Key.Target;
+                imported.Add(new(gamePaths, path));
+            }
+            state.Fragment.FileReplacements = imported.ToHashSet(FileReplacementComparer.Instance);
+            state.Fragment.ResourceMetadata = capture.MetadataBody!.Value.ToArray();
+            return;
+        }
         var resolvedPaths = await _ipcManager.Penumbra.GetCharacterData(_logger, state.Handler).ConfigureAwait(false);
         if (resolvedPaths == null)
         {
@@ -171,6 +192,7 @@ public sealed class SnapshotBuilder
 
     private async Task MergeTransients(SnapshotBuildState state, CancellationToken ct)
     {
+        if (_ipcManager.Domains.UsesNativeResources) return;
         await _transientResourceManager.WaitForRecording(ct).ConfigureAwait(false);
 
         if (state.ObjectKind == ObjectKind.Pet)
@@ -194,7 +216,7 @@ public sealed class SnapshotBuilder
         _transientResourceManager.ClearTransientPaths(state.ObjectKind, state.Fragment.FileReplacements.SelectMany(c => c.GamePaths).ToList());
 
         var transientPaths = ManageSemiTransientData(state.ObjectKind);
-        var resolvedTransientPaths = await GetFileReplacementsFromPaths(transientPaths, new HashSet<string>(StringComparer.Ordinal)).ConfigureAwait(false);
+        var resolvedTransientPaths = await GetFileReplacementsFromPaths(transientPaths).ConfigureAwait(false);
 
         _logger.LogDebug("== Transient Replacements ==");
         foreach (var replacement in resolvedTransientPaths.Select(c => new FileReplacement([.. c.Value], c.Key)).OrderBy(f => f.ResolvedPath, StringComparer.Ordinal))
@@ -215,33 +237,26 @@ public sealed class SnapshotBuilder
 
     private async Task PopulateFragment(SnapshotBuildState state, CancellationToken ct)
     {
-        Task<string> getHeelsOffset = _ipcManager.Heels.GetOffsetAsync();
-        Task<string> getGlamourerData = _ipcManager.Glamourer.GetCharacterCustomizationAsync(state.Handler.Address);
-        Task<string?> getCustomizeData = _ipcManager.CustomizePlus.GetScaleAsync(state.Handler.Address);
-        Task<string> getHonorificTitle = _ipcManager.Honorific.GetTitle();
+        var getAppearance = _ipcManager.Domains.CaptureAppearance(state.Handler, state.ObjectKind);
+        var getOptional = _ipcManager.Domains.CaptureOptional(state.Handler, state.ObjectKind);
+        state.Fragment.AppearanceData = await getAppearance.ConfigureAwait(false);
+        state.Fragment.OptionalData = await getOptional.ConfigureAwait(false);
 
-        state.Fragment.GlamourerString = await getGlamourerData.ConfigureAwait(false);
-        _logger.LogDebug("Glamourer is now: {data}", state.Fragment.GlamourerString);
-        var customizeScale = await getCustomizeData.ConfigureAwait(false);
-        state.Fragment.CustomizePlusScale = customizeScale ?? string.Empty;
-        _logger.LogDebug("Customize is now: {data}", state.Fragment.CustomizePlusScale);
+        if (!_ipcManager.Domains.UsesNativeResources)
+        {
+            state.Fragment.ResourceMetadata = await _ipcManager.Domains.CaptureMetadata(state.Handler, state.ObjectKind, ct).ConfigureAwait(false);
+        }
 
         if (state.ObjectKind == ObjectKind.Player)
         {
             var playerFragment = (CharacterDataFragmentPlayer)state.Fragment;
-            playerFragment.ManipulationString = _ipcManager.Penumbra.GetMetaManipulations();
 
-            playerFragment.HonorificData = await getHonorificTitle.ConfigureAwait(false);
-            _logger.LogDebug("Honorific is now: {data}", playerFragment.HonorificData);
-
-            playerFragment.HeelsData = await getHeelsOffset.ConfigureAwait(false);
-            _logger.LogDebug("Heels is now: {heels}", playerFragment.HeelsData);
-
-            playerFragment.MoodlesData = await _ipcManager.Moodles.GetStatusAsync(state.Handler.Address).ConfigureAwait(false) ?? string.Empty;
+            playerFragment.MoodlesData = state.Fragment.OptionalData.TryGetValue(SyncDomain.StatusDisplays, out var statuses)
+                ? StatusDisplaysSourceCodec.Encode((StatusDisplaysBody)OptionalState.Decode(statuses, ObjectKind.Player, SyncDomain.StatusDisplays).Actor.Modules[0].Body)
+                : string.Empty;
             _logger.LogDebug("Moodles is now: {moodles}", playerFragment.MoodlesData);
 
-            playerFragment.PetNamesData = _ipcManager.PetNames.GetLocalNames();
-            _logger.LogDebug("Pet Nicknames is now: {petnames}", playerFragment.PetNamesData);
+
         }
 
         ct.ThrowIfCancellationRequested();
@@ -258,7 +273,7 @@ public sealed class SnapshotBuilder
         var removed = state.Fragment.FileReplacements.RemoveWhere(f => !f.IsFileSwap && string.IsNullOrEmpty(f.Hash));
         if (removed > 0)
         {
-            _logger.LogDebug("Removed {amount} of invalid files", removed);
+            throw new InvalidOperationException("A required resource could not be hashed.");
         }
 
         ct.ThrowIfCancellationRequested();
@@ -295,7 +310,6 @@ public sealed class SnapshotBuilder
     private async Task<T> RunStage<T>(ObjectKind objectKind, SnapshotBuildStage stage, Func<CancellationToken, Task<T>> action, CancellationToken token)
     {
         var stopwatch = Stopwatch.StartNew();
-        Progress.Report(new(objectKind, stage, TimeSpan.Zero));
         _logger.LogDebug("Starting own-data snapshot stage {stage} for {objectKind}", stage, objectKind);
 
         try
@@ -305,7 +319,6 @@ public sealed class SnapshotBuilder
         finally
         {
             _logger.LogDebug("Finished own-data snapshot stage {stage} for {objectKind} in {elapsed}ms", stage, objectKind, stopwatch.Elapsed.TotalMilliseconds);
-            Progress.Report(new(objectKind, stage, stopwatch.Elapsed));
         }
     }
 
@@ -342,7 +355,7 @@ public sealed class SnapshotBuilder
         double totalQueueToCompletionMs = 0;
         double totalInvocationMs = 0;
         double maximumInvocationMs = 0;
-        foreach (var file in fragment.FileReplacements.Where(f => !f.IsFileSwap && f.GamePaths.First().EndsWith("pap", StringComparison.OrdinalIgnoreCase)).ToList())
+        foreach (var file in fragment.FileReplacements.Where(f => !f.IsFileSwap && f.GamePaths.Any(path => path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))).ToList())
         {
             ct.ThrowIfCancellationRequested();
 
@@ -428,12 +441,11 @@ public sealed class SnapshotBuilder
         }
     }
 
-    private async Task<IReadOnlyDictionary<string, string[]>> GetFileReplacementsFromPaths(HashSet<string> forwardResolve, HashSet<string> reverseResolve)
+    private async Task<IReadOnlyDictionary<string, string[]>> GetFileReplacementsFromPaths(HashSet<string> forwardResolve)
     {
         var forwardPaths = forwardResolve.ToArray();
-        var reversePaths = reverseResolve.ToArray();
         Dictionary<string, List<string>> resolvedPaths = new(StringComparer.Ordinal);
-        var (forward, reverse) = await _ipcManager.Penumbra.ResolvePathsAsync(forwardPaths, reversePaths).ConfigureAwait(false);
+        var (forward, _) = await _ipcManager.Penumbra.ResolvePathsAsync(forwardPaths, []).ConfigureAwait(false);
         for (int i = 0; i < forwardPaths.Length; i++)
         {
             var filePath = forward[i].ToLowerInvariant();
@@ -444,19 +456,6 @@ public sealed class SnapshotBuilder
             else
             {
                 resolvedPaths[filePath] = [forwardPaths[i].ToLowerInvariant()];
-            }
-        }
-
-        for (int i = 0; i < reversePaths.Length; i++)
-        {
-            var filePath = reversePaths[i].ToLowerInvariant();
-            if (resolvedPaths.TryGetValue(filePath, out var list))
-            {
-                list.AddRange(reverse[i].Select(c => c.ToLowerInvariant()));
-            }
-            else
-            {
-                resolvedPaths[filePath] = new List<string>(reverse[i].Select(c => c.ToLowerInvariant()).ToList());
             }
         }
 
@@ -481,7 +480,8 @@ public sealed class SnapshotBuilder
         return objectKind == ObjectKind.Player ? new CharacterDataFragmentPlayer() : new CharacterDataFragment();
     }
 
-    private sealed record SnapshotBuildState(GameObjectHandler Handler, CharacterDataFragment Fragment, Dictionary<string, List<ushort>>? BoneIndices)
+    private sealed record SnapshotBuildState(GameObjectHandler Handler, CharacterDataFragment Fragment, Dictionary<string, List<ushort>>? BoneIndices,
+        (ushort Index, ulong Generation, nint Address) Identity)
     {
         public ObjectKind ObjectKind => Handler.ObjectKind;
     }
@@ -489,11 +489,8 @@ public sealed class SnapshotBuilder
 
 public enum SnapshotBuildStage
 {
-    Idle,
     Collect,
     Resolve,
     MergeTransients,
     Fragment,
 }
-
-public readonly record struct SnapshotBuildProgress(ObjectKind ObjectKind, SnapshotBuildStage Stage, TimeSpan Elapsed);

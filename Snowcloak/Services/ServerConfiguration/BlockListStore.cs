@@ -15,6 +15,11 @@ public sealed class BlockListStore
     {
         _serverRegistry = serverRegistry;
         _blockConfig = blockConfig;
+        _blockConfig.ConfigChanged += (_, _) =>
+        {
+            _cachedBlacklistedUids = null;
+            _cachedWhitelistedUids = null;
+        };
     }
 
     public IReadOnlyList<string> Blacklist => CurrentBlockStorage().Blacklist;
