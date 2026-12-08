@@ -1,0 +1,73 @@
+[
+  {
+    "version": "6.0.0",
+    "announce": true,
+    "sections": [
+      {
+        "heading": "Common Sync Spec",
+        "changes": [
+          "Snowcloak now implements a protocol that gives sync users more choice in what plugins they use to do a certain thing, and have them able to interact with different plugins that other users are using.",
+          "Snowcloak will forward these calls to any CSS enabled plugin advertising that feature, or translate them into calls understandable by the existing plugins we've relied on so far.",
+          "Added Weave compatibility.",
+          "EXPERIMENTAL: Added the ability for Ktisis to be used in GPose Together. Note that Ktisis does not expose a complete IPC; Brio is still recommended and preferred for general posing."
+        ]
+      },
+      {
+        "heading": "Pairing, RP, Venues, and Profiles",
+        "changes": [
+          "Profiles can now be pre-populated from any public F-List profile.",
+          "Event editor now properly keeps reminders, recurrence settings, and start times when updating a recurring event.",
+          "Recurring events shouldn't drift to an earlier day after shorter months anymore.",
+          "Fixed editing a running ad moving its start to the next week.",
+          "Fixed some issues that could \"freeze\" the pair list UI.",
+          "Syncshells now properly tell users they have too many planned events instead of silently failing to save a new one.",
+          "Frostbrand will now properly deliver acceptance notifications in all cases, rather than just most.",
+          "Pet lookup now occurs properly, so Weave should be able to handle pet mods better. Penumbra still struggles with them."
+        ]
+      },
+      {
+        "heading": "GPose and Character Data",
+        "changes": [
+          "Fixed some issues where pose and positioning could get stuck if an update was interrupted.",
+          "MCDF exports have been updated with CSS-compatible fields - they're still backwards compatible and other tools can still read data."
+        ]
+      },
+      {
+        "heading": "Backups",
+        "changes": [
+          "Backups now cover Moodles, Honorific, SimpleHeels, and PetNames as well. If you have auto-backup enabled, they'll be included in your next scheduled backup.",
+          "When the server is missing a file that was part of a backup that's being restored, repair requests can now be fulfilled by any participating user, rather than relying on pairs.",
+          "MCDOs can now use the same file repair mechanism that backups do to handle missing/corrupt files on the server.",
+          "Fixed an overly cautious check before restoring that could stop it from working.",
+          "Fixed an issue where final verification of restores could be skipped when resuming an interrupted restore.",
+          "Fixed an issue where rolling back a restore could say it succeeded before it actually did.",
+          "Fixed an issue where rolling back a restore could, rarely, restart the entire process when resuming an interrupted restore.",
+          "Fixed an issue where interrupted recoveries could error out if the interruption was caused by a game crash or other event that couldn't be compensated for.",
+          "Fixed an issue where a bad backup schedule could prevent Snowcloak from starting.",
+          "Snowcloak no longer requires exact version matches for plugins, and will restore backups under the assumption they can handle making any changes.",
+          "Fixed Snowcloak trying to restore mods that aren't fully available on the server.",
+          "Fixed inconsistent restore size estimates.",
+          "Fixed restore preview calculation not being cancellable.",
+          "Multiple performance and correctness improvements."
+        ]
+      },
+      {
+        "heading": "Misc Changes and Fixes",
+        "changes": [
+          "Fixed an issue in the settings page where storage validation could crash Imgui.",
+          "Fixed an issue where unavailable appearance data for a pair could block fresh appearance data for other users.",
+          "Fixed an issue where entering combat could discard interrupted appearance updates.",
+          "Fixed an issue where file cache checks could race each other and fail to apply mods properly.",
+          "Fixed an issue where appearance application could be reported as complete before Penumbra confirmed it.",
+          "Fixed an issue where party/alliance sync could stop working at midnight UTC, or if your game session lasted longer than 12 hours.",
+          "Fixed a bunch of file upload/download issues.",
+          "Bandwidth used while syncing reduced up to 71%.",
+          "Fixed an issue where joining a syncshell with an alias longer than 20 characters could fail.",
+          "Memory and CPU usage improvements.",
+          "Sync reliability fixes. SO many sync reliability fixes."
+          
+        ]
+      }
+    ]
+  }
+]

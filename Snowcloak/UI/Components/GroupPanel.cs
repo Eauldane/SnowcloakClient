@@ -45,11 +45,11 @@ internal sealed class GroupPanel : IMediatorSubscriber
     private string _editGroupComment = string.Empty;
     private string _editGroupEntry = string.Empty;
     private bool _errorGroupCreate;
-    private bool _errorGroupJoin;
+    private string? _groupJoinError;
     private GroupPasswordDto? _lastCreatedGroup;
     private bool _showModalCreateGroup;
     private bool _showModalEnterPassword;
-    private bool _showRegionJoinError;
+    private string? _regionJoinError;
     private string _syncShellPassword = string.Empty;
     private string _syncShellToJoin = string.Empty;
     private bool _showPublicSyncshellWarning;
@@ -120,7 +120,7 @@ internal sealed class GroupPanel : IMediatorSubscriber
             - clearButtonSize.X
             - buttonSize.X
             - spacing * 3);
-        ImGui.InputTextWithHint("##syncshellid", "Syncshell GID/Alias (leave empty to create)", ref _syncShellToJoin, 20);
+        ImGui.InputTextWithHint("##syncshellid", "Syncshell GID/Alias (leave empty to create)", ref _syncShellToJoin, 256);
         ImGui.SameLine();
         if (ElezenImgui.IconButton(FontAwesomeIcon.Times))
         {
@@ -129,22 +129,15 @@ internal sealed class GroupPanel : IMediatorSubscriber
         ElezenImgui.AttachTooltip("Clear");
         ImGui.SameLine();
 
-        bool userCanJoinMoreGroups = _pairManager.GroupPairs.Count < ApiController.ServerInfo.MaxGroupsJoinedByUser;
         bool userCanCreateMoreGroups = _pairManager.GroupPairs.Count(u => string.Equals(u.Key.Owner.UID, ApiController.UID, StringComparison.Ordinal)) < ApiController.ServerInfo.MaxGroupsCreatedByUser;
-        bool alreadyInGroup = _pairManager.GroupPairs.Select(p => p.Key).Any(p => string.Equals(p.Group.Alias, _syncShellToJoin, StringComparison.Ordinal)
-            || string.Equals(p.Group.GID, _syncShellToJoin, StringComparison.Ordinal));
 
-        if (alreadyInGroup) ImGui.BeginDisabled();
         if (ElezenImgui.IconButton(FontAwesomeIcon.Plus))
         {
             if (!string.IsNullOrEmpty(_syncShellToJoin))
             {
-                if (userCanJoinMoreGroups)
-                {
-                    _errorGroupJoin = false;
-                    _showModalEnterPassword = true;
-                    ImGui.OpenPopup("Enter Syncshell Password");
-                }
+                _groupJoinError = null;
+                _showModalEnterPassword = true;
+                ImGui.OpenPopup("Enter Syncshell Password");
             }
             else
             {
@@ -159,9 +152,8 @@ internal sealed class GroupPanel : IMediatorSubscriber
         }
         ElezenImgui.AttachTooltip(_syncShellToJoin.IsNullOrEmpty()
             ? (userCanCreateMoreGroups ? "Create a new Syncshell" : string.Format(CultureInfo.CurrentCulture, "You cannot create more than {0} Syncshells", ApiController.ServerInfo.MaxGroupsCreatedByUser))
-            : (userCanJoinMoreGroups ? string.Format(CultureInfo.CurrentCulture, "Join Syncshell {0}", _syncShellToJoin) : string.Format(CultureInfo.CurrentCulture, "You cannot join more than {0} Syncshells", ApiController.ServerInfo.MaxGroupsJoinedByUser)));
+            : string.Format(CultureInfo.CurrentCulture, "Join Syncshell {0}", _syncShellToJoin));
 
-        if (alreadyInGroup) ImGui.EndDisabled();
         ImGui.PopStyleVar();
 
         var enterPasswordTitle = "Enter Syncshell Password";
@@ -174,18 +166,16 @@ internal sealed class GroupPanel : IMediatorSubscriber
             ElezenImgui.WrappedText(string.Format(CultureInfo.CurrentCulture, "Enter the password for Syncshell {0}:", _syncShellToJoin));
             ImGui.SetNextItemWidth(-1);
             ImGui.InputTextWithHint("##password", string.Format(CultureInfo.CurrentCulture, "{0} Password", _syncShellToJoin), ref _syncShellPassword, 255, ImGuiInputTextFlags.Password);
-            if (_errorGroupJoin)
+            if (_groupJoinError is { } error)
             {
-                ElezenImgui.ColouredWrappedText(string.Format(CultureInfo.CurrentCulture, "An error occured during joining this Syncshell: you either have joined the maximum amount of Syncshells ({0}), it does not exist, the password you entered is wrong, you already joined the Syncshell, the Syncshell is full, or the Syncshell has closed invites.",
-                        ApiController.ServerInfo.MaxGroupsJoinedByUser),
-                    new Vector4(1, 0, 0, 1));
+                ElezenImgui.ColouredWrappedText(error, ImGuiColors.DalamudRed);
             }
             if (ImGui.Button(string.Format(CultureInfo.CurrentCulture, "Join {0}", _syncShellToJoin)))
             {
                 var shell = _syncShellToJoin;
                 var pw = _syncShellPassword;
-                _errorGroupJoin = !ApiController.GroupJoin(new(new GroupData(shell), pw)).Result;
-                if (!_errorGroupJoin)
+                _groupJoinError = ApiController.GroupJoinWithReason(new(new GroupData(shell), pw)).GetAwaiter().GetResult();
+                if (_groupJoinError == null)
                 {
                     _syncShellToJoin = string.Empty;
                     _showModalEnterPassword = false;
@@ -202,7 +192,6 @@ internal sealed class GroupPanel : IMediatorSubscriber
             ElezenImgui.WrappedText("Creating a syncshell means you are responsible for ensuring proper moderation.");
             ElezenImgui.WrappedText("Please only proceed if you are prepared to enforce community guidelines and keep your members safe.");
             ElezenImgui.WrappedText("Unmoderated synchells are not permitted. Administrator action against unmoderated shells may be performed at staff discretion.");
-            ElezenImgui.WrappedText("Press the button below to create a new Syncshell.");
             ImGui.SetNextItemWidth(200 * ImGuiHelpers.GlobalScale);
             if (ImGui.Button("Create Syncshell"))
             {
@@ -260,9 +249,9 @@ internal sealed class GroupPanel : IMediatorSubscriber
         var style = ImGui.GetStyle();
         var height = ImGui.GetFrameHeightWithSpacing() + style.ItemSpacing.Y;
 
-        if (_showRegionJoinError)
+        if (_regionJoinError is { } error)
         {
-            height += ImGui.GetTextLineHeightWithSpacing();
+            height += ImGui.CalcTextSize(error, false, ImGui.GetContentRegionAvail().X).Y + style.ItemSpacing.Y;
         }
 
         return height;
@@ -275,26 +264,23 @@ internal sealed class GroupPanel : IMediatorSubscriber
         var regionShellJoinString = string.IsNullOrEmpty(regionName) ? string.Empty : $"{regionName} Public Syncshell";
 
         var isRegionShellKnown = !string.IsNullOrEmpty(regionShell);
-        bool userCanJoinMoreGroups = _pairManager.GroupPairs.Count < ApiController.ServerInfo.MaxGroupsJoinedByUser;
 
         if (isRegionShellKnown)
         {
             var alreadyInRegionShell = _pairManager.GroupPairs.Select(p => p.Key).Any(p => string.Equals(p.Group.Alias, regionShell, StringComparison.Ordinal)
                 || string.Equals(p.Group.GID, regionShell, StringComparison.Ordinal));
-            using (ImRaii.Disabled(!userCanJoinMoreGroups || alreadyInRegionShell))
+            using (ImRaii.Disabled(alreadyInRegionShell))
             {
                 if (ImGui.Button($"Join {regionShellJoinString}", new Vector2(-1, 0)))
                 {
                     _publicSyncshellAliasToJoin = regionShell;
-                    _showRegionJoinError = false;
+                    _regionJoinError = null;
                     _showPublicSyncshellWarning = true;
                     ImGui.OpenPopup("Join Public Syncshell");
                 }
                 ElezenImgui.AttachTooltip(alreadyInRegionShell
                     ? "You are already a member of your home region Syncshell."
-                    : userCanJoinMoreGroups
-                        ? string.Format(CultureInfo.CurrentCulture, "Join the regional Snowcloak Syncshell for {0}.", regionName)
-                        : string.Format(CultureInfo.CurrentCulture, "You cannot join more than {0} Syncshells", ApiController.ServerInfo.MaxGroupsJoinedByUser));
+                    : string.Format(CultureInfo.CurrentCulture, "Join the regional Snowcloak Syncshell for {0}.", regionName));
             }
         }
         else
@@ -306,8 +292,8 @@ internal sealed class GroupPanel : IMediatorSubscriber
             ElezenImgui.AttachTooltip("Regional Syncshell is unavailable because your datacenter region could not be determined. Are you a GM..?");
         }
 
-        if (_showRegionJoinError)
-            ElezenImgui.ColouredWrappedText("The regional syncshell you're trying to join is either full and awaiting server expansion, or currently unavailable. Try again later!", ImGuiColors.DalamudRed);
+        if (_regionJoinError is { } error)
+            ElezenImgui.ColouredWrappedText(error, ImGuiColors.DalamudRed);
         
         
         DrawPublicSyncshellWarningModal();
@@ -352,16 +338,9 @@ internal sealed class GroupPanel : IMediatorSubscriber
 
     private void JoinRegionalSyncshell(string regionShell)
     {
-        _showRegionJoinError = false;
-        var joined = ApiController.GroupJoin(new(new GroupData(regionShell), "ByTheseGlyphsOurSyncshellGuarded")).Result;
-        if (joined)
-        {
+        _regionJoinError = ApiController.GroupJoinWithReason(new(new GroupData(regionShell), "ByTheseGlyphsOurSyncshellGuarded")).GetAwaiter().GetResult();
+        if (_regionJoinError == null)
             _syncShellToJoin = string.Empty;
-        }
-        else
-        {
-            _showRegionJoinError = true;
-        }
     }        
     
     private void DrawSyncshell(GroupFullInfoDto groupDto, List<Pair> pairsInGroup)

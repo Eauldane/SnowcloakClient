@@ -1,6 +1,8 @@
 using Snowcloak.API.Data;
 using Snowcloak.API.Dto.Group;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.Logging;
 using Snowcloak.Configuration.Models;
 using Snowcloak.Services.Mediator;
 using Snowcloak.WebAPI.SignalR.Utils;
@@ -117,6 +119,9 @@ public partial class ApiController
         return await _snowHub!.InvokeAsync<GroupDirectoryListingDto>(nameof(GroupDirectorySetListing), listing).ConfigureAwait(false);
     }
 
+    public Task<string?> GroupDirectoryJoinWithReason(GroupDto group)
+        => JoinSyncshellAsync(nameof(GroupDirectoryJoinWithReason), nameof(GroupDirectoryJoin), group);
+
     public async Task<bool> GroupDirectoryJoin(GroupDto group)
     {
         CheckConnection();
@@ -129,11 +134,38 @@ public partial class ApiController
         return await _snowHub!.InvokeAsync<List<BannedGroupUserDto>>(nameof(GroupGetBannedUsers), group).ConfigureAwait(false);
     }
 
+    public Task<string?> GroupJoinWithReason(GroupPasswordDto passwordedGroup)
+        => JoinSyncshellAsync(nameof(GroupJoinWithReason), nameof(GroupJoin), passwordedGroup);
+
     public async Task<bool> GroupJoin(GroupPasswordDto passwordedGroup)
     {
         CheckConnection();
-
         return await _snowHub!.InvokeAsync<bool>(nameof(GroupJoin), passwordedGroup).ConfigureAwait(false);
+    }
+
+    private async Task<string?> JoinSyncshellAsync(string methodName, string legacyMethodName, GroupDto group)
+    {
+        try
+        {
+            CheckConnection();
+            var hub = _snowHub!;
+            try
+            {
+                return await hub.InvokeAsync<string?>(methodName, group).ConfigureAwait(false);
+            }
+            catch (HubException ex) when (string.Equals(ex.Message,
+                $"Failed to invoke '{methodName}' due to an error on the server. HubException: Method does not exist.", StringComparison.Ordinal))
+            {
+                return await hub.InvokeAsync<bool>(legacyMethodName, group).ConfigureAwait(false)
+                    ? null
+                    : "This server rejected the join without providing a reason.";
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Unable to confirm syncshell join via {Method}", methodName);
+            return "Could not confirm the join. Check your syncshell list before retrying.";
+        }
     }
     
     public async Task GroupLeave(GroupDto group)

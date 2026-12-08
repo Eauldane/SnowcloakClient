@@ -322,17 +322,15 @@ public sealed class CommunitySyncshellWindow : WindowMediatorSubscriberBase, ISt
 
     private void TryJoinDirectoryEntry(GroupDirectoryEntryDto entry, string title)
     {
-        try
+        var error = _apiController.GroupDirectoryJoinWithReason(new GroupDto(entry.Group)).GetAwaiter().GetResult();
+        if (error != null)
         {
-            var joined = _apiController.GroupDirectoryJoin(new GroupDto(entry.Group)).Result;
-            _directoryStatus = joined
-                ? string.Format(CultureInfo.CurrentCulture, "Joined {0}.", title)
-                : string.Format(CultureInfo.CurrentCulture, "Could not join {0}.", title);
-            RefreshDirectoryResults();
+            _directoryStatus = error;
+            return;
         }
-        catch (AggregateException ex)
-        {
-            _directoryStatus = string.Format(CultureInfo.CurrentCulture, "Could not join {0}: {1}", title, ex.GetBaseException().Message);
-        }
+
+        RefreshDirectoryResults();
+        if (string.IsNullOrEmpty(_directoryStatus))
+            _directoryStatus = string.Format(CultureInfo.CurrentCulture, "Joined {0}.", title);
     }
 }

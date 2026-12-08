@@ -182,7 +182,6 @@ public sealed partial class InterfaceSettingsPanel
         {
             _configService.Update(c => c.ShowVisibleUsersSeparately = showVisibleSeparate);
         }
-        ElezenImgui.DrawHelpText("This will show all currently visible users in a special 'Visible' group in the main UI.");
 
         if (ImGui.Checkbox("Show visible syncshell users section", ref showVisibleSyncshellUsersSection))
         {
@@ -213,7 +212,6 @@ public sealed partial class InterfaceSettingsPanel
         {
             _configService.Update(c => c.ShowOfflineUsersSeparately = showOfflineSeparate);
         }
-        ElezenImgui.DrawHelpText("This will categorize users by their connection status in the main UI.");
 
         if (ImGui.Checkbox("Show player names", ref showCharacterNames))
         {
@@ -262,14 +260,12 @@ public sealed partial class InterfaceSettingsPanel
             _configService.Update(c => c.ProfilePopoutRight = profileOnRight);
             _mediator.Publish(new CompactUiChange(Vector2.Zero, Vector2.Zero));
         }
-        ElezenImgui.DrawHelpText("Will show profiles on the right side of the main UI");
 
         ImGui.SetNextItemWidth(250 * ImGuiHelpers.GlobalScale);
         if (ImGui.SliderFloat("Hover Delay", ref profileDelay, 1, 10))
         {
             _configService.Update(c => c.ProfileDelay = profileDelay);
         }
-        ElezenImgui.DrawHelpText("Delay until the profile should be displayed");
 
         if (!showProfiles)
         {

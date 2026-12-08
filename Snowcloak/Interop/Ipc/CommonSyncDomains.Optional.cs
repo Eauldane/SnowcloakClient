@@ -46,7 +46,14 @@ public sealed partial class CommonSyncDomains
         "status-displays" => _config.Current.StatusDisplaysProvider,
         "gpose" or "gpose-pose" or "gpose-world" => _config.Current.GposeProvider, _ => throw new ArgumentOutOfRangeException(nameof(domain)),
     };
-    public string ProviderPrefix(string domain) => CommonSyncProviderSelection.Resolve(ConfiguredProvider(domain), domain, _coordinator.Providers.Select(provider => provider.Manifest));
+    public string ProviderPrefix(string domain)
+    {
+        var configured = ConfiguredProvider(domain);
+        if (configured.Length == 0 && (domain == "gpose" || domain.StartsWith("gpose-", StringComparison.Ordinal))
+            && _optional.Available("gpose-pose"))
+            return string.Empty;
+        return CommonSyncProviderSelection.Resolve(configured, domain, _coordinator.Providers.Select(provider => provider.Manifest));
+    }
     public string ProviderName(string domain, string legacy)
     {
         var prefix = ProviderPrefix(domain);

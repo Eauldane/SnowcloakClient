@@ -187,6 +187,11 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         => ProviderCodec.DecodeCapture(_plugin.GetIpcSubscriber<ushort, ulong, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Capture.V1").InvokeFunc(index, generation, ProviderCodec.EncodeModuleIds(modules == null ? [1, 2, 3, 4, 5] : modules.ToImmutableArray())));
     public LocalResourceCapture CaptureResources(Provider p, ushort index, ulong generation)
         => ProviderCodec.DecodeResources(_plugin.GetIpcSubscriber<ushort, ulong, byte[]>($"{p.Manifest.IpcPrefix}.CaptureResources.V1").InvokeFunc(index, generation));
+    internal string[]? GetInstalledResourcePaths(Provider provider)
+    {
+        var catalog = _plugin.GetIpcSubscriber<string[]?>($"{provider.Manifest.IpcPrefix}.GetInstalledResourcePaths.V1");
+        return catalog.HasFunction ? catalog.InvokeFunc() : [];
+    }
     public LocalActorResult Spawn(Provider p, ulong request)
         => ActorOperationCodec.Decode(_plugin.GetIpcSubscriber<ulong, byte[]>($"{p.Manifest.IpcPrefix}.SpawnActor.V1").InvokeFunc(request));
     public byte[] Despawn(Provider p, ushort index, ulong generation, string operation, ulong request)

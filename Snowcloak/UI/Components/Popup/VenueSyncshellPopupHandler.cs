@@ -31,7 +31,7 @@ internal sealed class VenueSyncshellPopupHandler : IPopupHandler
     private bool _disableSoundsOnJoin;
     private bool _disableVfxOnJoin;
     private bool _isJoining;
-    private bool _joinFailed;
+    private string? _joinError;
     private VenueSyncshellPrompt? _prompt;
 
     public VenueSyncshellPopupHandler(UiFontService fontService, BbCodeRenderService bbCodeRenderService,
@@ -101,25 +101,25 @@ internal sealed class VenueSyncshellPopupHandler : IPopupHandler
         ImGui.Checkbox("Disable animations from this shell", ref _disableAnimationsOnJoin);
         ImGui.Checkbox("Disable VFX from this shell", ref _disableVfxOnJoin);
 
-        if (_joinFailed)
+        if (_joinError is { } error)
         {
-            ElezenImgui.ColouredWrappedText("Failed to join syncshell. Please try again.", ImGuiColors.DalamudRed);
+            ElezenImgui.ColouredWrappedText(error, ImGuiColors.DalamudRed);
         }
 
         using (ImRaii.Disabled(_isJoining))
         {
             if (ElezenImgui.ShowIconButton(FontAwesomeIcon.SignInAlt, _isJoining ? "Joining..." : "Join syncshell"))
             {
-                _joinFailed = false;
+                _joinError = null;
                 _isJoining = true;
                 var promptId = _prompt.PromptId;
                 var permissions = BuildInitialPermissions();
                 _ = Task.Run(async () =>
                 {
-                    var success = await _venueSyncshellService.JoinVenueShellAsync(promptId, permissions).ConfigureAwait(false);
+                    var joinError = await _venueSyncshellService.JoinVenueShellAsync(promptId, permissions).ConfigureAwait(false);
                     if (_prompt?.PromptId != promptId) return;
-                    _joinFailed = !success;
-                    _closeOnSuccess = success;
+                    _joinError = joinError;
+                    _closeOnSuccess = joinError == null;
                     _isJoining = false;
                 });
             }
@@ -134,7 +134,7 @@ internal sealed class VenueSyncshellPopupHandler : IPopupHandler
     public void Open(VenueSyncshellPrompt prompt)
     {
         _prompt = prompt;
-        _joinFailed = false;
+        _joinError = null;
         _isJoining = false;
         _closeOnSuccess = false;
         _disableAnimationsOnJoin = false;

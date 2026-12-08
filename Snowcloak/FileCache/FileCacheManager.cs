@@ -33,6 +33,7 @@ public sealed class FileCacheManager : IHostedService
     private readonly SemaphoreSlim _getCachesByPathsSemaphore = new(1, 1);
     private readonly IpcManager _ipcManager;
     private readonly ILogger<FileCacheManager> _logger;
+    private readonly InstalledResourceIndex _installedResources;
 
     public FileCacheManager(ILogger<FileCacheManager> logger, IpcManager ipcManager, SnowcloakConfigService configService, SnowMediator snowMediator, FileCacheIndex index)
     {
@@ -43,11 +44,32 @@ public sealed class FileCacheManager : IHostedService
         ArgumentNullException.ThrowIfNull(index);
 
         _logger = logger;
+        _installedResources = new(logger);
         _ipcManager = ipcManager;
         _configService = configService;
         _snowMediator = snowMediator;
         _index = index;
         _backgroundTasks = new BackgroundTaskTracker(logger);
+    }
+
+    internal async Task<Dictionary<string, InstalledResource>> FindInstalledResourcesAsync(IEnumerable<string> missingHashes, CancellationToken token)
+    {
+        if (!_ipcManager.Domains.UsesNativeResources) return [];
+        var hashes = missingHashes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (hashes.Count == 0) return [];
+
+        var domains = _ipcManager.Domains;
+        var catalog = await domains.GetInstalledResourcePathsAsync(token).ConfigureAwait(false);
+        while (catalog.Length != 0)
+        {
+            var matches = await _installedResources.FindAsync(catalog, hashes, token).ConfigureAwait(false);
+            var currentCatalog = await domains.GetInstalledResourcePathsAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (ReferenceEquals(catalog, currentCatalog) || catalog.SequenceEqual(currentCatalog, StringComparer.OrdinalIgnoreCase))
+                return matches;
+            catalog = currentCatalog;
+        }
+        return [];
     }
 
     private readonly ConcurrentDictionary<string, (long Ticks, long Length, string Path)> _resourceSources = new(StringComparer.OrdinalIgnoreCase);

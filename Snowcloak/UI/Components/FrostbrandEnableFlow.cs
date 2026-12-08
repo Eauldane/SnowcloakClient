@@ -26,6 +26,7 @@ public sealed class FrostbrandEnableFlow
         {
             if (requestedPairingEnabled && !pairingEnabled)
             {
+                _useUriangerText = RandomNumberGenerator.GetInt32(99) == 0;
                 _modalShown = true;
                 ImGui.OpenPopup("Enable Frostbrand pairing?");
             }
@@ -52,7 +53,6 @@ public sealed class FrostbrandEnableFlow
 
     private void DrawConsent(IDispatcher dispatcher)
     {
-        _useUriangerText = RandomNumberGenerator.GetInt32(99) == 0;
         if (!_useUriangerText) {
             ElezenImgui.WrappedText(
                     "Frostbrand is a system that, when opted-in to, shows other nearby users who've opted in that you're open to pairing.");

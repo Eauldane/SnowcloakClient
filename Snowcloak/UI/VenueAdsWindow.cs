@@ -249,7 +249,6 @@ public sealed class VenueAdsWindow : WindowMediatorSubscriberBase, IStaticWindow
     private void DrawHeader()
     {
         _fontService.BigText("Venue Advertisements");
-        ElezenImgui.ColouredWrappedText("Browse active venue ads or manage your own listings.", ImGuiColors.DalamudGrey);
         ImGui.Separator();
 
         if (!string.IsNullOrWhiteSpace(_statusMessage))

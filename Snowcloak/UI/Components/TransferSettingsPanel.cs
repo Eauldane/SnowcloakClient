@@ -126,8 +126,7 @@ public sealed class TransferSettingsPanel
         {
             _configService.Update(c => c.ShowTransferWindow = showTransferWindow);
         }
-        ElezenImgui.DrawHelpText($"The download window will show the current progress of outstanding downloads.{Environment.NewLine}{Environment.NewLine}"
-            + $"What do W/Q/P/E/D/U stand for?{Environment.NewLine}W = Waiting for Slot (see Maximum Parallel Downloads){Environment.NewLine}"
+        ElezenImgui.DrawHelpText($"W = Waiting for Slot (see Maximum Parallel Downloads){Environment.NewLine}"
             + $"Q = Queued on Server, waiting for queue ready signal{Environment.NewLine}"
             + $"P = Processing download (aka downloading){Environment.NewLine}"
             + $"E = Waiting for a local extraction slot{Environment.NewLine}"
@@ -198,7 +197,6 @@ public sealed class TransferSettingsPanel
         {
             _configService.Update(c => c.ShowUploading = showUploading);
         }
-        ElezenImgui.DrawHelpText("This will render an 'Uploading' text at the feet of the player that is in progress of uploading data.");
 
         ImGui.Unindent();
 
@@ -213,7 +211,6 @@ public sealed class TransferSettingsPanel
         {
             _configService.Update(c => c.ShowUploadingBigText = showUploadingBigText);
         }
-        ElezenImgui.DrawHelpText("This will render an 'Uploading' text in a larger font.");
         ImGui.Unindent();
 
         if (!showUploading)

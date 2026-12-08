@@ -1111,8 +1111,9 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
 
     private async Task JoinEventSyncshellAsync(RpEventDirectoryEntryDto entry)
     {
-        if (!await _api.GroupDirectoryJoin(new GroupDto(entry.Group)).ConfigureAwait(false))
-            throw new InvalidOperationException("Unable to join this syncshell. It may be full, closed, or no longer available.");
+        var error = await _api.GroupDirectoryJoinWithReason(new GroupDto(entry.Group)).ConfigureAwait(false);
+        if (error != null)
+            throw new InvalidOperationException(error);
     }
 
     private void DrawBannerImage(string bannerHash)

@@ -409,9 +409,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
 
         LogComputingLocalMissingFiles(Logger, applicationId);
 
-        Dictionary<string, string> modPaths;
-        List<FileReplacementData> missingFiles;
-        _fileHandler.ComputeMissingFiles(charaDataDownloadDto, out modPaths, out missingFiles);
+        var (modPaths, missingFiles) = await _fileHandler.ComputeMissingFilesAsync(charaDataDownloadDto, token).ConfigureAwait(false);
 
         using GameObjectHandler? tempHandler = await _characterHandler.TryCreateGameObjectHandler(chara.ObjectIndex).ConfigureAwait(false);
         if (tempHandler == null) return;

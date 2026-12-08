@@ -155,6 +155,7 @@ internal sealed partial class CharacterApplicationPipeline
 
         if (updateModdedPaths)
         {
+            Dictionary<string, InstalledResource> installedResources = [];
             List<FileReplacementData> toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken);
 
             if (toDownloadReplacements.Count > 0)
@@ -179,6 +180,13 @@ internal sealed partial class CharacterApplicationPipeline
                     toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken);
                 }
 
+                installedResources = await _fileDbManager.FindInstalledResourcesAsync(
+                    toDownloadReplacements.Select(file => file.Hash), downloadToken).ConfigureAwait(false);
+                if (installedResources.Count > 0)
+                {
+                    toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken, installedResources);
+                }
+
                 if (toDownloadReplacements.Count > 0)
                 {
                     LogDownloadingMissingFiles(_handler.PlayerName, updatedData);
@@ -189,7 +197,7 @@ internal sealed partial class CharacterApplicationPipeline
                     var toDownloadFiles = await _downloadManager.InitiateDownloadList(
                         _handler.CharaHandler!, toDownloadReplacements, downloadToken, revalidateMissing: true, repairContext: new Snowcloak.API.Dto.FileRepair.FileRepairRequest { Context = Snowcloak.API.Dto.FileRepair.FileRepairContext.Appearance, ContextId = Pair.UserData.UID, Audience = Pair.FileRepairAudience }).ConfigureAwait(false);
 
-                    if (!_playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(_handler, charaData, toDownloadFiles, affect: true))
+                    if (!_playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(_handler, charaData, toDownloadFiles, installedResources, affect: true))
                     {
                         PublishApplicationState(SnowcloakApplicationState.Blocked, "Blocked by performance limits.");
                         return;
@@ -205,7 +213,7 @@ internal sealed partial class CharacterApplicationPipeline
                         return;
                     }
 
-                    toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken);
+                    toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken, installedResources);
                     var blockingReplacements = toDownloadReplacements
                         .Where(replacement => !_downloadManager.IsHashForbidden(replacement.Hash))
                         .ToList();
@@ -227,7 +235,7 @@ internal sealed partial class CharacterApplicationPipeline
                 }
             }
 
-            if (!await _playerPerformanceService.CheckBothThresholds(_handler, charaData).ConfigureAwait(false))
+            if (!await _playerPerformanceService.CheckBothThresholds(_handler, charaData, installedResources).ConfigureAwait(false))
             {
                 PublishApplicationState(SnowcloakApplicationState.Blocked, "Blocked by performance limits.");
                 return;
@@ -458,7 +466,8 @@ internal sealed partial class CharacterApplicationPipeline
         }
     }
 
-    private List<FileReplacementData> TryCalculateModdedDictionary(CharacterData charaData, out Dictionary<(string GamePath, string? Hash), string> moddedDictionary, out Dictionary<string, long> moddedFileSizes, CancellationToken token)
+    private List<FileReplacementData> TryCalculateModdedDictionary(CharacterData charaData, out Dictionary<(string GamePath, string? Hash), string> moddedDictionary,
+        out Dictionary<string, long> moddedFileSizes, CancellationToken token, IReadOnlyDictionary<string, InstalledResource>? installedResources = null)
     {
         Stopwatch st = Stopwatch.StartNew();
         ConcurrentBag<FileReplacementData> missingFiles = [];
@@ -479,28 +488,31 @@ internal sealed partial class CharacterApplicationPipeline
             {
                 token.ThrowIfCancellationRequested();
                 var fileCache = _fileDbManager.GetFileCacheByHash(item.Hash, preferSubst: true);
-                if (fileCache != null)
+                var path = fileCache?.ResolvedFilepath;
+                var size = fileCache?.Size;
+                if (fileCache != null && string.IsNullOrEmpty(Path.GetExtension(path)))
                 {
-                    if (string.IsNullOrEmpty(new FileInfo(fileCache.ResolvedFilepath).Extension))
-                    {
-                        fileCache = _fileDbManager.MigrateFileHashToExtension(fileCache, SupportedFileTypes.GetCacheExtension(item.GamePaths));
-                    }
-                    _databaseService.RecordFileSeen(Pair.UserData.UID, item.Hash, DateTime.UtcNow);
-
-                    if (fileCache.Size is long size && size >= 0)
-                    {
-                        sizeByPath[fileCache.ResolvedFilepath] = size;
-                    }
-
-                    foreach (var gamePath in item.GamePaths)
-                    {
-                        outputDict[(gamePath, item.Hash)] = fileCache.ResolvedFilepath;
-                    }
+                    var migrated = _fileDbManager.MigrateFileHashToExtension(fileCache, SupportedFileTypes.GetCacheExtension(item.GamePaths));
+                    path = migrated.ResolvedFilepath;
+                    size = migrated.Size;
                 }
-                else
+                if (path == null && installedResources?.TryGetValue(item.Hash, out var installed) == true && installed.IsCurrent())
+                {
+                    path = installed.Path;
+                    size = installed.Size;
+                }
+                if (path == null)
                 {
                     LogMissingFile(item.Hash);
                     missingFiles.Add(item);
+                    return;
+                }
+
+                _databaseService.RecordFileSeen(Pair.UserData.UID, item.Hash, DateTime.UtcNow);
+                if (size is >= 0) sizeByPath[path] = size.Value;
+                foreach (var gamePath in item.GamePaths)
+                {
+                    outputDict[(gamePath, item.Hash)] = path;
                 }
             });
 

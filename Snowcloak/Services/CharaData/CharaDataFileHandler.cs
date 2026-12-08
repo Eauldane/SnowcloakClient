@@ -39,12 +39,13 @@ public sealed partial class CharaDataFileHandler : IDisposable
         _mareCharaFileDataFactory = new(fileCacheManager);
     }
 
-    internal void ComputeMissingFiles(CharaDataDownloadDto charaDataDownloadDto, out Dictionary<string, string> modPaths, out List<FileReplacementData> missingFiles)
+    internal async Task<(Dictionary<string, string> ModPaths, List<FileReplacementData> MissingFiles)> ComputeMissingFilesAsync(
+        CharaDataDownloadDto charaDataDownloadDto, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(charaDataDownloadDto);
 
-        modPaths = [];
-        missingFiles = [];
+        Dictionary<string, string> modPaths = [];
+        List<FileReplacementData> missingFiles = [];
         foreach (var file in charaDataDownloadDto.FileGamePaths)
         {
             var localCacheFile = _fileCacheManager.GetFileCacheByHash(file.HashOrFileSwap);
@@ -70,10 +71,19 @@ public sealed partial class CharaDataFileHandler : IDisposable
             }
         }
 
+        var installedResources = await _fileCacheManager.FindInstalledResourcesAsync(missingFiles.Select(file => file.Hash), token).ConfigureAwait(false);
+        missingFiles.RemoveAll(file =>
+        {
+            if (!installedResources.TryGetValue(file.Hash, out var installed) || !installed.IsCurrent()) return false;
+            foreach (var path in file.GamePaths) modPaths[path] = installed.Path;
+            return true;
+        });
+
         foreach (var swap in charaDataDownloadDto.FileSwaps)
         {
             modPaths[swap.GamePath] = swap.HashOrFileSwap;
         }
+        return (modPaths, missingFiles);
     }
 
     public async Task<CharacterData?> CreatePlayerData()

@@ -184,17 +184,20 @@ public partial class PlayerPerformanceService : DisposableMediatorSubscriberBase
         return passed;
     }
 
-    public async Task<bool> CheckBothThresholds(PairHandler pairHandler, CharacterData charaData)
+    internal async Task<bool> CheckBothThresholds(PairHandler pairHandler, CharacterData charaData, IReadOnlyDictionary<string, InstalledResource> installedResources)
     {
-        bool notPausedAfterVram = ComputeAndAutoPauseOnVRAMUsageThresholds(pairHandler, charaData, [], affect: true);
+        bool notPausedAfterVram = ComputeAndAutoPauseOnVRAMUsageThresholds(pairHandler, charaData, [], installedResources, affect: true);
         if (!notPausedAfterVram) return false;
-        bool notPausedAfterTris = await CheckTriangleUsageThresholds(pairHandler, charaData).ConfigureAwait(false);
+        bool notPausedAfterTris = await CheckTriangleUsageThresholds(pairHandler, charaData, installedResources).ConfigureAwait(false);
         if (!notPausedAfterTris) return false;
 
         return true;
     }
 
-    public async Task<bool> CheckTriangleUsageThresholds(PairHandler pairHandler, CharacterData charaData)
+    public Task<bool> CheckTriangleUsageThresholds(PairHandler pairHandler, CharacterData charaData)
+        => CheckTriangleUsageThresholds(pairHandler, charaData, null);
+
+    private async Task<bool> CheckTriangleUsageThresholds(PairHandler pairHandler, CharacterData charaData, IReadOnlyDictionary<string, InstalledResource>? installedResources)
     {
         ArgumentNullException.ThrowIfNull(pairHandler);
         ArgumentNullException.ThrowIfNull(charaData);
@@ -212,7 +215,7 @@ public partial class PlayerPerformanceService : DisposableMediatorSubscriberBase
 
         foreach (var hash in moddedModelHashes)
         {
-            triUsage += await Task.Run(() => _xivDataAnalyzer.GetTrianglesByHash(hash)).ConfigureAwait(false);
+            triUsage += await Task.Run(() => _xivDataAnalyzer.GetTrianglesByHash(hash, installedResources?.GetValueOrDefault(hash)?.Path)).ConfigureAwait(false);
         }
 
         pair.LastAppliedDataTris = triUsage;
@@ -273,7 +276,8 @@ public partial class PlayerPerformanceService : DisposableMediatorSubscriberBase
         return true;
     }
 
-    public bool ComputeAndAutoPauseOnVRAMUsageThresholds(PairHandler pairHandler, CharacterData charaData, IReadOnlyList<DownloadFileTransfer> toDownloadFiles, bool affect = false)
+    internal bool ComputeAndAutoPauseOnVRAMUsageThresholds(PairHandler pairHandler, CharacterData charaData,
+        IReadOnlyList<DownloadFileTransfer> toDownloadFiles, IReadOnlyDictionary<string, InstalledResource> installedResources, bool affect)
     {
         ArgumentNullException.ThrowIfNull(pairHandler);
         ArgumentNullException.ThrowIfNull(charaData);
@@ -302,7 +306,11 @@ public partial class PlayerPerformanceService : DisposableMediatorSubscriberBase
             else
             {
                 var fileEntry = _fileCacheManager.GetFileCacheByHash(hash, preferSubst: true);
-                if (fileEntry == null) continue;
+                if (fileEntry == null)
+                {
+                    if (installedResources.TryGetValue(hash, out var installed)) vramUsage += installed.Size;
+                    continue;
+                }
 
                 if (fileEntry.Size == null)
                 {

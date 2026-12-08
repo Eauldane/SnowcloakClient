@@ -28,18 +28,18 @@
       },
       "ElezenTools": {
         "type": "Direct",
-        "requested": "[15.568.0-dev.2, )",
-        "resolved": "15.568.0-dev.2",
-        "contentHash": "Doygl1WeW39YAkYA1MCSxPBaUBCscvMM84YSXEqZcOl0peSYEnJYZ8NQOyFz/Fxt4dbLm5z6QYh0QFcKz1B2kQ==",
+        "requested": "[15.599.0, )",
+        "resolved": "15.599.0",
+        "contentHash": "VRibX4cHmH5uN3E8oI/FlWzeXz+aU/6IQDNKqrh3/bBcKx3qt9K/0Ly+8XPGAQHowj28/D2aclb6D9DXBtZjhQ==",
         "dependencies": {
           "Microsoft.Extensions.Logging": "10.0.9"
         }
       },
       "ElezenTools.Core": {
         "type": "Direct",
-        "requested": "[15.568.0-dev.2, )",
-        "resolved": "15.568.0-dev.2",
-        "contentHash": "YYIALAEIOVHrQM4XiNmqhErOkuzgEhB7b8PXcY4Q4nS+Yj9eOLUTAOifm4zaMhhjXDyLCt56EPm9uM0dRWA2fQ==",
+        "requested": "[15.599.0, )",
+        "resolved": "15.599.0",
+        "contentHash": "NZ57iRLPXS1eJa32siy6pBs8YZ8Ae84tYg5nEWTwovj6dAFkZZPCMp0vW8i8sMuH9V+0KBXE6acfx8auMhlBAA==",
         "dependencies": {
           "Microsoft.Extensions.Logging.Abstractions": "10.0.9"
         }
@@ -52,21 +52,22 @@
       },
       "K4os.Compression.LZ4.Legacy": {
         "type": "Direct",
-        "requested": "[1.3.8, )",
-        "resolved": "1.3.8",
-        "contentHash": "+82CK5zXbGjMnVLm2JJpsSAz3+4CRcMmxUDOmehUh1bDjrmpnc5VHxB14hiV1lXtqe53lNI+O76BQvgWhgI66g==",
+        "requested": "[1.3.9, )",
+        "resolved": "1.3.9",
+        "contentHash": "9uaZ1HEFMXzISGVqubfCJfPv4vjNgQUgDX6B9cX2uTOLaeum4FpN/c8R8aawS83SfXrIaUpHkY1rMlgEedUAdQ==",
         "dependencies": {
-          "K4os.Compression.LZ4": "1.3.8"
+          "K4os.Compression.LZ4": "1.3.9"
         }
       },
       "K4os.Compression.LZ4.Streams": {
         "type": "Direct",
-        "requested": "[1.3.8, )",
-        "resolved": "1.3.8",
-        "contentHash": "P15qr8dZAeo9GvYbUIPEYFQ0MEJ0i5iqr37wsYeRC3la2uCldOoeCa6to0CZ1taiwxIV+Mk8NGuZi+4iWivK9w==",
+        "requested": "[1.3.9, )",
+        "resolved": "1.3.9",
+        "contentHash": "VEeWgPSUenQazaD1DoDj+rsT4ZShC3MLjJXlp7hTElhQCav456E2KOLJ4SZKNac7lugiQpmhScmBsa0clJtUhw==",
         "dependencies": {
-          "K4os.Compression.LZ4": "1.3.8",
-          "K4os.Hash.xxHash": "1.0.8"
+          "K4os.Compression.LZ4": "1.3.9",
+          "K4os.Hash.xxHash": "1.0.8",
+          "System.IO.Pipelines": "11.0.0"
         }
       },
       "MemoryPack": {
@@ -121,9 +122,9 @@
       },
       "Meziantou.Analyzer": {
         "type": "Direct",
-        "requested": "[3.0.341, )",
-        "resolved": "3.0.341",
-        "contentHash": "zpogT6IwYBgNRa9+oETzs7aTU6Te3M/Osdkk/HN1TlJTDjz9dZwoUgh/yWqovT3jTofQGGLB1JqEK8I4uA6+yA=="
+        "requested": "[3.0.344, )",
+        "resolved": "3.0.344",
+        "contentHash": "SoujFQ4sDV+tx0NzVKq6mfjpguPJHySmylKoSJvh/FlHc38Dd4R43a9kNF1zH8inxtB40pzkbgUuk5Sk2l3PWA=="
       },
       "Microsoft.AspNetCore.SignalR.Client": {
         "type": "Direct",
@@ -207,21 +208,21 @@
       },
       "Snowcloak.API": {
         "type": "Direct",
-        "requested": "[6.0.0, )",
-        "resolved": "6.0.0",
-        "contentHash": "uVPBB89LyuDcWHZzfJ1aPjZ7k0xgs4L70txdCiiZb+gCYhQrfsYLegI8KWXmpTzsc+n40EDaB4GXptaqBGV1ag==",
+        "requested": "[6.0.1, )",
+        "resolved": "6.0.1",
+        "contentHash": "hxHPFcvgyARxHSpaD2ES7Qlu964Bn0V2xSZW1sRLtOusBXeQegt5bjGaP0vVX/oXGuH00oHy26T6K2Mk4tWhkg==",
         "dependencies": {
           "Blake3.Native": "3.0.2",
           "MessagePack": "4.0.0",
           "MessagePack.Annotations": "4.0.0",
-          "Snowcloak.CommonSpec": "0.3.0-dev.6"
+          "Snowcloak.CommonSpec": "1.0.1-dev.1"
         }
       },
       "Snowcloak.CacheFile": {
         "type": "Direct",
-        "requested": "[6.0.0-dev.4, )",
-        "resolved": "6.0.0-dev.4",
-        "contentHash": "axmZ7STgYx3pO3cuoLdbMKpoAT7nkPxJzfmgxVqsz+SLsaHUue9yhBWpdCF6ST6MM8IVi6shjdb9vnXnjMFbKw==",
+        "requested": "[6.0.0, )",
+        "resolved": "6.0.0",
+        "contentHash": "AzcXuCDV/xC/EAaM1J52MAakTunfq5V9wpdrk9Lro165kKdwbesf/wCS9ktOusJnvNgHGFD7fLJDHEUYkml7sw==",
         "dependencies": {
           "Blake3.Native": "3.0.2",
           "K4os.Compression.LZ4.Streams": "1.3.8",
@@ -230,12 +231,12 @@
       },
       "Snowcloak.CommonSpec": {
         "type": "Direct",
-        "requested": "[1.0.1-dev.1, )",
-        "resolved": "1.0.1-dev.1",
-        "contentHash": "unValtg6Pzt9enVbEacpKJ8k3liWfn9ogXb8t9fDuQ+Y+W/JbCwqfvBIcKtrZA1QXOGJFolKD3ECsJBHZwFLyA==",
+        "requested": "[1.0.1.1, )",
+        "resolved": "1.0.1.1",
+        "contentHash": "uX58toiA4T9UDn72hsI1JMbiJes5NTgYMemDof+uSag9WKEcBMVifxOHsLVeAMC3oEfA5r7ZMU/u1jeUY0rfVw==",
         "dependencies": {
           "Blake3.Native": "3.0.2",
-          "MessagePack": "4.0.0-rc.1"
+          "MessagePack": "4.0.0"
         }
       },
       "Snowcloak.Ipc": {
@@ -293,8 +294,8 @@
       },
       "K4os.Compression.LZ4": {
         "type": "Transitive",
-        "resolved": "1.3.8",
-        "contentHash": "LhwlPa7c1zs1OV2XadMtAWdImjLIsqFJPoRcIWAadSRn0Ri1DepK65UbWLPmt4riLqx2d40xjXRk0ogpqNtK7g=="
+        "resolved": "1.3.9",
+        "contentHash": "fcOY8oIhQu8NtFUZzylSziWi3Dhjm1pfVGu2ocEwASBVlayYrqd/ltdyPaSotaA9izk9vQEQvNG91ICNZ0p+vg=="
       },
       "K4os.Hash.xxHash": {
         "type": "Transitive",
@@ -713,6 +714,11 @@
         "resolved": "9.0.8",
         "contentHash": "5TJUS9EIYrp0VEcm06EPYxXmLmsVUakewFnM/CAxQfvlasI9fGkTKM9afSf2dodZcMCzFna/o7Fn+gYRt3uTiA=="
       },
+      "System.IO.Pipelines": {
+        "type": "Transitive",
+        "resolved": "11.0.0",
+        "contentHash": "F3biHUDT5JWIKhEcZrRjKuYy7XGZOe3GOU2N6rSOQeZBx+Ko/PY7K+VaC3BwD+ofQ9k0MXIhEB7uqJSRkZAkQQ=="
+      },
       "System.Numerics.Tensors": {
         "type": "Transitive",
         "resolved": "9.0.0",
@@ -736,12 +742,12 @@
       "snowcloak.core": {
         "type": "Project",
         "dependencies": {
-          "ElezenTools.Core": "[15.568.0-dev.2, )",
+          "ElezenTools.Core": "[15.599.0, )",
           "HtmlAgilityPack": "[1.13.1, )",
           "MemoryPack": "[1.22.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
-          "Snowcloak.API": "[6.0.1-dev.27, )",
-          "Snowcloak.CommonSpec": "[1.0.1-dev.1, )"
+          "Snowcloak.API": "[6.0.1, )",
+          "Snowcloak.CommonSpec": "[1.0.1.1, )"
         }
       },
       "snowcloak.game": {
@@ -758,7 +764,7 @@
           "Microsoft.Data.Sqlite": "[10.0.15, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )",
-          "Snowcloak.CacheFile": "[6.0.0-dev.4, )",
+          "Snowcloak.CacheFile": "[6.0.0, )",
           "Snowcloak.Core": "[1.0.0, )"
         }
       }

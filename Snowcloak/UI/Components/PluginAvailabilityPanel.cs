@@ -117,16 +117,11 @@ public sealed class PluginAvailabilityPanel
 
     public bool DrawIntro()
     {
-        foreach (var provider in RequiredProviders)
-            DrawProvider(provider, showLabel: true);
-        foreach (var provider in OptionalProviders)
-            DrawProvider(provider, showLabel: true);
-
         var domains = _ipcManager.Domains;
         var resourceAvailable = Resource.IsAvailable(domains);
         var appearanceAvailable = Appearance.IsAvailable(domains);
         using (_fontService.UidFont.Push())
-            ImGui.TextColored(SnowcloakColours.OnlineBlue, "REQUIRED TYPES");
+            ImGui.TextColored(SnowcloakColours.OnlineBlue, "Required plugins");
 
         if (ImGui.BeginTable("##requiredPlugins", 2,
                 ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.PadOuterX))
@@ -140,9 +135,9 @@ public sealed class PluginAvailabilityPanel
 
         ImGuiHelpers.ScaledDummy(7);
         using (_fontService.UidFont.Push())
-            ImGui.TextColored(ImGuiColors.DalamudGrey, "OPTIONAL COMPATIBILITY PLUGINS");
+            ImGui.TextColored(ImGuiColors.DalamudGrey, "Optional plugins");
         ImGui.TextColored(SnowcloakColours.CompactTextMuted,
-            "These plugins are commonly used and provide extra options to allow characters to be seen as intended. Installing them is highly recommended!");
+            "Optional plugins enable additional features.");
 
         if (ImGui.BeginTable("##optionalPlugins", 3,
                 ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.PadOuterX))
@@ -156,7 +151,7 @@ public sealed class PluginAvailabilityPanel
         if (!ready)
         {
             ImGuiHelpers.ScaledDummy(4);
-            CharaDataHubCard.Error("Select available Appearance and Resource providers.");
+            CharaDataHubCard.Error("Install and enable Weave, or both Penumbra and Glamourer, to continue.");
         }
 
         return ready;

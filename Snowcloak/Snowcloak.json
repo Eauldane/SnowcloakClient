@@ -11,7 +11,6 @@
   "IconUrl": "https://raw.githubusercontent.com/Eauldane/SnowcloakClient/refs/heads/main/Snowcloak/images/logo.png",
   "RepoUrl": "https://github.com/Eauldane/SnowcloakClient",
   "CanUnloadAsync": true,
-  "Changelog": "Snowcloak 6.0 adds CommonSync support and improves reconnects, pair requests and syncshells. Open What's New in Snowcloak for release notes.",
   "DalamudApiLevel": 15,
   "MakeZip": false
 }

@@ -122,7 +122,7 @@ public sealed class ProfileWebClient : IDisposable
         {
             if (Failure == null && (!Ready || !Attached) && DateTime.UtcNow - _started > TimeSpan.FromSeconds(30))
                 Failure = "The designer did not finish starting. Your draft is retained; retry the builder.";
-            return !Connected ? "Starting the web profile builder..." : !Ready ? "Loading the designer page..." : !Attached ? "Attaching the designer to the game window…" : PresentationStatus;
+            return !Connected ? "Starting the web profile builder..." : !Ready ? "Loading the designer page..." : !Attached ? "Attaching the designer to the game window..." : PresentationStatus;
         }
     }
 

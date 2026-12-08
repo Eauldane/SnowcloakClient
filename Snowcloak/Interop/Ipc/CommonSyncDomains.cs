@@ -171,6 +171,18 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         return result;
     });
 
+    internal async Task<string[]> GetInstalledResourcePathsAsync(CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var paths = await _framework.RunOnFrameworkThread(() => _coordinator.Find(ResourceProvider, "resources") is { } provider
+                ? _coordinator.GetInstalledResourcePaths(provider) : []).ConfigureAwait(false);
+            if (paths != null) return paths;
+            await Task.Delay(TimeSpan.FromMilliseconds(250), token).ConfigureAwait(false);
+        }
+    }
+
     public async Task ApplyLocalAsync(ILogger logger, string owner, IGameObjectHandle target, Dictionary<string, string> paths, string? metadata, string? appearance,
         Guid applicationId, CancellationToken token, byte[]? savedAppearance, MetadataBody? savedMetadata)
     {

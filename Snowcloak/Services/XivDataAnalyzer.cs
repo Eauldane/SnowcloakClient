@@ -169,7 +169,7 @@ public sealed class XivDataAnalyzer
         return output;
     }
 
-    public long GetTrianglesByHash(string hash)
+    public long GetTrianglesByHash(string hash, string? installedPath = null)
     {
         if (_configService.Current.TriangleDictionary.TryGetValue(hash, out var cachedTris) && cachedTris > 0)
             return cachedTris;
@@ -177,11 +177,10 @@ public sealed class XivDataAnalyzer
         if (_failedCalculatedTris.Contains(hash, StringComparer.Ordinal))
             return 0;
 
-        var path = _fileCacheManager.GetFileCacheByHash(hash, preferSubst: true);
-        if (path == null || !path.ResolvedFilepath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+        var cachedPath = _fileCacheManager.GetFileCacheByHash(hash, preferSubst: true)?.ResolvedFilepath;
+        var filePath = cachedPath ?? installedPath;
+        if (filePath == null || (cachedPath != null && !cachedPath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)))
             return 0;
-
-        var filePath = path.ResolvedFilepath;
 
         try
         {

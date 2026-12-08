@@ -71,19 +71,20 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
         return Task.CompletedTask;
     }
 
-    public async Task<bool> JoinVenueShellAsync(Guid promptId, GroupUserPermissions initialPermissions = default)
+    public async Task<string?> JoinVenueShellAsync(Guid promptId, GroupUserPermissions initialPermissions = default)
     {
         VenueSyncshellPrompt prompt;
         lock (_syncRoot)
         {
             if (_activePrompt == null || _activePrompt.PromptId != promptId)
-                return false;
+                return "This venue prompt is no longer active.";
 
             // Reject a second concurrent join for the same prompt (e.g. a double-clicked button).
             if (_joinPhase == VenueJoinPhase.Joining)
-                return false;
+                return "A join is already in progress.";
 
-            if (!_currentLocation.HasValue || !IsSamePlot(_currentLocation.Value, _activePrompt.Location)) return false;
+            if (!_currentLocation.HasValue || !IsSamePlot(_currentLocation.Value, _activePrompt.Location))
+                return "You have left the venue.";
             prompt = _activePrompt;
             _joinPhase = VenueJoinPhase.Joining;
         }
@@ -100,13 +101,13 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
                 }
             }
 
-            return true;
+            return null;
         }
 
         try
         {
-            var joined = await _apiController.GroupJoin(prompt.Venue.JoinInfo).ConfigureAwait(false);
-            if (joined)
+            var error = await _apiController.GroupJoinWithReason(prompt.Venue.JoinInfo).ConfigureAwait(false);
+            if (error == null)
             {
                 LogVenueSyncshellJoined(Logger, joinGroupId, prompt.Venue.VenueName);
                 await ApplyInitialPermissionsAsync(prompt, initialPermissions).ConfigureAwait(false);
@@ -135,13 +136,13 @@ public sealed partial class VenueSyncshellService : DisposableMediatorSubscriber
                 RevertToPromptedPhase(promptId);
             }
 
-            return joined;
+            return error;
         }
         catch (Exception ex)
         {
             LogVenueSyncshellJoinFailed(Logger, ex, joinGroupId);
             RevertToPromptedPhase(promptId);
-            return false;
+            return "Could not confirm the join. Check your syncshell list before retrying.";
         }
     }
 

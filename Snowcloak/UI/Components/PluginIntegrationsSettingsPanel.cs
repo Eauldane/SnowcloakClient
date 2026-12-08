@@ -42,8 +42,7 @@ public sealed class PluginIntegrationsSettingsPanel
 
     public void Draw()
     {
-        ElezenImgui.WrappedText("Review what each companion plugin has requested, approve only the capabilities you want it to use, and inspect its current activity.");
-        ElezenImgui.DrawHelpText("New plugins start without permissions. A plugin can query its current grant and is notified whenever you change it.");
+        ElezenImgui.WrappedText("New plugins start without permissions. Choose which capabilities each plugin can use.");
 
         if (DateTimeOffset.UtcNow >= _nextRefreshUtc)
         {
