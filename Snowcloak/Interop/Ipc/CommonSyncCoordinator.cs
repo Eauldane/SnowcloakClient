@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CommonSync.Contracts;
 using Dalamud.Plugin;
@@ -153,28 +155,47 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         }
         catch (Exception error) { completion.TrySetException(error); }
     }
-    public async Task<ApplyResult> Call(Provider provider, string lease, ulong request, Func<byte[]> invoke, CancellationToken token, bool release = false)
+    public async Task<ApplyResult> Call(Provider provider, string lease, ulong request, Func<byte[]> invoke, CancellationToken token,
+        bool release = false, [CallerMemberName] string operation = "")
     {
         var key = (provider.Token, lease, request);
         var completion = new TaskCompletionSource<ApplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = Stopwatch.GetTimestamp();
+        double frameworkWaitMs = 0;
+        double invokeMs = 0;
         var initial = await _framework.RunOnFrameworkThread(() =>
         {
+            frameworkWaitMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             token.ThrowIfCancellationRequested();
             if (!_providers.ContainsKey(provider.Token)) throw new InvalidOperationException("CommonSync provider is unavailable.");
             _pending.Add(key, completion);
+            var invoking = Stopwatch.GetTimestamp();
             try { return ProviderCodec.DecodeResult(invoke()); }
             catch { _pending.Remove(key); throw; }
+            finally { invokeMs = Stopwatch.GetElapsedTime(invoking).TotalMilliseconds; }
         }).ConfigureAwait(false);
+        var waiting = Stopwatch.GetTimestamp();
         try
         {
             if (initial.RequestId != request && !(release && initial.RequestId == 0 && initial.Outcome == ApplyOutcome.Released)) throw new InvalidDataException("Provider returned a different request ID.");
             var result = initial.Outcome == ApplyOutcome.Submitted
                 ? await completion.Task.WaitAsync(TimeSpan.FromSeconds(60), token).ConfigureAwait(false) : initial;
             if (result.Modules.Any(module => !module.UnsupportedFeatures.IsDefaultOrEmpty || module.Outcome != (release ? ApplyOutcome.Released : ApplyOutcome.Applied)) || result.Outcome != (release ? ApplyOutcome.Released : ApplyOutcome.Applied))
-                throw new InvalidOperationException($"CommonSync operation {result.Outcome}: {string.Join("; ", result.Issues.Select(i => i.Detail))}");
+            {
+                var message = $"CommonSync operation {result.Outcome}: {string.Join("; ", result.Issues.Select(i => i.Detail))}";
+                if (result.Outcome == ApplyOutcome.Unsupported) throw new CommonSyncUnsupportedException(message);
+                throw new InvalidOperationException(message);
+            }
             return result;
         }
-        finally { await _framework.RunOnFrameworkThread(() => _pending.Remove(key)).ConfigureAwait(false); }
+        finally
+        {
+            var completionMs = initial.Outcome == ApplyOutcome.Submitted ? Stopwatch.GetElapsedTime(waiting).TotalMilliseconds : 0;
+            if (frameworkWaitMs + invokeMs + completionMs >= 1000)
+                _logger.LogWarning("Slow CommonSync provider {Provider} {Operation} request {Request}: framework {FrameworkMs:F0} ms, IPC {InvokeMs:F0} ms, completion wait {CompletionMs:F0} ms",
+                    provider.Manifest.IpcPrefix, operation, request, frameworkWaitMs, invokeMs, completionMs);
+            await _framework.RunOnFrameworkThread(() => _pending.Remove(key)).ConfigureAwait(false);
+        }
     }
     public byte[] Apply(Provider p, ushort index, ulong generation, string lease, LocalApply apply)
         => _plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Apply.V1").InvokeFunc(index, generation, lease, ProviderCodec.Encode(apply));

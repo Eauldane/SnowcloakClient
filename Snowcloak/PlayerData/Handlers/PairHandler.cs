@@ -96,12 +96,12 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         _databaseService = databaseService;
 
         _reverter = new CharacterReverter(this, Logger, Pair, _appliedState, _ipcManager, _dalamudUtil,
-            _gameObjectHandlerFactory, _backgroundTasks, _runtimeCts, _applicationFlight, _downloadFlight);
+            _gameObjectHandlerFactory, _backgroundTasks, _runtimeCts, _applicationFlight, _downloadFlight, _applicationGate);
         _pipeline = new CharacterApplicationPipeline(this, Logger, Mediator, Pair, _appliedState, _backgroundTasks,
             _runtimeCts, _applicationFlight, _downloadFlight, _applicationGate, _downloadManager, _playerPerformanceService,
             _ipcManager, new ApplyGameState(_dalamudUtil), _fileDbManager, _databaseService, _gameObjectHandlerFactory, modNullificationService,
             usageStatisticsService, applicationAdmissionController);
-        _tracker = new PairVisibilityTracker(this, Logger, Mediator, Pair, _appliedState, _backgroundTasks, _downloadFlight,
+        _tracker = new PairVisibilityTracker(this, Logger, Mediator, Pair, _appliedState, _backgroundTasks,
             _visibilityService, _dalamudUtil, _gameObjectHandlerFactory, _notesStore, _ipcManager);
 
         _visibilityService.StartTracking(Pair.Ident);
@@ -110,11 +110,10 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
 
         Mediator.Subscribe<ZoneSwitchStartMessage>(this, (_) =>
         {
-            _downloadFlight.Cancel();
+            StopVisibleApplication();
             _reverter.QueueClearPlayerScopedOptionalData(Guid.NewGuid());
             _charaHandler?.Invalidate();
             RearmVisibilityTracking();
-            IsVisible = false;
         });
         Mediator.Subscribe<PenumbraInitializedMessage>(this, (_) =>
         {
@@ -226,6 +225,16 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     internal CharacterReverter Reverter => _reverter;
 
     internal void RearmVisibilityTracking() => _visibilityService.RearmTracking(Pair.Ident);
+
+    internal void StopVisibleApplication()
+    {
+        IsVisible = false;
+        _downloadFlight.Cancel();
+        _applicationFlight.Cancel();
+        if (_ipcManager.Domains.UsesNativeResources
+            && (_appliedState.CachedData?.ResourceData.Count > 0 || Pair.LastReceivedCharacterData?.ResourceData.Count > 0))
+            _appliedState.RequireModRecovery();
+    }
 
     internal void ResetModRecoveryRetry()
         => Volatile.Write(ref _modRecoveryRetryAttempt, 0);
@@ -356,7 +365,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             && !forceApplyCustomization
             && !forceApplyMods)
         {
-            Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, SnowcloakApplicationState.Applied));
+            _pipeline.PublishCachedApplicationState();
             return;
         }
 
@@ -569,6 +578,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     {
         _applicationFlight.Cancel(); _downloadFlight.Cancel();
         _dataReceivedInDowntime = null;
+        _appliedState.UnsupportedAppearances = _appliedState.UnsupportedAppearances.Clear();
         _appliedState.CachedData = null; _appliedState.RequireModRecovery();
     }
 

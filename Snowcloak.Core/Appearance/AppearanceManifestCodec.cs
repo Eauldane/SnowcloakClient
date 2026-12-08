@@ -71,7 +71,7 @@ public static class AppearanceManifestCodec
             {
                 case ManifestSectionId.Appearance:
                     data.AppearanceData = DomainState.Split(payload, true);
-                    data.GlamourerData = data.AppearanceData.ToDictionary(p => p.Key, p => AppearanceSourceCodec.Encode(AppearanceState.Decode(p.Value, p.Key), validateReader: false));
+                    data.GlamourerData = data.AppearanceData.ToDictionary(p => p.Key, p => AppearanceSourceCodec.Encode(AppearanceState.Decode(p.Value, p.Key)));
                     break;
                 case ManifestSectionId.Resource:
                     data.ResourceData = DomainState.Split(payload, false);

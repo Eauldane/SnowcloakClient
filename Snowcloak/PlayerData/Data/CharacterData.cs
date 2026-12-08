@@ -86,7 +86,7 @@ public class CharacterData
                 [new(new ResourcesBody(p.Value.SelectMany(f => f.GamePaths.Select(path => new ResourceBinding(path,
                     f.FileSwapPath.Length == 0 ? (ResourceTarget)new ContentTarget(ContentHash.Parse(f.Hash)) : new SwapTarget(f.FileSwapPath)))).ToImmutableArray())),
                  new(CanonicalCodec.DecodeBody(ModuleId.Metadata, ResourceMetadata[p.Key]))])).Encode()),
-            GlamourerData = AppearanceData.ToDictionary(p => p.Key, p => Snowcloak.Core.Appearance.AppearanceSourceCodec.Encode(AppearanceState.Decode(p.Value, p.Key), validateReader: false)),
+            GlamourerData = AppearanceData.ToDictionary(p => p.Key, p => Snowcloak.Core.Appearance.AppearanceSourceCodec.Encode(AppearanceState.Decode(p.Value, p.Key))),
             ManipulationData = ResourceMetadata.TryGetValue(ObjectKind.Player, out var metadata) ? Snowcloak.Core.Appearance.ResourceSourceCodec.Encode((MetadataBody)CanonicalCodec.DecodeBody(ModuleId.Metadata, metadata)) : string.Empty,
             HeelsData = HeelsData,
             CustomizePlusData = OptionalData.Where(p => p.Value.ContainsKey(SyncDomain.Morphs)).ToDictionary(p => p.Key, p => "CSS1:" + Convert.ToBase64String(p.Value[SyncDomain.Morphs])),

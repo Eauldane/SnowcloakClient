@@ -27,12 +27,13 @@ internal sealed class CharacterReverter
     private readonly CancellationTokenSource _runtimeCts;
     private readonly SingleFlightCts _applicationFlight;
     private readonly SingleFlightCts _downloadFlight;
+    private readonly SemaphoreSlim _applicationGate;
     private long _lastAppearanceSummaryTimestamp;
 
     public CharacterReverter(PairHandler handler, ILogger logger, Pair pair, PairAppliedState appliedState,
         IpcManager ipcManager, DalamudUtilService dalamudUtil, GameObjectHandlerFactory gameObjectHandlerFactory,
         BackgroundTaskTracker backgroundTasks, CancellationTokenSource runtimeCts,
-        SingleFlightCts applicationFlight, SingleFlightCts downloadFlight)
+        SingleFlightCts applicationFlight, SingleFlightCts downloadFlight, SemaphoreSlim applicationGate)
     {
         _handler = handler;
         Logger = logger;
@@ -45,6 +46,7 @@ internal sealed class CharacterReverter
         _runtimeCts = runtimeCts;
         _applicationFlight = applicationFlight;
         _downloadFlight = downloadFlight;
+        _applicationGate = applicationGate;
     }
 
     public nint GetPlayerScopedOptionalCleanupAddress()
@@ -84,8 +86,15 @@ internal sealed class CharacterReverter
             using var scope = Logger.BeginScope("{ApplicationId}", applicationId);
             try
             {
-                await ClearPlayerScopedOptionalDataAsync(address, ct).ConfigureAwait(false);
+                await _applicationGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (!_handler.IsVisible)
+                        await ClearPlayerScopedOptionalDataAsync(address, ct).ConfigureAwait(false);
+                }
+                finally { _applicationGate.Release(); }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 Logger.LogWarning(ex, "Failed to clear player-scoped optional data for {alias}", Pair.UserData.AliasOrUID);
@@ -141,15 +150,27 @@ internal sealed class CharacterReverter
         _appliedState.LastPlayerScopedOptionalAddress = nint.Zero;
     }
 
-    public void UndoApplication(Guid applicationId = default)
+    public void UndoApplication(Guid applicationId = default, bool onlyWhileInvisible = false)
     {
-        _ = _backgroundTasks.Run(async () =>
+        _ = _backgroundTasks.Run(async ct =>
         {
-            await UndoApplicationAsync(applicationId).ConfigureAwait(false);
-        }, nameof(UndoApplication));
+            if (!onlyWhileInvisible)
+            {
+                await UndoApplicationAsync(applicationId).ConfigureAwait(false);
+                return;
+            }
+
+            await _applicationGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!_handler.IsVisible)
+                    await UndoApplicationAsync(applicationId, cancelApplication: false).ConfigureAwait(false);
+            }
+            finally { _applicationGate.Release(); }
+        }, nameof(UndoApplication), _runtimeCts.Token);
     }
 
-    public async Task UndoApplicationAsync(Guid applicationId = default)
+    public async Task UndoApplicationAsync(Guid applicationId = default, bool cancelApplication = true)
     {
         using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter();
         Logger.LogDebug($"Undoing application of {Pair.UserPair}");
@@ -164,8 +185,11 @@ internal sealed class CharacterReverter
         try
         {
             using var scope = Logger.BeginScope("{ApplicationId}", applicationId);
-            _applicationFlight.Cancel();
-            _downloadFlight.Cancel();
+            if (cancelApplication)
+            {
+                _applicationFlight.Cancel();
+                _downloadFlight.Cancel();
+            }
             await _ipcManager.Domains.ReleaseAsync(Pair.UserData.UID).ConfigureAwait(false);
 
             Logger.LogDebug("Removing Temp Collection for {name} ({user})", name, Pair.UserPair);

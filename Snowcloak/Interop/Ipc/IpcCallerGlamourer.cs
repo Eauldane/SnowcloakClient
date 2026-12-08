@@ -2,6 +2,7 @@ using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
 using Glamourer.Api.Helpers;
 using Glamourer.Api.IpcSubscribers;
+using Glamourer.Api.Enums;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Configuration.Models;
 using Snowcloak.PlayerData.Handlers;
@@ -185,10 +186,17 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
             token.ThrowIfCancellationRequested();
             if (actor.Address != handler.Address || !isCurrent()) throw new InvalidOperationException("Appearance actor changed.");
             var result = _glamourerApplyAll.Invoke(payload, actor.ObjectIndex, LockCode);
-            if (result != Glamourer.Api.Enums.GlamourerApiEc.Success && result != Glamourer.Api.Enums.GlamourerApiEc.NothingDone)
+            if (result is GlamourerApiEc.ActorNotHuman or GlamourerApiEc.InvalidState
+                || (result == GlamourerApiEc.ActorNotFound && HasNonhumanCustomization(prepared)))
+                throw new CommonSyncUnsupportedException($"Glamourer could not apply this appearance ({result}).");
+            if (result is not (GlamourerApiEc.Success or GlamourerApiEc.NothingDone))
                 throw new InvalidOperationException($"Appearance application was rejected: {result}.");
         }, token).ConfigureAwait(false);
     }
+
+    private static bool HasNonhumanCustomization(JObject prepared)
+        => prepared["Customize"] is JObject customization
+            && (customization["Array"] != null || customization.Value<long>("ModelId") != 0);
 
     public async Task ApplyLegacyCommonSyncAsync(ILogger logger, IGameObjectHandle handler, string source, Guid applicationId, CancellationToken token, Func<bool> isCurrent)
     {
@@ -210,7 +218,7 @@ public sealed partial class IpcCallerGlamourer : DisposableMediatorSubscriberBas
         if (actor?.ObjectIndex != index) return;
         var unlocked = _glamourerUnlock.Invoke(index, LockCode);
         var result = _glamourerRevert.Invoke(index, LockCode);
-        if (result != Glamourer.Api.Enums.GlamourerApiEc.Success && result != Glamourer.Api.Enums.GlamourerApiEc.NothingDone)
+        if (result is not (GlamourerApiEc.Success or GlamourerApiEc.NothingDone or GlamourerApiEc.ActorNotFound))
             throw new InvalidOperationException($"Appearance release was rejected: {result}.");
     });
 

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using CharacterData = Snowcloak.API.Data.CharacterData;
 using ObjectKind = Snowcloak.API.Data.Enum.ObjectKind;
 
@@ -10,6 +11,7 @@ public sealed class PairAppliedState
     private int _modRecoveryGeneration;
 
     public CharacterData? CachedData { get; set; }
+    public ImmutableDictionary<ObjectKind, string> UnsupportedAppearances { get; set; } = ImmutableDictionary<ObjectKind, string>.Empty;
     public Dictionary<ObjectKind, Guid?> CustomizeIds { get; } = [];
     public nint LastKnownPlayerAddress { get; set; } = nint.Zero;
     public nint LastPlayerScopedOptionalAddress { get; set; } = nint.Zero;

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
 using Snowcloak.Interop.Ipc;
 using Snowcloak.PlayerData.Data;
 using Snowcloak.Core.Appearance;
@@ -81,7 +82,7 @@ public sealed partial class ModApplicator
             or PlayerChanges.Moodles
             or PlayerChanges.Pet;
 
-    public async Task ApplyKindAsync(ILogger logger, IGameObjectHandle handle, ObjectKind kind, IReadOnlyCollection<PlayerChanges> changes,
+    public async Task<string?> ApplyKindAsync(ILogger logger, IGameObjectHandle handle, ObjectKind kind, IReadOnlyCollection<PlayerChanges> changes,
         CharacterData charaData, PairAppliedState appliedState, Guid applicationId, CancellationToken token)
     {
         if (kind == ObjectKind.Player && changes.Any(IsPlayerScopedOptionalChange))
@@ -90,14 +91,25 @@ public sealed partial class ModApplicator
             appliedState.LastPlayerScopedOptionalAddress = handle.Address;
         }
 
-        await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false);
+        var drawWaitStarted = Stopwatch.GetTimestamp();
+        try { await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false); }
+        finally
+        {
+            var elapsed = Stopwatch.GetElapsedTime(drawWaitStarted).TotalMilliseconds;
+            if (_commonSync && elapsed >= 1000)
+                logger.LogWarning("Slow CommonSync actor draw wait for {Kind} in application {ApplicationId}: {WaitMs:F0} ms", kind, applicationId, elapsed);
+        }
         token.ThrowIfCancellationRequested();
 
+        var redrawBeforeAppearance = _commonSync && changes.Contains(PlayerChanges.ForcedRedraw) && changes.Contains(PlayerChanges.Appearance);
         if (_commonSync && changes.Any(change => change is PlayerChanges.ModFiles or PlayerChanges.ModManip or PlayerChanges.ForcedRedraw))
         {
             charaData.ResourceData.TryGetValue(kind, out var resource);
             await _domains!.ApplyResourceAsync(logger, _owner, handle, kind, resource, _paths, applicationId, token).ConfigureAwait(false);
+            if (redrawBeforeAppearance)
+                await _domains.RedrawAsync(logger, _owner, handle, kind, applicationId, token, replayAppearance: false).ConfigureAwait(false);
         }
+        string? unsupportedAppearance = null;
         foreach (var change in CharacterDataChangeSet.GetOrderedChanges(changes))
         {
             LogProcessingChange(logger, change, kind);
@@ -144,7 +156,8 @@ public sealed partial class ModApplicator
                     if (_commonSync)
                     {
                         charaData.AppearanceData.TryGetValue(kind, out var appearance);
-                        await _domains!.ApplyAppearanceAsync(logger, _owner, handle, kind, appearance, applicationId, token).ConfigureAwait(false);
+                        try { await _domains!.ApplyAppearanceAsync(logger, _owner, handle, kind, appearance, applicationId, token).ConfigureAwait(false); }
+                        catch (CommonSyncUnsupportedException error) { unsupportedAppearance = error.Message; }
                     }
                     else if (charaData.GlamourerData.TryGetValue(kind, out var glamourerData))
                     {
@@ -164,7 +177,8 @@ public sealed partial class ModApplicator
                     // Glamourer only redraws for changes that its own state diff considers redraw-worthy.
                     // A successful IPC invocation therefore cannot satisfy Snowcloak's independent redraw
                     // obligation for newly installed Penumbra file redirects such as skeleton replacements.
-                    if (_commonSync) await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, token).ConfigureAwait(false);
+                    if (redrawBeforeAppearance) break;
+                    if (_commonSync) unsupportedAppearance = await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, token).ConfigureAwait(false);
                     else await _penumbra.RedrawAsync(logger, handle, applicationId, token).ConfigureAwait(false);
                     break;
 
@@ -173,6 +187,7 @@ public sealed partial class ModApplicator
             }
             token.ThrowIfCancellationRequested();
         }
+        return unsupportedAppearance;
     }
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Processing {change} for {kind}")]

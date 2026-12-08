@@ -25,7 +25,7 @@ public sealed partial class CommonSyncDomains
 
     public async Task SetKtisisBrioInterop(bool enabled)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try
         {
             if (KtisisBrioInteropEnabled == enabled) return;
@@ -124,7 +124,7 @@ public sealed partial class CommonSyncDomains
     }
     public async Task ApplyOptionalAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, SyncDomain domain, byte[]? document, Guid applicationId, CancellationToken token)
     {
-        var id = OptionalState.Id(domain); await _gate.WaitAsync(token).ConfigureAwait(false);
+        var id = OptionalState.Id(domain); await WaitForGateAsync(token).ConfigureAwait(false);
         try
         {
             if (document == null) { await ReleaseDomain(owner, kind, id).ConfigureAwait(false); return; }
@@ -149,7 +149,7 @@ public sealed partial class CommonSyncDomains
     }
     public async Task ReleaseOptionalAsync(string owner)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try { foreach (var lease in _leases.Values.Where(l => l.Owner == owner && l.Domain is not ("appearance" or "resources")).ToArray()) await Release(lease).ConfigureAwait(false); }
         finally { _gate.Release(); }
     }
@@ -227,7 +227,7 @@ public sealed partial class CommonSyncDomains
                 || l.WardId != location.WardId || l.HouseId != location.HouseId || l.RoomId != location.RoomId) throw new InvalidOperationException("Gpose location does not match the placement.");
         }
         using var target = await _handlers.Create(ObjectKind.Player, () => address, false).ConfigureAwait(false);
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try
         {
             if (token.IsCancellationRequested) return false;
@@ -326,7 +326,7 @@ public sealed partial class CommonSyncDomains
     }
     public async Task ReleaseGposeAsync()
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try { foreach (var lease in _leases.Values.Where(l => l.Domain is "gpose-pose" or "gpose-world").ToArray()) await Release(lease).ConfigureAwait(false); }
         finally { _gate.Release(); }
     }

@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using CommonSync.Contracts;
 using Dalamud.Plugin.Services;
 using Microsoft.Extensions.Logging;
@@ -96,7 +97,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
 
     public async Task SelectProvider(string domain, string prefix)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try
         {
             foreach (var lease in _leases.Values.Where(l => l.Domain == domain || domain == "gpose" && l.Domain.StartsWith("gpose-", StringComparison.Ordinal)).ToArray()) await Release(lease).ConfigureAwait(false);
@@ -219,14 +220,14 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         var resolvedFiles = ResourceState.Decode(resource, ObjectKind.Player).Files.Bindings.Where(b => b.Target is ContentTarget)
             .GroupBy(b => ((ContentTarget)b.Target).Hash).ToDictionary(group => group.Key.ToString(), group => paths[group.First().GamePath], StringComparer.Ordinal);
         await ApplyResourceAsync(logger, owner, target, ObjectKind.Player, resource, resolvedFiles, applicationId, token).ConfigureAwait(false);
+        await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
         if (legacy) await ApplyLegacyAppearance(logger, owner, target, ObjectKind.Player, appearance!, applicationId, token).ConfigureAwait(false);
         else await ApplyAppearanceAsync(logger, owner, target, ObjectKind.Player, state, applicationId, token).ConfigureAwait(false);
-        await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token).ConfigureAwait(false);
     }
 
     public async Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, Guid applicationId, CancellationToken token)
     {
-        await _gate.WaitAsync(token).ConfigureAwait(false);
+        await WaitForGateAsync(token).ConfigureAwait(false);
         try
         {
             if (document == null) { await ReleaseDomain(owner, kind, "resources").ConfigureAwait(false); return; }
@@ -282,7 +283,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     }
     public async Task ApplyAppearanceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Guid applicationId, CancellationToken token)
     {
-        await _gate.WaitAsync(token).ConfigureAwait(false);
+        await WaitForGateAsync(token).ConfigureAwait(false);
         try
         {
             if (document == null) { await ReleaseDomain(owner, kind, "appearance").ConfigureAwait(false); return; }
@@ -312,7 +313,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     }
     private async Task ApplyLegacyAppearance(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, string source, Guid applicationId, CancellationToken token)
     {
-        await _gate.WaitAsync(token).ConfigureAwait(false);
+        await WaitForGateAsync(token).ConfigureAwait(false);
         try
         {
             var lease = await Acquire(owner, kind, "appearance", target).ConfigureAwait(false);
@@ -324,10 +325,10 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         finally { _gate.Release(); }
     }
 
-    public async Task RedrawAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Guid applicationId, CancellationToken token)
+    public async Task<string?> RedrawAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Guid applicationId, CancellationToken token, bool replayAppearance = true)
     {
         byte[]? replay = null; string? legacyReplay = null;
-        await _gate.WaitAsync(token).ConfigureAwait(false);
+        await WaitForGateAsync(token).ConfigureAwait(false);
         try
         {
             if (_leases.TryGetValue((owner, kind, "resources"), out var lease))
@@ -339,15 +340,20 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                 }
                 else await _resourceSource.RedrawCommonSyncAsync(logger, target, applicationId, token, () => IsCurrent(lease, target)).ConfigureAwait(false);
             }
-            if (_leases.TryGetValue((owner, kind, "appearance"), out var appearance)) { replay = appearance.Appearance; legacyReplay = appearance.LegacyAppearance; }
+            if (replayAppearance && _leases.TryGetValue((owner, kind, "appearance"), out var appearance)) { replay = appearance.Appearance; legacyReplay = appearance.LegacyAppearance; }
         }
         finally { _gate.Release(); }
         if (legacyReplay != null) await ApplyLegacyAppearance(logger, owner, target, kind, legacyReplay, applicationId, token).ConfigureAwait(false);
-        else if (replay != null) await ApplyAppearanceAsync(logger, owner, target, kind, replay, applicationId, token).ConfigureAwait(false);
+        else if (replay != null)
+        {
+            try { await ApplyAppearanceAsync(logger, owner, target, kind, replay, applicationId, token).ConfigureAwait(false); }
+            catch (CommonSyncUnsupportedException error) { return error.Message; }
+        }
+        return null;
     }
     public async Task ReleaseAsync(string owner)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try
         {
             var failures = new List<Exception>();
@@ -422,10 +428,23 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         return (index, generation);
     }
     private CommonSyncCoordinator.Provider Selected(string domain) => _coordinator.Find(ProviderPrefix(domain), domain) ?? throw new InvalidOperationException("Selected domain provider is unavailable.");
+
+    private async Task WaitForGateAsync(CancellationToken token = default, [CallerMemberName] string operation = "")
+    {
+        var started = Stopwatch.GetTimestamp();
+        try { await _gate.WaitAsync(token).ConfigureAwait(false); }
+        finally
+        {
+            var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (elapsed >= 1000)
+                _logger.LogWarning("Slow CommonSync gate wait for {Operation}: {WaitMs:F0} ms", operation, elapsed);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         _coordinator.ProvidersChanged -= ProvidersChanged;
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await WaitForGateAsync().ConfigureAwait(false);
         try
         {
             foreach (var lease in _leases.Values.OrderBy(l => l.Domain).ToArray())

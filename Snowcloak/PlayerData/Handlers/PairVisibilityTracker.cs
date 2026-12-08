@@ -20,7 +20,6 @@ internal sealed class PairVisibilityTracker
     private readonly Pair Pair;
     private readonly PairAppliedState _appliedState;
     private readonly BackgroundTaskTracker _backgroundTasks;
-    private readonly SingleFlightCts _downloadFlight;
     private readonly VisibilityService _visibilityService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
@@ -29,7 +28,7 @@ internal sealed class PairVisibilityTracker
     private int _initLookupMisses;
 
     public PairVisibilityTracker(PairHandler handler, ILogger logger, SnowMediator mediator, Pair pair,
-        PairAppliedState appliedState, BackgroundTaskTracker backgroundTasks, SingleFlightCts downloadFlight,
+        PairAppliedState appliedState, BackgroundTaskTracker backgroundTasks,
         VisibilityService visibilityService, DalamudUtilService dalamudUtil, GameObjectHandlerFactory gameObjectHandlerFactory,
         NotesStore notesStore, IpcManager ipcManager)
     {
@@ -39,7 +38,6 @@ internal sealed class PairVisibilityTracker
         Pair = pair;
         _appliedState = appliedState;
         _backgroundTasks = backgroundTasks;
-        _downloadFlight = downloadFlight;
         _visibilityService = visibilityService;
         _dalamudUtil = dalamudUtil;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
@@ -116,15 +114,13 @@ internal sealed class PairVisibilityTracker
         if (!nowVisible && invalidate)
         {
             bool wasVisible = _handler.IsVisible;
-            _handler.Reverter.QueueClearPlayerScopedOptionalData(Guid.NewGuid());
-            _handler.IsVisible = false;
+            _handler.StopVisibleApplication();
             _handler.CharaHandler?.Invalidate();
-            _downloadFlight.Cancel();
             Pair.ClearAutoPaused();
             if (wasVisible)
                 Logger.LogTrace("{this} visibility changed, now: {visi}", _handler, _handler.IsVisible);
             Logger.LogDebug("Invalidating {this}", _handler);
-            _handler.Reverter.UndoApplication();
+            _handler.Reverter.UndoApplication(onlyWhileInvisible: true);
             return;
         }
 
@@ -165,10 +161,9 @@ internal sealed class PairVisibilityTracker
         }
         else if (_handler.IsVisible && !nowVisible)
         {
+            _handler.StopVisibleApplication();
             _handler.Reverter.QueueClearPlayerScopedOptionalData(Guid.NewGuid());
-            _handler.IsVisible = false;
             _handler.CharaHandler?.Invalidate();
-            _downloadFlight.Cancel();
             Pair.ClearAutoPaused();
             Logger.LogTrace("{this} visibility changed, now: {visi}", _handler, _handler.IsVisible);
         }

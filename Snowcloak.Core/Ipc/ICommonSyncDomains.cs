@@ -11,6 +11,6 @@ public interface ICommonSyncDomains
     Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, Guid applicationId, CancellationToken token);
     Task ApplyAppearanceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Guid applicationId, CancellationToken token);
     Task ApplyOptionalAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Snowcloak.API.CommonSync.SyncDomain domain, byte[]? document, Guid applicationId, CancellationToken token);
-    Task RedrawAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Guid applicationId, CancellationToken token);
+    Task<string?> RedrawAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Guid applicationId, CancellationToken token, bool replayAppearance = true);
     Task ReleaseAsync(string owner);
 }

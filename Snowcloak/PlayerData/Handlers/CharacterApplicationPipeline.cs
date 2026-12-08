@@ -93,7 +93,7 @@ internal sealed partial class CharacterApplicationPipeline
         if (updatedData.Count == 0)
         {
             LogNothingToUpdate(_handler);
-            PublishApplicationState(SnowcloakApplicationState.Applied);
+            PublishCachedApplicationState();
             return;
         }
 
@@ -358,13 +358,23 @@ internal sealed partial class CharacterApplicationPipeline
 
             token.ThrowIfCancellationRequested();
 
+            var unsupportedAppearances = _appliedState.UnsupportedAppearances;
             var customizationStarted = Stopwatch.GetTimestamp();
             try
             {
                 foreach (var kind in updatedData)
                 {
-                    await ApplyCustomizationDataAsync(_handler.ApplicationId, kind, charaData, token).ConfigureAwait(false);
+                    var (attempted, unsupportedReason) = await ApplyCustomizationDataAsync(_handler.ApplicationId, kind, charaData, token).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
+                    if (unsupportedReason != null)
+                    {
+                        Logger.LogWarning("Skipping unsupported appearance for {Kind}: {Reason}", kind.Key, unsupportedReason);
+                        unsupportedAppearances = unsupportedAppearances.SetItem(kind.Key, unsupportedReason);
+                    }
+                    else if ((attempted && kind.Value.Contains(PlayerChanges.Appearance)) || !charaData.AppearanceData.ContainsKey(kind.Key))
+                    {
+                        unsupportedAppearances = unsupportedAppearances.Remove(kind.Key);
+                    }
                 }
             }
             finally
@@ -378,13 +388,17 @@ internal sealed partial class CharacterApplicationPipeline
             {
                 _handler.ResetModRecoveryRetry();
             }
+            _appliedState.UnsupportedAppearances = unsupportedAppearances;
             _appliedState.CachedData = charaData;
             if (updateModdedPaths)
             {
                 _usageStatisticsService.RecordAppliedLoad(Pair.LastAppliedApproximateVRAMBytes, Pair.LastAppliedDataTris, _handler.LastAppliedDataBytes);
             }
             Mediator.Publish(new PairDataAppliedMessage(Pair.UserData.UID, charaData));
-            Mediator.Publish(new PairApplicationCompletedMessage(Pair.UserData.UID, charaData));
+            if (unsupportedAppearances.IsEmpty)
+                Mediator.Publish(new PairApplicationCompletedMessage(Pair.UserData.UID, charaData));
+            else
+                PublishCachedApplicationState();
 
             LogApplicationFinished();
         }
@@ -431,14 +445,23 @@ internal sealed partial class CharacterApplicationPipeline
     private void PublishApplicationState(SnowcloakApplicationState state, string? reason = null)
         => Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, state, reason));
 
+    internal void PublishCachedApplicationState()
+    {
+        var unsupported = _appliedState.UnsupportedAppearances;
+        if (unsupported.IsEmpty)
+            PublishApplicationState(SnowcloakApplicationState.Applied);
+        else
+            PublishApplicationState(SnowcloakApplicationState.Failed, string.Join(" ", unsupported.Values.Distinct(StringComparer.Ordinal)));
+    }
+
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Slow appearance operation {Operation} {ApplicationId}: {TotalMs:F2}ms total, {ModApplicationMs:F2}ms collection/mod/redraw stage, {CustomizationMs:F2}ms customization stage")]
     private static partial void LogSlowAppearanceOperation(ILogger logger, Guid applicationId, string operation,
         double totalMs, double modApplicationMs, double customizationMs);
 
-    private async Task ApplyCustomizationDataAsync(Guid applicationId, KeyValuePair<ObjectKind, IReadOnlyList<PlayerChanges>> changes, CharacterData charaData, CancellationToken token)
+    private async Task<(bool Attempted, string? UnsupportedReason)> ApplyCustomizationDataAsync(Guid applicationId, KeyValuePair<ObjectKind, IReadOnlyList<PlayerChanges>> changes, CharacterData charaData, CancellationToken token)
     {
-        if (_handler.PlayerCharacter == nint.Zero) return;
+        if (_handler.PlayerCharacter == nint.Zero) return default;
         var ptr = _handler.PlayerCharacter;
         _appliedState.LastKnownPlayerAddress = ptr;
 
@@ -455,10 +478,11 @@ internal sealed partial class CharacterApplicationPipeline
         {
             if (handler.Address == nint.Zero)
             {
-                return;
+                return default;
             }
 
-            await _modApplicator.ApplyKindAsync(Logger, handler, changes.Key, changes.Value, charaData, _appliedState, applicationId, token).ConfigureAwait(false);
+            var unsupportedReason = await _modApplicator.ApplyKindAsync(Logger, handler, changes.Key, changes.Value, charaData, _appliedState, applicationId, token).ConfigureAwait(false);
+            return (true, unsupportedReason);
         }
         finally
         {

@@ -89,15 +89,15 @@ public static class AppearanceSourceCodec
             new(new VisibilityBody(visibility, apply)), new(new ParametersBody(parameters.ToImmutable())), new(new MaterialsBody(materials.ToImmutable()))]));
     }
 
-    public static string Encode(AppearanceState state, bool validateReader = true)
+    public static string Encode(AppearanceState state)
     {
-        var json = EncodeJson(state, validateReader);
+        var json = EncodeJson(state);
         using var output = new MemoryStream(); output.WriteByte(6);
         using (var gzip = new GZipStream(output, CompressionLevel.Optimal, true)) gzip.Write(json);
         return Convert.ToBase64String(output.ToArray());
     }
 
-    public static byte[] EncodeJson(AppearanceState state, bool validateReader = true)
+    public static byte[] EncodeJson(AppearanceState state)
     {
         var root = new JsonObject { ["FileVersion"] = 1 };
         var customize = new JsonObject(); var equipment = new JsonObject(); var bonus = new JsonObject(); var parameters = new JsonObject(); var materials = new JsonObject();
@@ -106,8 +106,6 @@ public static class AppearanceSourceCodec
             switch (module.Body)
             {
                 case CustomizationBody body:
-                    if (validateReader && (body.Representation == 1 || body.ModelId != 0))
-                        throw new NotSupportedException("Glamourer cannot apply nonhuman appearance. Use Weave for this.");
                     customize["ModelId"] = body.ModelId;
                     if (body.Representation == 1) customize["Array"] = Convert.ToBase64String(body.Values.AsSpan());
                     else for (var i = 0; i < Fields.Length; i++) customize[Fields[i]] = new JsonObject { ["Value"] = body.Values[i], ["Apply"] = (body.ApplyMask & (1UL << i)) != 0 };
@@ -119,10 +117,7 @@ public static class AppearanceSourceCodec
                         bonus["Glasses"] = new JsonObject { ["BonusId"] = item.ItemId, ["Apply"] = item.Apply };
                     }
                     if (body.NonhumanEquipment is { } raw)
-                    {
-                        if (validateReader && raw.Length != 80) throw new NotSupportedException("Appearance source reader requires 80 nonhuman equipment bytes.");
                         equipment["Array"] = Convert.ToBase64String(raw.AsSpan());
-                    }
                     break;
                 case VisibilityBody body:
                     var targets = new[] { (customize, "Wetness", "Value"), (equipment, "Hat", "Show"), (equipment, "Visor", "IsToggled"), (equipment, "Weapon", "Show"), (equipment, "VieraEars", "Show") };
