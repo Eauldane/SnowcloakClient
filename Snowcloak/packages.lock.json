@@ -220,9 +220,9 @@
       },
       "Snowcloak.CacheFile": {
         "type": "Direct",
-        "requested": "[6.0.0, )",
-        "resolved": "6.0.0",
-        "contentHash": "AzcXuCDV/xC/EAaM1J52MAakTunfq5V9wpdrk9Lro165kKdwbesf/wCS9ktOusJnvNgHGFD7fLJDHEUYkml7sw==",
+        "requested": "[6.0.0.1, )",
+        "resolved": "6.0.0.1",
+        "contentHash": "jmFaPpt8+mR8KdwvpXrmUISLdHr8pvFLknMQxt6Q7BTdy4zCGqg/IxKZ2wRUlXF4ceoG8KR0YOdiRoX4c3SA1Q==",
         "dependencies": {
           "Blake3.Native": "3.0.2",
           "K4os.Compression.LZ4.Streams": "1.3.8",
@@ -231,9 +231,9 @@
       },
       "Snowcloak.CommonSpec": {
         "type": "Direct",
-        "requested": "[1.0.1.1, )",
-        "resolved": "1.0.1.1",
-        "contentHash": "uX58toiA4T9UDn72hsI1JMbiJes5NTgYMemDof+uSag9WKEcBMVifxOHsLVeAMC3oEfA5r7ZMU/u1jeUY0rfVw==",
+        "requested": "[1.0.1.2, )",
+        "resolved": "1.0.1.2",
+        "contentHash": "VpecJFluKRfY2vO31vQBXsnzfJvscyXlulHh7724yFym1mM5rB+ERTm3jJJpj53oTkNsM4u3tyKhoVIgZT4cdw==",
         "dependencies": {
           "Blake3.Native": "3.0.2",
           "MessagePack": "4.0.0"
@@ -747,7 +747,7 @@
           "MemoryPack": "[1.22.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
           "Snowcloak.API": "[6.0.1, )",
-          "Snowcloak.CommonSpec": "[1.0.1.1, )"
+          "Snowcloak.CommonSpec": "[1.0.1.2, )"
         }
       },
       "snowcloak.game": {
@@ -764,7 +764,7 @@
           "Microsoft.Data.Sqlite": "[10.0.15, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )",
-          "Snowcloak.CacheFile": "[6.0.0, )",
+          "Snowcloak.CacheFile": "[6.0.0.1, )",
           "Snowcloak.Core": "[1.0.0, )"
         }
       }
