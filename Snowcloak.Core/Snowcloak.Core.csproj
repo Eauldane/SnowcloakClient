@@ -13,7 +13,7 @@
     <PackageReference Include="HtmlAgilityPack" Version="1.13.1" />
     <PackageReference Include="MemoryPack" Version="1.22.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
-    <PackageReference Include="Snowcloak.API" Version="6.0.1" />
+    <PackageReference Include="Snowcloak.API" Version="6.0.1.2" />
     <PackageReference Update="Meziantou.Analyzer" Version="3.0.344">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
