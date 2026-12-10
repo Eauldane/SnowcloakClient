@@ -6,6 +6,7 @@ namespace Snowcloak.Interop.Ipc;
 
 public interface ICommonSyncDomains
 {
+    bool UsesPenumbraAndGlamourer { get; }
     bool AppearanceAvailable { get; }
     bool ResourceAvailable { get; }
     Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, Guid applicationId, CancellationToken token);

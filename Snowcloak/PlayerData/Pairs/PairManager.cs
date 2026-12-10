@@ -169,9 +169,11 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IAsyncDispos
 
         pair.UpdateUserData(dto.User);
 
-        if (hexChanged || glowHexChanged)
+        var nameplateSettingChanged = (previous.SuppressedVanityColours ^ dto.User.SuppressedVanityColours)
+            .HasFlag(VanityColourSuppression.Nameplates);
+        if (hexChanged || glowHexChanged || nameplateSettingChanged)
         {
-            Mediator.Publish(new NameplateRedrawMessage());
+            Mediator.Publish(new NameplateRedrawMessage(Force: true));
         }
 
         if (pair.UserPair != null)

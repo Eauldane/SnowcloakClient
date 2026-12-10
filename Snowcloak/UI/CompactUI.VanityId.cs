@@ -7,6 +7,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Dalamud.Utility;
 using ElezenTools.UI;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Extensions;
 using Snowcloak.API.Dto.Account;
 using Snowcloak.API.Dto.User;
@@ -118,6 +119,13 @@ public partial class CompactUi
                         {
                             ImGui.ColorEdit3("Glow color##vanity-glow-color", ref _vanityGlowColour, ImGuiColorEditFlags.NoInputs);
                         }
+
+                        if (_apiController.SupportsVanityColourDisplayOptions)
+                        {
+                            ImGui.Checkbox("In-game chatlog colouring", ref _colourVanityInGameChat);
+                            ImGui.Checkbox("Snowcloak chat colouring", ref _colourVanityInSnowcloakChat);
+                            ImGui.Checkbox("Nameplate colouring", ref _colourVanityOnNameplates);
+                        }
                     }
                 }
                 if (ElezenImgui.ShowIconButton(FontAwesomeIcon.Save, "Save"))
@@ -140,7 +148,16 @@ public partial class CompactUi
                         }
                     }
                     _vanitySaveFailed = false;
-                    var operation = _apiController.UserSetVanityId(new UserVanityIdDto(vanityId) { HexString = hexString, GlowHexString = glowHexString });
+                    var suppressed = (_colourVanityInGameChat ? VanityColourSuppression.None : VanityColourSuppression.GameChat)
+                        | (_colourVanityInSnowcloakChat ? VanityColourSuppression.None : VanityColourSuppression.SnowcloakChat)
+                        | (_colourVanityOnNameplates ? VanityColourSuppression.None : VanityColourSuppression.Nameplates);
+                    var operation = _apiController.UserSetVanityId(new UserVanityIdDto(vanityId)
+                    {
+                        HexString = hexString,
+                        GlowHexString = glowHexString,
+                        SuppressedVanityColours = canUseVanityColours && _apiController.SupportsVanityColourDisplayOptions
+                            ? suppressed : null,
+                    });
                     _ = _vanitySaveOperation.Run(() => operation);
                 }
 

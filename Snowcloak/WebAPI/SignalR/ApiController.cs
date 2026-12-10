@@ -111,6 +111,8 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
     public Version CurrentClientVersion => _connectionContext.CurrentClientVersion;
 
     public string DisplayName => _connectionContext.DisplayName;
+    internal UserData? CurrentUser => _connectionContext.Dto?.User;
+    internal bool SupportsVanityColourDisplayOptions => _connectionContext.Dto?.SupportsVanityColourDisplayOptions == true;
     public string DisplayColour => _connectionContext.DisplayColour;
     public string DisplayGlowColour => _connectionContext.DisplayGlowColour;
     public bool HasPersistentKey => _connectionContext.HasPersistentKey;

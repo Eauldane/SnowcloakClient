@@ -75,8 +75,14 @@ public static class AppearanceManifestCodec
                     break;
                 case ManifestSectionId.Resource:
                     data.ResourceData = DomainState.Split(payload, false);
-                    data.ManipulationData = data.ResourceData.TryGetValue(ObjectKind.Player, out var resource) ? ResourceSourceCodec.Encode(ResourceState.Decode(resource, ObjectKind.Player).Metadata) : string.Empty;
-                    data.FileReplacements = data.ResourceData.ToDictionary(p => p.Key, p => ResourceState.Decode(p.Value, p.Key).FileReplacements());
+                    data.ManipulationData = string.Empty;
+                    data.FileReplacements = [];
+                    foreach (var (kind, document) in data.ResourceData)
+                    {
+                        var resource = ResourceState.Decode(document, kind);
+                        data.FileReplacements.Add(kind, resource.FileReplacements());
+                        if (kind == ObjectKind.Player) data.ManipulationData = ResourceSourceCodec.Encode(resource.Metadata);
+                    }
                     break;
                 case ManifestSectionId.Morphs: data.MorphsData = OptionalState.Split(payload, SyncDomain.Morphs); break;
                 case ManifestSectionId.Title: data.TitleData = OptionalState.Split(payload, SyncDomain.Title); break;

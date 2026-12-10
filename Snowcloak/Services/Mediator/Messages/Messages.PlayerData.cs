@@ -22,7 +22,7 @@ public record CharacterDataAnalyzedMessage : MessageBase;
 public record GameObjectHandlerCreatedMessage(GameObjectHandler GameObjectHandler, bool OwnedObject) : MessageBase;
 public record GameObjectHandlerDestroyedMessage(GameObjectHandler GameObjectHandler, bool OwnedObject) : MessageBase;
 public record TargetPlayerChangedMessage(IPlayerCharacter? Character) : MessageBase;
-public record NameplateRedrawMessage : MessageBase;
+public record NameplateRedrawMessage(bool Force = false) : MessageBase;
 
 public record PlayerVisibilityMessage(string Ident, bool IsVisible, bool Invalidate = false) : KeyedMessage(Ident, SameThread: true);
 

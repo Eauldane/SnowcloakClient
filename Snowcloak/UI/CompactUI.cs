@@ -103,6 +103,9 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
     private Vector3 _vanityGlowColour = Vector3.Zero;
     private bool _useVanityColour;
     private bool _useVanityGlowColour;
+    private bool _colourVanityInGameChat;
+    private bool _colourVanityInSnowcloakChat;
+    private bool _colourVanityOnNameplates;
     private bool _patreonStatusLoading;
     private bool _patreonLoginInProgress;
     private PatreonStatusResult _patreonStatus = new();

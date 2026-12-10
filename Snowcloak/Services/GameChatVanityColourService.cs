@@ -4,6 +4,7 @@ using Dalamud.Game.Text.SeStringHandling.Payloads;
 using Dalamud.Plugin.Services;
 using ElezenTools.Services;
 using ElezenTools.UI;
+using Snowcloak.API.Data;
 using Snowcloak.Configuration;
 using Snowcloak.PlayerData.Pairs;
 using Snowcloak.Utils;
@@ -47,8 +48,9 @@ public sealed class GameChatVanityColourService : IDisposable
             return;
         }
 
-        if (!TryResolveVanityForGameChatSender(chatMessage.Sender, out var foregroundHex, out var glowHex)
-            || !ElezenStrings.TryBuildColours(foregroundHex, glowHex, out var colours))
+        var sender = ResolveGameChatSender(chatMessage.Sender);
+        if (sender == null || sender.SuppressedVanityColours.HasFlag(VanityColourSuppression.GameChat)
+            || !ElezenStrings.TryBuildColours(sender.DisplayColour, sender.DisplayGlowColour, out var colours))
         {
             return;
         }
@@ -60,10 +62,8 @@ public sealed class GameChatVanityColourService : IDisposable
         }
     }
 
-    private bool TryResolveVanityForGameChatSender(SeString sender, out string? foregroundHex, out string? glowHex)
+    private UserData? ResolveGameChatSender(SeString sender)
     {
-        foregroundHex = null;
-        glowHex = null;
         var players = sender.Payloads.OfType<PlayerPayload>()
             .DistinctBy(player => (player.PlayerName, player.World.RowId)).ToArray();
         var local = _dalamudUtil.GetCurrentCharacterIdentity();
@@ -72,63 +72,39 @@ public sealed class GameChatVanityColourService : IDisposable
         if (players.Length != 0)
         {
             if (players.Length != 1)
-            {
-                return false;
-            }
+                return null;
 
             var player = players[0];
             if (local.IsValid && player.World.RowId == local.HomeWorldId
                 && string.Equals(player.PlayerName, local.Name, StringComparison.Ordinal))
             {
-                foregroundHex = _apiController.DisplayColour;
-                glowHex = _apiController.DisplayGlowColour;
-                return true;
+                return _apiController.CurrentUser;
             }
 
             if (string.IsNullOrWhiteSpace(player.PlayerName) || player.World.RowId == 0
                 || !_dalamudUtil.TryGetIdentByNameWorld(player.PlayerName, player.World.RowId, out var ident))
             {
-                return false;
+                return null;
             }
 
             var matchesByIdent = pairs.Where(pair => string.Equals(pair.Ident, ident, StringComparison.Ordinal)).Take(2).ToArray();
-            if (matchesByIdent.Length != 1)
-            {
-                return false;
-            }
-
-            foregroundHex = matchesByIdent[0].UserData.DisplayColour;
-            glowHex = matchesByIdent[0].UserData.DisplayGlowColour;
-            return true;
+            return matchesByIdent.Length == 1 ? matchesByIdent[0].UserData : null;
         }
 
         var name = NormalizeChatSenderName(sender.TextValue);
         if (name.Length == 0)
-        {
-            return false;
-        }
+            return null;
 
-        var matches = 0;
-        if (local.IsValid && string.Equals(name, NormalizeChatSenderName(local.Name), StringComparison.OrdinalIgnoreCase))
-        {
-            matches++;
-            foregroundHex = _apiController.DisplayColour;
-            glowHex = _apiController.DisplayGlowColour;
-        }
+        var localMatches = local.IsValid
+            && string.Equals(name, NormalizeChatSenderName(local.Name), StringComparison.OrdinalIgnoreCase);
+        var matchesByName = pairs
+            .Where(pair => string.Equals(name, NormalizeChatSenderName(pair.GetPlayerName()), StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray();
 
-        foreach (var pair in pairs)
-        {
-            if (!string.Equals(name, NormalizeChatSenderName(pair.GetPlayerName()), StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
+        if (localMatches)
+            return matchesByName.Length == 0 ? _apiController.CurrentUser : null;
 
-            matches++;
-            foregroundHex = pair.UserData.DisplayColour;
-            glowHex = pair.UserData.DisplayGlowColour;
-        }
-
-        return matches == 1;
+        return matchesByName.Length == 1 ? matchesByName[0].UserData : null;
     }
 
     private static SeString? BuildVanityColouredSender(SeString sender, ElezenStrings.Colour colours)

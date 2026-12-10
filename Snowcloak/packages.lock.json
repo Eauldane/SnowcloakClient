@@ -52,20 +52,20 @@
       },
       "K4os.Compression.LZ4.Legacy": {
         "type": "Direct",
-        "requested": "[1.3.9, )",
-        "resolved": "1.3.9",
-        "contentHash": "9uaZ1HEFMXzISGVqubfCJfPv4vjNgQUgDX6B9cX2uTOLaeum4FpN/c8R8aawS83SfXrIaUpHkY1rMlgEedUAdQ==",
+        "requested": "[1.3.10, )",
+        "resolved": "1.3.10",
+        "contentHash": "lPNd5+Uu7YXEmJ7T3Pvr0o0j9BtjjoQk6XsBDDQYYgWHhT1c7VlWTqe+a+YCJhh/WTBCGb05uLJQjynxSEsGAw==",
         "dependencies": {
-          "K4os.Compression.LZ4": "1.3.9"
+          "K4os.Compression.LZ4": "1.3.10"
         }
       },
       "K4os.Compression.LZ4.Streams": {
         "type": "Direct",
-        "requested": "[1.3.9, )",
-        "resolved": "1.3.9",
-        "contentHash": "VEeWgPSUenQazaD1DoDj+rsT4ZShC3MLjJXlp7hTElhQCav456E2KOLJ4SZKNac7lugiQpmhScmBsa0clJtUhw==",
+        "requested": "[1.3.10, )",
+        "resolved": "1.3.10",
+        "contentHash": "Rl5BJTcV9F6C2kn70DAaCY9BKAP5DNbOIoU3QnmE/0eMWkxah//U9Gpskame1QEzJAP6XXmvo6Z/PgGF+S0/pQ==",
         "dependencies": {
-          "K4os.Compression.LZ4": "1.3.9",
+          "K4os.Compression.LZ4": "1.3.10",
           "K4os.Hash.xxHash": "1.0.8",
           "System.IO.Pipelines": "11.0.0"
         }
@@ -94,29 +94,29 @@
       },
       "MessagePack": {
         "type": "Direct",
-        "requested": "[4.0.0, )",
-        "resolved": "4.0.0",
-        "contentHash": "19yf1A4OnyYMhcen5HCf5dK9nSmLgblyNt2QHDfVhugev99CnH7aC3/CZAxxGMqckSTZPHktQfhI1JzVja71ag==",
+        "requested": "[4.1.1, )",
+        "resolved": "4.1.1",
+        "contentHash": "K3Nf2mwp+yeFfZpmKrCMiJqrdMIUGrIxp0HwzO7JOfkWz4uxel4A3cczaZP5VOUUFVxmKyfOiwCzaQwQqEl5kw==",
         "dependencies": {
           "SerializerFoundation": "1.4.2"
         }
       },
       "MessagePack.Annotations": {
         "type": "Direct",
-        "requested": "[4.0.0, )",
-        "resolved": "4.0.0",
-        "contentHash": "jUgAUc0loikiMcHVpqRuOeaPtFwUIw6qfMfV4Bp0xHtkKiup7RYDU1biKZLvs0FfiEeUOhcHN5A1yNLNOyvcFw==",
+        "requested": "[4.1.1, )",
+        "resolved": "4.1.1",
+        "contentHash": "HMLX2NBvE1zIilFFCoifBlvZM3PjjkBjVtBcPB2vetcQcl0MrNRBzRSq0blmcNdVeN0LFdYeVIIrzcVwuNZlQw==",
         "dependencies": {
-          "MessagePack": "4.0.0"
+          "MessagePack": "4.1.1"
         }
       },
       "MessagePack.SignalR": {
         "type": "Direct",
-        "requested": "[4.0.0, )",
-        "resolved": "4.0.0",
-        "contentHash": "/SopamIToTYEGcN5vsuKqc5vsHaxXRoQWprUltiJRQqyzPC01vpj5MusGefiACYbygDFxNZ1wE+/VlKpVH+9Lw==",
+        "requested": "[4.1.1, )",
+        "resolved": "4.1.1",
+        "contentHash": "5oy+bAr975k0r7lSDDQb15oYoM5uncykBuTNXgM34HtB3qx9j0TnvdNvQISmbU1+dih91r36SVPE0m0IQhBvuA==",
         "dependencies": {
-          "MessagePack": "4.0.0",
+          "MessagePack": "4.1.1",
           "Microsoft.AspNetCore.SignalR.Common": "10.0.13"
         }
       },
@@ -208,14 +208,14 @@
       },
       "Snowcloak.API": {
         "type": "Direct",
-        "requested": "[6.0.1.2, )",
-        "resolved": "6.0.1.2",
-        "contentHash": "AvREGdwm9Oka85JqVIKusopSNVUe2xgjgX/cVcfBKxde/oRvCx0obxzgx+/yip0rH9WulHU4AVHvbpFc2NDoJg==",
+        "requested": "[6.0.2, )",
+        "resolved": "6.0.2",
+        "contentHash": "iv4F4lMSnlF4NhgfKb+R/u1mef5oXskfMyL2+8t8wSgNVJ45KTUNGWKBVORHP3/rQaVZwRHzi4Z1hu1t15Ul1Q==",
         "dependencies": {
           "Blake3.Native": "3.0.2",
-          "MessagePack": "4.0.0",
-          "MessagePack.Annotations": "4.0.0",
-          "Snowcloak.CommonSpec": "1.0.1.1"
+          "MessagePack": "4.1.1",
+          "MessagePack.Annotations": "4.1.1",
+          "Snowcloak.CommonSpec": "1.0.1.2"
         }
       },
       "Snowcloak.CacheFile": {
@@ -294,8 +294,8 @@
       },
       "K4os.Compression.LZ4": {
         "type": "Transitive",
-        "resolved": "1.3.9",
-        "contentHash": "fcOY8oIhQu8NtFUZzylSziWi3Dhjm1pfVGu2ocEwASBVlayYrqd/ltdyPaSotaA9izk9vQEQvNG91ICNZ0p+vg=="
+        "resolved": "1.3.10",
+        "contentHash": "l3g0kcCqfBexHwKj376uqYexxXZr/w0RpnhVR/Xu0w/B3tvbFG4hF5vyXJqkd6N8y8S7mrSe+0YOm07GbLlmmg=="
       },
       "K4os.Hash.xxHash": {
         "type": "Transitive",
@@ -746,7 +746,7 @@
           "HtmlAgilityPack": "[1.13.1, )",
           "MemoryPack": "[1.22.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.15, )",
-          "Snowcloak.API": "[6.0.1.2, )",
+          "Snowcloak.API": "[6.0.2, )",
           "Snowcloak.CommonSpec": "[1.0.1.2, )"
         }
       },

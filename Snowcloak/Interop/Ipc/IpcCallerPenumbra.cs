@@ -186,7 +186,10 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
     public Task AssignCommonSyncAsync(Guid collection, ushort index, Func<bool> isCurrent) => Service.RunOnFrameworkAsync(() =>
     {
         if (!APIAvailable || !isCurrent()) throw new InvalidOperationException("Resource assignment actor changed.");
-        var result = _penumbraAssignTemporaryCollection.Invoke(collection, index, forceAssignment: true);
+        var started = Stopwatch.GetTimestamp();
+        PenumbraApiEc result;
+        try { result = _penumbraAssignTemporaryCollection.Invoke(collection, index, forceAssignment: true); }
+        finally { WarnIfSlow(Logger, "AssignCommonSyncTemporaryCollection", started, 1); }
         if (result != PenumbraApiEc.Success) throw new InvalidOperationException($"Resource assignment was rejected: {result}.");
     });
 

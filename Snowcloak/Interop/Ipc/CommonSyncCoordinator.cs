@@ -172,7 +172,13 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
             var invoking = Stopwatch.GetTimestamp();
             try { return ProviderCodec.DecodeResult(invoke()); }
             catch { _pending.Remove(key); throw; }
-            finally { invokeMs = Stopwatch.GetElapsedTime(invoking).TotalMilliseconds; }
+            finally
+            {
+                invokeMs = Stopwatch.GetElapsedTime(invoking).TotalMilliseconds;
+                if (invokeMs >= 50)
+                    _logger.LogWarning("Slow CommonSync framework IPC {Provider} {Operation} request {Request}: {InvokeMs:F2} ms synchronous invocation",
+                        provider.Manifest.IpcPrefix, operation, request, invokeMs);
+            }
         }).ConfigureAwait(false);
         var waiting = Stopwatch.GetTimestamp();
         try

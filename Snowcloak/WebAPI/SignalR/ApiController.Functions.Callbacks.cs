@@ -327,10 +327,12 @@ public partial class ApiController
             {
                 var selfHexChanged = !string.Equals(connectionDto.User.HexString, dto.User.HexString, StringComparison.Ordinal);
                 var selfGlowHexChanged = !string.Equals(connectionDto.User.GlowHexString, dto.User.GlowHexString, StringComparison.Ordinal);
+                var nameplateSettingChanged = (connectionDto.User.SuppressedVanityColours ^ dto.User.SuppressedVanityColours)
+                    .HasFlag(VanityColourSuppression.Nameplates);
                 _connectionContext = _connectionContext.WithUser(dto.User);
-                if (selfHexChanged || selfGlowHexChanged)
+                if (selfHexChanged || selfGlowHexChanged || nameplateSettingChanged)
                 {
-                    Mediator.Publish(new NameplateRedrawMessage());
+                    Mediator.Publish(new NameplateRedrawMessage(Force: true));
                 }
             }
             Mediator.Publish(new ClearProfileDataMessage(dto.User));

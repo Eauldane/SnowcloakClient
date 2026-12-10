@@ -101,7 +101,8 @@ public sealed partial class ModApplicator
         }
         token.ThrowIfCancellationRequested();
 
-        var redrawBeforeAppearance = _commonSync && changes.Contains(PlayerChanges.ForcedRedraw) && changes.Contains(PlayerChanges.Appearance);
+        var legacyDrawOrder = _commonSync && _domains!.UsesPenumbraAndGlamourer;
+        var redrawBeforeAppearance = _commonSync && !legacyDrawOrder && changes.Contains(PlayerChanges.ForcedRedraw) && changes.Contains(PlayerChanges.Appearance);
         if (_commonSync && changes.Any(change => change is PlayerChanges.ModFiles or PlayerChanges.ModManip or PlayerChanges.ForcedRedraw))
         {
             charaData.ResourceData.TryGetValue(kind, out var resource);
@@ -178,7 +179,11 @@ public sealed partial class ModApplicator
                     // A successful IPC invocation therefore cannot satisfy Snowcloak's independent redraw
                     // obligation for newly installed Penumbra file redirects such as skeleton replacements.
                     if (redrawBeforeAppearance) break;
-                    if (_commonSync) unsupportedAppearance = await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, token).ConfigureAwait(false);
+                    if (_commonSync)
+                    {
+                        var replayError = await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, token, replayAppearance: !legacyDrawOrder).ConfigureAwait(false);
+                        unsupportedAppearance ??= replayError;
+                    }
                     else await _penumbra.RedrawAsync(logger, handle, applicationId, token).ConfigureAwait(false);
                     break;
 

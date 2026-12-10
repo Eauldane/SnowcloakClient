@@ -36,7 +36,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         public ModuleBody? Baseline { get; set; }
         public GposeBody? DesiredPose { get; set; }
         public string? LegacyAppearance { get; set; }
-        public List<FileStream> Pins { get; } = [];
+        public Dictionary<string, FileStream> Pins { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
     private readonly CommonSyncCoordinator _coordinator;
     private readonly SnowcloakConfigService _config;
@@ -72,6 +72,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     public string ResourceProvider => ProviderPrefix("resources");
     public bool AppearanceAvailable => AppearanceProvider.Length == 0 ? _appearance.APIAvailable : _coordinator.Find(AppearanceProvider, "appearance") != null;
     public bool ResourceAvailable => ResourceProvider.Length == 0 ? _resource.APIAvailable : _coordinator.Find(ResourceProvider, "resources") != null;
+    public bool UsesPenumbraAndGlamourer => ResourceProvider.Length == 0 && AppearanceProvider.Length == 0;
     public bool UsesNativeResources => ResourceProvider.Length != 0;
 
     public CommonSyncDomains(CommonSyncCoordinator coordinator, SnowcloakConfigService config, IPenumbraIpc resource, IGlamourerIpc appearance, IFramework framework, ILogger<CommonSyncDomains> logger, IpcCallerGlamourer appearanceSource, Snowcloak.Services.Mediator.SnowMediator mediator, IpcCallerPenumbra resourceSource, Snowcloak.PlayerData.Factories.GameObjectHandlerFactory handlers, OptionalLegacyAdapter optional, IpcCallerBrio gpose, Snowcloak.Services.DalamudUtilService game, IpcCallerKtisis ktisis)
@@ -220,9 +221,11 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         var resolvedFiles = ResourceState.Decode(resource, ObjectKind.Player).Files.Bindings.Where(b => b.Target is ContentTarget)
             .GroupBy(b => ((ContentTarget)b.Target).Hash).ToDictionary(group => group.Key.ToString(), group => paths[group.First().GamePath], StringComparer.Ordinal);
         await ApplyResourceAsync(logger, owner, target, ObjectKind.Player, resource, resolvedFiles, applicationId, token).ConfigureAwait(false);
-        await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
+        var redrawAfterAppearance = UsesPenumbraAndGlamourer;
+        if (!redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
         if (legacy) await ApplyLegacyAppearance(logger, owner, target, ObjectKind.Player, appearance!, applicationId, token).ConfigureAwait(false);
         else await ApplyAppearanceAsync(logger, owner, target, ObjectKind.Player, state, applicationId, token).ConfigureAwait(false);
+        if (redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
     }
 
     public async Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, Guid applicationId, CancellationToken token)
@@ -243,10 +246,13 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             var lease = await Acquire(owner, kind, "resources", target).ConfigureAwait(false);
             var files = prepared.Hashes.Select(hash => new ResolvedFile(hash, paths.TryGetValue(hash.ToString(), out var path)
                 ? path : throw new FileNotFoundException("A required resource was not resolved."))).ToImmutableArray();
-            var pins = new List<FileStream>();
             try
             {
-                foreach (var file in files) pins.Add(new(file.AbsoluteLocalPath, FileMode.Open, FileAccess.Read, FileShare.Read));
+                foreach (var file in files)
+                {
+                    var path = Path.GetFullPath(file.AbsoluteLocalPath);
+                    if (!lease.Pins.ContainsKey(path)) lease.Pins.Add(path, File.OpenRead(path));
+                }
                 if (lease.Provider is { } provider)
                 {
                     var bindRequest = await Request(lease, target, token).ConfigureAwait(false);
@@ -270,14 +276,11 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                     await EnsureCurrent(lease, target, token).ConfigureAwait(false);
                     await _resource.SetManipulationDataAsync(logger, applicationId, lease.Collection, metadata).ConfigureAwait(false);
                 }
-                lease.Pins.AddRange(pins); pins.Clear();
             }
             catch
             {
-                lease.Pins.AddRange(pins); pins.Clear();
                 await Release(lease).ConfigureAwait(false); throw;
             }
-            finally { foreach (var pin in pins) pin.Dispose(); }
         }
         finally { _gate.Release(); }
     }
@@ -375,7 +378,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             if (!previous.Releasing && registrationCurrent && previous.KtisisEpoch == ktisisEpoch && previous.Generation == identity.Generation && previous.Index == identity.Index && previous.Address == target.Address) return previous;
             if (previous.Provider != null && !_coordinator.Providers.Any(p => p.Token == previous.Provider.Token))
             {
-                _retiredPins.AddRange(previous.Pins); previous.Pins.Clear(); _leases.Remove(key);
+                _retiredPins.AddRange(previous.Pins.Values); previous.Pins.Clear(); _leases.Remove(key);
                 _logger.LogWarning("Retired an unavailable domain registration; file pins remain held until shutdown");
             }
             else await Release(previous).ConfigureAwait(false);
@@ -404,7 +407,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             if (current) await _appearanceSource.ReleaseCommonSyncAsync(lease.Index, lease.Address).ConfigureAwait(false);
         }
         else if (lease.Domain != "resources") await ReleaseOptional(lease).ConfigureAwait(false);
-        _leases.Remove((lease.Owner, lease.Kind, lease.Domain)); foreach (var pin in lease.Pins) pin.Dispose(); lease.Pins.Clear();
+        _leases.Remove((lease.Owner, lease.Kind, lease.Domain)); foreach (var pin in lease.Pins.Values) pin.Dispose(); lease.Pins.Clear();
     }
     private bool IsCurrent(Lease lease, IGameObjectHandle target)
         => !lease.Releasing && target.Address == lease.Address && (lease.Provider != null || lease.Epoch == Epoch(lease.Domain))

@@ -3,6 +3,7 @@ using Dalamud.Plugin.Services;
 using ElezenTools.Services;
 using ElezenTools.UI;
 using Microsoft.Extensions.Logging;
+using Snowcloak.API.Data;
 using Snowcloak.Configuration;
 using Snowcloak.Core.Display;
 using Snowcloak.Core.Scheduling;
@@ -73,7 +74,7 @@ public sealed partial class PairDisplayDecorationService : DisposableMediatorSub
         _tick = frameScheduler.Register("PairDisplayDecoration", TickInterval.EveryMilliseconds(200), TickPriority.Normal, GameSettingsCheck,
             FrameGates.Dead, FrameGates.Zoning, FrameGates.Cutscene);
         Mediator.Subscribe<PairHandlerVisibleMessage>(this, _ => RequestRedraw());
-        Mediator.Subscribe<NameplateRedrawMessage>(this, _ => RequestRedraw());
+        Mediator.Subscribe<NameplateRedrawMessage>(this, message => RequestRedraw(message.Force));
         Mediator.Subscribe<PairingAvailabilityChangedMessage>(this, _ => RequestRedraw(force: true));
         Mediator.Subscribe<RpAvailabilityChangedMessage>(this, _ => RequestRedraw(force: true));
     }
@@ -171,13 +172,15 @@ public sealed partial class PairDisplayDecorationService : DisposableMediatorSub
         }
 
         var localPlayerAddress = _dalamudUtil.GetPlayerPointer();
+        var self = _apiController.CurrentUser;
         foreach (var handler in handlers)
         {
             if (handler == null)
                 continue;
 
             if (handler.GameObject?.Address == localPlayerAddress
-                && TryApplyDecoration(handler, options, PairDisplayDecorationMapper.CreateSelfSubject(_apiController.DisplayColour, _apiController.DisplayGlowColour)))
+                && self != null && !self.SuppressedVanityColours.HasFlag(VanityColourSuppression.Nameplates)
+                && TryApplyDecoration(handler, options, PairDisplayDecorationMapper.CreateSelfSubject(self.DisplayColour, self.DisplayGlowColour)))
             {
                 continue;
             }
@@ -187,7 +190,8 @@ public sealed partial class PairDisplayDecorationService : DisposableMediatorSub
                 if (_namePlateRoleColorsEnabled && partyMembers.Contains(handler.GameObject?.Address ?? nint.MaxValue))
                     continue;
 
-                TryApplyDecoration(handler, options, PairDisplayDecorationMapper.CreatePairSubject(pair, allowPairVanity: true));
+                var allowVanity = !pair.UserData.SuppressedVanityColours.HasFlag(VanityColourSuppression.Nameplates);
+                TryApplyDecoration(handler, options, PairDisplayDecorationMapper.CreatePairSubject(pair, allowVanity));
             }
             else if (availableForPairing.TryGetValue(handler.GameObjectId, out var ident))
             {

@@ -7,6 +7,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Dalamud.Utility;
 using ElezenTools.UI;
+using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
 using Snowcloak.API.Data.Extensions;
 using Snowcloak.API.Dto;
@@ -219,6 +220,10 @@ public partial class CompactUi
                         _vanityColour = Colour.HexToVector3OrDefault(_apiController.DisplayColour, Vector3.One);
                         _useVanityGlowColour = !string.IsNullOrWhiteSpace(_apiController.DisplayGlowColour);
                         _vanityGlowColour = Colour.HexToVector3OrDefault(_apiController.DisplayGlowColour, Vector3.Zero);
+                        var suppressed = _apiController.CurrentUser?.SuppressedVanityColours ?? VanityColourSuppression.None;
+                        _colourVanityInGameChat = !suppressed.HasFlag(VanityColourSuppression.GameChat);
+                        _colourVanityInSnowcloakChat = !suppressed.HasFlag(VanityColourSuppression.SnowcloakChat);
+                        _colourVanityOnNameplates = !suppressed.HasFlag(VanityColourSuppression.Nameplates);
                     }
                     _showVanityIdModal = true;
                     RefreshPatreonStatus();

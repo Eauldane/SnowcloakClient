@@ -60,7 +60,17 @@ public sealed class RedrawManager : IDisposable
             using CancellationTokenSource combinedCts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken.Token, token, disposalToken);
             var combinedToken = combinedCts.Token;
             cancelToken.CancelAfter(TimeSpan.FromSeconds(15));
-            await handler.ActOnFrameworkAfterEnsureNoDrawAsync(action, combinedToken).ConfigureAwait(false);
+            await handler.ActOnFrameworkAfterEnsureNoDrawAsync(actor =>
+            {
+                var started = Stopwatch.GetTimestamp();
+                try { action(actor); }
+                finally
+                {
+                    var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    if (elapsed >= 50)
+                        logger.LogWarning("Slow redraw framework action {ApplicationId}: {InvocationMs:F2}ms synchronous invocation", applicationId, elapsed);
+                }
+            }, combinedToken).ConfigureAwait(false);
 
             if (!disposalToken.IsCancellationRequested)
                 await ObjectTableCache.WaitWhileCharacterIsDrawing(logger, handler, applicationId, 30000, combinedToken).ConfigureAwait(false);

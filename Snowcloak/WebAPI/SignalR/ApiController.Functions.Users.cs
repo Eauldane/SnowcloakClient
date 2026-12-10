@@ -185,22 +185,26 @@ public partial class ApiController
         {
             Alias = string.IsNullOrWhiteSpace(dto.VanityId) ? null : dto.VanityId.Trim(),
             HexString = dto.HexString == null ? currentUser.HexString : NormalizeVanityColour(dto.HexString),
-            GlowHexString = dto.GlowHexString == null ? currentUser.GlowHexString : NormalizeVanityColour(dto.GlowHexString)
+            GlowHexString = dto.GlowHexString == null ? currentUser.GlowHexString : NormalizeVanityColour(dto.GlowHexString),
+            SuppressedVanityColours = dto.SuppressedVanityColours ?? currentUser.SuppressedVanityColours,
         };
 
         var aliasChanged = !string.Equals(currentUser.Alias, updatedUser.Alias, StringComparison.Ordinal);
         var colorChanged = !string.Equals(currentUser.HexString, updatedUser.HexString, StringComparison.Ordinal);
         var glowChanged = !string.Equals(currentUser.GlowHexString, updatedUser.GlowHexString, StringComparison.Ordinal);
-        if (!aliasChanged && !colorChanged && !glowChanged)
+        var nameplateSettingChanged = (currentUser.SuppressedVanityColours ^ updatedUser.SuppressedVanityColours)
+            .HasFlag(VanityColourSuppression.Nameplates);
+        if (!aliasChanged && !colorChanged && !glowChanged
+            && currentUser.SuppressedVanityColours == updatedUser.SuppressedVanityColours)
         {
             return updated;
         }
 
         _connectionContext = _connectionContext.WithUser(updatedUser);
         Mediator.Publish(new ClearProfileDataMessage(updatedUser));
-        if (colorChanged || glowChanged)
+        if (colorChanged || glowChanged || nameplateSettingChanged)
         {
-            Mediator.Publish(new NameplateRedrawMessage());
+            Mediator.Publish(new NameplateRedrawMessage(Force: true));
         }
 
         return updated;

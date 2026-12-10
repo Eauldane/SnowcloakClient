@@ -29,16 +29,14 @@ public sealed class ChatIdentityResolver : IChatIdentityResolver
         var current = _pairManager.GetPairByUID(user.UID)?.UserData ?? user;
         var note = _notesStore.GetNoteForUid(user.UID);
         var name = string.IsNullOrWhiteSpace(note) ? current.AliasOrUID : note;
-        return new SenderDisplay(name, ParseColour(current.DisplayColour), ParseColour(current.DisplayGlowColour),
-            current.DisplayColour ?? string.Empty, current.DisplayGlowColour ?? string.Empty);
+        return CreateDisplay(name, current);
     }
 
     public SenderDisplay? Resolve(string uid)
     {
         if (string.Equals(uid, SelfUid, StringComparison.Ordinal))
         {
-            return new SenderDisplay(_apiController.DisplayName, ParseColour(_apiController.DisplayColour), ParseColour(_apiController.DisplayGlowColour),
-                _apiController.DisplayColour, _apiController.DisplayGlowColour);
+            return CreateDisplay(_apiController.DisplayName, _apiController.CurrentUser);
         }
 
         var pair = _pairManager.GetPairByUID(uid);
@@ -46,6 +44,20 @@ public sealed class ChatIdentityResolver : IChatIdentityResolver
     }
 
     public string ResolveName(string uid) => Resolve(uid)?.Name ?? uid;
+
+    private static SenderDisplay CreateDisplay(string name, UserData? user)
+    {
+        if (user == null)
+            return new SenderDisplay(name);
+
+        var snowcloakChat = !user.SuppressedVanityColours.HasFlag(VanityColourSuppression.SnowcloakChat);
+        var gameChat = !user.SuppressedVanityColours.HasFlag(VanityColourSuppression.GameChat);
+        return new SenderDisplay(name,
+            snowcloakChat ? ParseColour(user.DisplayColour) : null,
+            snowcloakChat ? ParseColour(user.DisplayGlowColour) : null,
+            gameChat ? user.DisplayColour ?? string.Empty : string.Empty,
+            gameChat ? user.DisplayGlowColour ?? string.Empty : string.Empty);
+    }
 
     private static Vector4? ParseColour(string? value)
     {
