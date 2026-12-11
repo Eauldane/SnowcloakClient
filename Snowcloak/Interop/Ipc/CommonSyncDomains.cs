@@ -27,10 +27,12 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         public required string Id { get; init; }
         public CommonSyncCoordinator.Provider? Provider { get; init; }
         public Guid Collection { get; set; }
+        public MetadataBody? AppliedMetadata { get; set; }
         public long Epoch { get; init; }
         public long? KtisisEpoch { get; init; }
         public ulong Request { get; set; }
         public bool Releasing { get; set; }
+        public Task<bool>? ReleaseTask { get; set; }
         public byte[]? Appearance { get; set; }
         public Guid? Profile { get; set; }
         public ModuleBody? Baseline { get; set; }
@@ -188,7 +190,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     public async Task ApplyLocalAsync(ILogger logger, string owner, IGameObjectHandle target, Dictionary<string, string> paths, string? metadata, string? appearance,
         Guid applicationId, CancellationToken token, byte[]? savedAppearance, MetadataBody? savedMetadata)
     {
-        var resource = await Task.Run(() =>
+        var (resource, resolvedFiles) = await Task.Run(() =>
         {
             var bindings = ImmutableArray.CreateBuilder<ResourceBinding>();
             var hashes = new Dictionary<string, ContentHash>(StringComparer.OrdinalIgnoreCase);
@@ -210,7 +212,10 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                 else value = new SwapTarget(path);
                 bindings.Add(new(gamePath, value));
             }
-            return new ResourceState(new(0, [new(new ResourcesBody(bindings.ToImmutable())), new(savedMetadata ?? ResourceSourceCodec.Decode(metadata ?? string.Empty))])).Encode();
+            var encoded = new ResourceState(new(0, [new(new ResourcesBody(bindings.ToImmutable())), new(savedMetadata ?? ResourceSourceCodec.Decode(metadata ?? string.Empty))])).Encode();
+            var resolved = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (path, hash) in hashes) resolved.TryAdd(hash.ToString(), path);
+            return (encoded, resolved);
         }, token).ConfigureAwait(false);
         var state = savedAppearance; var legacy = false;
         if (!string.IsNullOrEmpty(appearance))
@@ -218,9 +223,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             try { state = await Task.Run(() => AppearanceSourceCodec.Decode(appearance, ObjectKind.Player).Encode(), token).ConfigureAwait(false); }
             catch (NotSupportedException) when (AppearanceProvider.Length == 0) { legacy = true; }
         }
-        var resolvedFiles = ResourceState.Decode(resource, ObjectKind.Player).Files.Bindings.Where(b => b.Target is ContentTarget)
-            .GroupBy(b => ((ContentTarget)b.Target).Hash).ToDictionary(group => group.Key.ToString(), group => paths[group.First().GamePath], StringComparer.Ordinal);
-        await ApplyResourceAsync(logger, owner, target, ObjectKind.Player, resource, resolvedFiles, applicationId, token).ConfigureAwait(false);
+        await ApplyResourceAsync(logger, owner, target, ObjectKind.Player, resource, resolvedFiles, true, true, applicationId, token).ConfigureAwait(false);
         var redrawAfterAppearance = UsesPenumbraAndGlamourer;
         if (!redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
         if (legacy) await ApplyLegacyAppearance(logger, owner, target, ObjectKind.Player, appearance!, applicationId, token).ConfigureAwait(false);
@@ -228,31 +231,20 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         if (redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
     }
 
-    public async Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, Guid applicationId, CancellationToken token)
+    public async Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, bool updateFiles, bool updateMetadata, Guid applicationId, CancellationToken token)
     {
         await WaitForGateAsync(token).ConfigureAwait(false);
         try
         {
             if (document == null) { await ReleaseDomain(owner, kind, "resources").ConfigureAwait(false); return; }
-            var prepared = _preparedResources.GetValue(document, bytes =>
-            {
-                var state = ResourceState.Decode(bytes, kind);
-                var hashes = state.Files.Bindings.Select(binding => binding.Target).OfType<ContentTarget>()
-                    .Select(target => target.Hash).Distinct().ToImmutableArray();
-                return new(kind, state, hashes, bytes.ToImmutableArray(), new(() => ResourceSourceCodec.Encode(state.Metadata)));
-            });
-            if (prepared.Kind != kind) throw new InvalidDataException("Resource actor role does not match.");
-            var state = prepared.State;
             var lease = await Acquire(owner, kind, "resources", target).ConfigureAwait(false);
-            var files = prepared.Hashes.Select(hash => new ResolvedFile(hash, paths.TryGetValue(hash.ToString(), out var path)
-                ? path : throw new FileNotFoundException("A required resource was not resolved."))).ToImmutableArray();
+            var initialize = lease.Provider == null && lease.Collection == Guid.Empty;
+            if (lease.Provider == null && !initialize && !updateFiles && !updateMetadata) return;
             try
             {
-                foreach (var file in files)
-                {
-                    var path = Path.GetFullPath(file.AbsoluteLocalPath);
-                    if (!lease.Pins.ContainsKey(path)) lease.Pins.Add(path, File.OpenRead(path));
-                }
+                var (prepared, files, replacements, metadata) = await Task.Run(() =>
+                    PrepareResources(document, kind, paths, lease, initialize || updateFiles, initialize || updateMetadata,
+                        logger, applicationId, token), token).ConfigureAwait(false);
                 if (lease.Provider is { } provider)
                 {
                     var bindRequest = await Request(lease, target, token).ConfigureAwait(false);
@@ -262,7 +254,6 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                 }
                 else
                 {
-                    var metadata = await Task.Run(() => prepared.LegacyMetadata.Value, token).ConfigureAwait(false);
                     if (lease.Collection == Guid.Empty)
                     {
                         lease.Collection = await _resource.CreateTemporaryCollectionAsync(logger, owner + ":" + kind).ConfigureAwait(false);
@@ -270,20 +261,79 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                         await EnsureCurrent(lease, target, token).ConfigureAwait(false);
                         await _resourceSource.AssignCommonSyncAsync(lease.Collection, lease.Index, () => IsCurrent(lease, target)).ConfigureAwait(false);
                     }
-                    var replacements = state.Files.Bindings.ToDictionary(b => b.GamePath, b => b.Target is SwapTarget swap ? swap.GamePath : paths[((ContentTarget)b.Target).Hash.ToString()], StringComparer.Ordinal);
-                    await EnsureCurrent(lease, target, token).ConfigureAwait(false);
-                    await _resource.SetTemporaryModsAsync(logger, applicationId, lease.Collection, replacements).ConfigureAwait(false);
-                    await EnsureCurrent(lease, target, token).ConfigureAwait(false);
-                    await _resource.SetManipulationDataAsync(logger, applicationId, lease.Collection, metadata).ConfigureAwait(false);
+                    if (replacements != null)
+                    {
+                        await EnsureCurrent(lease, target, token).ConfigureAwait(false);
+                        await _resource.SetTemporaryModsAsync(logger, applicationId, lease.Collection, replacements).ConfigureAwait(false);
+                    }
+                    if (metadata != null)
+                    {
+                        await EnsureCurrent(lease, target, token).ConfigureAwait(false);
+                        await _resource.SetManipulationDataAsync(logger, applicationId, lease.Collection, metadata).ConfigureAwait(false);
+                        lease.AppliedMetadata = prepared.State.Metadata;
+                    }
                 }
             }
             catch
             {
-                await Release(lease).ConfigureAwait(false); throw;
+                await ReleaseAfterFailure(lease).ConfigureAwait(false); throw;
             }
         }
         finally { _gate.Release(); }
     }
+    private (PreparedResource Prepared, ImmutableArray<ResolvedFile> Files, Dictionary<string, string>? Replacements, string? Metadata)
+        PrepareResources(byte[] document, ObjectKind kind, Dictionary<string, string> paths, Lease lease, bool updateFiles,
+            bool updateMetadata, ILogger logger, Guid applicationId, CancellationToken token)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var opened = 0;
+        long openTicks = 0;
+        using var frames = new FrameworkFrameWindow(_framework);
+        try
+        {
+            var prepared = _preparedResources.GetValue(document, bytes =>
+            {
+                var state = ResourceState.Decode(bytes, kind);
+                var hashes = state.Files.Bindings.Select(binding => binding.Target).OfType<ContentTarget>()
+                    .Select(target => target.Hash).Distinct().ToImmutableArray();
+                return new(kind, state, hashes, bytes.ToImmutableArray(), new(() => ResourceSourceCodec.Encode(state.Metadata)));
+            });
+            if (prepared.Kind != kind) throw new InvalidDataException("Resource actor role does not match.");
+            var native = lease.Provider != null;
+            var files = ImmutableArray.CreateBuilder<ResolvedFile>();
+            if (native || updateFiles)
+            {
+                foreach (var hash in prepared.Hashes)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!paths.TryGetValue(hash.ToString(), out var path))
+                        throw new FileNotFoundException("A required resource was not resolved.");
+                    if (native) files.Add(new(hash, path));
+                    var fullPath = Path.GetFullPath(path);
+                    if (lease.Pins.ContainsKey(fullPath)) continue;
+                    var opening = Stopwatch.GetTimestamp();
+                    try { lease.Pins.Add(fullPath, File.OpenRead(fullPath)); }
+                    finally { openTicks += Stopwatch.GetTimestamp() - opening; }
+                    opened++;
+                }
+            }
+            var replacements = !native && updateFiles ? prepared.State.Files.Bindings.ToDictionary(b => b.GamePath,
+                b => b.Target is SwapTarget swap ? swap.GamePath : paths[((ContentTarget)b.Target).Hash.ToString()], StringComparer.Ordinal) : null;
+            var sendMetadata = !native && updateMetadata && (kind == ObjectKind.Player || lease.AppliedMetadata == null
+                || !lease.AppliedMetadata.Edits.SequenceEqual(prepared.State.Metadata.Edits));
+            return (prepared, files.ToImmutable(), replacements, sendMetadata ? prepared.LegacyMetadata.Value : null);
+        }
+        finally
+        {
+            var gapMs = frames.LongestGap.TotalMilliseconds;
+            var openMs = Stopwatch.GetElapsedTime(0, openTicks).TotalMilliseconds;
+            var elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            logger.Log(elapsedMs >= 50 ? LogLevel.Warning : LogLevel.Debug,
+                "Resource preparation {ApplicationId} {Kind}: {ElapsedMs:F2}ms worker time, {Opened} new file opens in {OpenMs:F2}ms, longest framework update gap during preparation {GapMs:F2}ms",
+                applicationId, kind, elapsedMs, opened, openMs, gapMs);
+        }
+    }
+
     public async Task ApplyAppearanceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Guid applicationId, CancellationToken token)
     {
         await WaitForGateAsync(token).ConfigureAwait(false);
@@ -311,7 +361,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             }
             lease.Appearance = document; lease.LegacyAppearance = null;
         }
-        catch { await ReleaseDomain(owner, kind, "appearance").ConfigureAwait(false); throw; }
+        catch { await ReleaseDomainAfterFailure(owner, kind, "appearance").ConfigureAwait(false); throw; }
         finally { _gate.Release(); }
     }
     private async Task ApplyLegacyAppearance(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, string source, Guid applicationId, CancellationToken token)
@@ -324,7 +374,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             await _appearanceSource.ApplyLegacyCommonSyncAsync(logger, target, source, applicationId, token, () => IsCurrent(lease, target)).ConfigureAwait(false);
             lease.LegacyAppearance = source;
         }
-        catch { await ReleaseDomain(owner, kind, "appearance").ConfigureAwait(false); throw; }
+        catch { await ReleaseDomainAfterFailure(owner, kind, "appearance").ConfigureAwait(false); throw; }
         finally { _gate.Release(); }
     }
 
@@ -357,14 +407,24 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     public async Task ReleaseAsync(string owner)
     {
         await WaitForGateAsync().ConfigureAwait(false);
+        (Lease Lease, Task<bool> Completion)[] releases;
         try
         {
-            var failures = new List<Exception>();
-            foreach (var lease in _leases.Values.Where(l => l.Owner == owner).OrderBy(l => l.Domain).ToArray())
-                try { await Release(lease).ConfigureAwait(false); } catch (Exception error) { failures.Add(error); }
-            if (failures.Count != 0) throw new AggregateException("Domain cleanup is incomplete.", failures);
+            releases = _leases.Values.Where(l => l.Owner == owner).OrderBy(l => l.Domain)
+                .Select(lease => (lease, BeginRelease(lease))).ToArray();
         }
         finally { _gate.Release(); }
+        if (releases.Length == 0) return;
+        var failures = new List<Exception>();
+        foreach (var release in releases)
+            try { await release.Completion.ConfigureAwait(false); } catch (Exception error) { failures.Add(error); }
+        await WaitForGateAsync().ConfigureAwait(false);
+        try
+        {
+            foreach (var release in releases.Where(r => r.Completion.IsCompletedSuccessfully)) FinishRelease(release.Lease, release.Completion.Result);
+        }
+        finally { _gate.Release(); }
+        if (failures.Count != 0) throw new AggregateException("Domain cleanup is incomplete.", failures);
     }
     private async Task<Lease> Acquire(string owner, ObjectKind kind, string domain, IGameObjectHandle target, long? ktisisEpoch = null)
     {
@@ -376,12 +436,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             var registrationCurrent = previous.Provider == null ? previousPrefix.Length == 0 && previous.Epoch == Epoch(domain)
                 : _coordinator.Find(previousPrefix, domain)?.Token == previous.Provider.Token;
             if (!previous.Releasing && registrationCurrent && previous.KtisisEpoch == ktisisEpoch && previous.Generation == identity.Generation && previous.Index == identity.Index && previous.Address == target.Address) return previous;
-            if (previous.Provider != null && !_coordinator.Providers.Any(p => p.Token == previous.Provider.Token))
-            {
-                _retiredPins.AddRange(previous.Pins.Values); previous.Pins.Clear(); _leases.Remove(key);
-                _logger.LogWarning("Retired an unavailable domain registration; file pins remain held until shutdown");
-            }
-            else await Release(previous).ConfigureAwait(false);
+            await Release(previous).ConfigureAwait(false);
         }
         if (_leases.Values.Any(l => l.Domain == domain && l.Index == identity.Index && l.Generation == identity.Generation)) throw new InvalidOperationException("Actor domain is owned by another synchronisation lease.");
         var prefix = ProviderPrefix(domain);
@@ -390,24 +445,72 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         _leases.Add(key, lease); return lease;
     }
     private Task ReleaseDomain(string owner, ObjectKind kind, string domain) => _leases.TryGetValue((owner, kind, domain), out var lease) ? Release(lease) : Task.CompletedTask;
+    private Task ReleaseDomainAfterFailure(string owner, ObjectKind kind, string domain)
+        => _leases.TryGetValue((owner, kind, domain), out var lease) ? ReleaseAfterFailure(lease) : Task.CompletedTask;
+    private async Task ReleaseAfterFailure(Lease lease)
+    {
+        try { await Release(lease).ConfigureAwait(false); }
+        catch (Exception error) { _logger.LogWarning(error, "Domain cleanup after failed application remains pending for {Domain}", lease.Domain); }
+    }
+    private Task<bool> CanRelease(Lease lease) => _framework.RunOnFrameworkThread(() => lease.Provider is { } provider
+        ? _coordinator.Providers.Any(p => p.Token == provider.Token)
+        : lease.Domain switch
+        {
+            "resources" => lease.Epoch == Epoch(lease.Domain) && _resource.APIAvailable,
+            "appearance" => lease.Epoch == Epoch(lease.Domain) && _appearance.APIAvailable,
+            _ => true,
+        });
+    private void Retire(Lease lease)
+    {
+        _retiredPins.AddRange(lease.Pins.Values); lease.Pins.Clear();
+        _leases.Remove((lease.Owner, lease.Kind, lease.Domain));
+        _logger.LogWarning("Retired an unavailable {Domain} registration; file pins held until shutdown", lease.Domain);
+    }
     private async Task Release(Lease lease)
     {
+        var released = await BeginRelease(lease).ConfigureAwait(false);
+        FinishRelease(lease, released);
+    }
+    private Task<bool> BeginRelease(Lease lease)
+    {
         lease.Releasing = true;
-        if (lease.Provider is { } provider)
-            await _coordinator.Call(provider, lease.Id, lease.Request, () => _coordinator.Release(provider, lease.Id), CancellationToken.None, release: true).ConfigureAwait(false);
-        else if (lease.Domain == "resources" && lease.Collection != Guid.Empty)
+        if (lease.ReleaseTask == null || lease.ReleaseTask.IsFaulted || lease.ReleaseTask.IsCanceled)
+            lease.ReleaseTask = ReleaseProvider(lease);
+        return lease.ReleaseTask;
+    }
+    private void FinishRelease(Lease lease, bool released)
+    {
+        var key = (lease.Owner, lease.Kind, lease.Domain);
+        if (!_leases.TryGetValue(key, out var current) || !ReferenceEquals(current, lease)) return;
+        if (!released) { Retire(lease); return; }
+        _leases.Remove(key); foreach (var pin in lease.Pins.Values) pin.Dispose(); lease.Pins.Clear();
+    }
+    private async Task<bool> ReleaseProvider(Lease lease)
+    {
+        if (!await CanRelease(lease).ConfigureAwait(false)) return false;
+        try
         {
-            await _resource.RemoveTemporaryCollectionAsync(_logger, Guid.NewGuid(), lease.Collection).ConfigureAwait(false);
-            using var handler = await _handlers.Create(lease.Kind, () => _coordinator.IsCurrent(lease.Index, lease.Generation, lease.Address) ? lease.Address : nint.Zero, false).ConfigureAwait(false);
-            if (handler.Address != nint.Zero) await _resource.RedrawAsync(_logger, handler, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
+            if (lease.Provider is { } provider)
+                await _coordinator.Call(provider, lease.Id, lease.Request, () => _coordinator.Release(provider, lease.Id), CancellationToken.None, release: true).ConfigureAwait(false);
+            else if (lease.Domain == "resources" && lease.Collection != Guid.Empty)
+            {
+                await _resource.RemoveTemporaryCollectionAsync(_logger, Guid.NewGuid(), lease.Collection).ConfigureAwait(false);
+                using var handler = await _handlers.Create(lease.Kind, () => _coordinator.IsCurrent(lease.Index, lease.Generation, lease.Address) ? lease.Address : nint.Zero, false).ConfigureAwait(false);
+                if (handler.Address != nint.Zero) await _resource.RedrawAsync(_logger, handler, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (lease.Domain == "appearance")
+            {
+                var current = await _framework.RunOnFrameworkThread(() => _coordinator.IsCurrent(lease.Index, lease.Generation, lease.Address)).ConfigureAwait(false);
+                if (current) await _appearanceSource.ReleaseCommonSyncAsync(lease.Index, lease.Address).ConfigureAwait(false);
+            }
+            else if (lease.Domain != "resources") await ReleaseOptional(lease).ConfigureAwait(false);
         }
-        else if (lease.Domain == "appearance")
+        catch
         {
-            var current = await _framework.RunOnFrameworkThread(() => _coordinator.IsCurrent(lease.Index, lease.Generation, lease.Address)).ConfigureAwait(false);
-            if (current) await _appearanceSource.ReleaseCommonSyncAsync(lease.Index, lease.Address).ConfigureAwait(false);
+            if (await CanRelease(lease).ConfigureAwait(false)) throw;
+            return false;
         }
-        else if (lease.Domain != "resources") await ReleaseOptional(lease).ConfigureAwait(false);
-        _leases.Remove((lease.Owner, lease.Kind, lease.Domain)); foreach (var pin in lease.Pins.Values) pin.Dispose(); lease.Pins.Clear();
+        return true;
     }
     private bool IsCurrent(Lease lease, IGameObjectHandle target)
         => !lease.Releasing && target.Address == lease.Address && (lease.Provider != null || lease.Epoch == Epoch(lease.Domain))
@@ -454,6 +557,6 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                 try { await Release(lease).ConfigureAwait(false); }
                 catch (Exception error) { _logger.LogError(error, "Domain release could not be observed during unload"); }
         }
-        finally { foreach (var pin in _retiredPins) pin.Dispose(); _retiredPins.Clear(); _gate.Release(); _gate.Dispose(); }
+        finally { foreach (var pin in _retiredPins) pin.Dispose(); _retiredPins.Clear(); _gate.Release(); }
     }
 }

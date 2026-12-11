@@ -144,7 +144,7 @@ public sealed partial class CommonSyncDomains
                 if (domain is SyncDomain.Title or SyncDomain.Pet or SyncDomain.Positionals or SyncDomain.StatusDisplays) logger.LogTrace("{Domain} submitted through legacy IPC", domain);
             }
         }
-        catch { await ReleaseDomain(owner, kind, id).ConfigureAwait(false); throw; }
+        catch { await ReleaseDomainAfterFailure(owner, kind, id).ConfigureAwait(false); throw; }
         finally { _gate.Release(); }
     }
     public async Task ReleaseOptionalAsync(string owner)

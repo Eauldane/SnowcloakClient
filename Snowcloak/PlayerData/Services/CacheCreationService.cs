@@ -369,7 +369,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         }
 
         if (_playerRelatedObjects.Any(p => p.Value.CurrentDrawCondition is
-            not (GameObjectDrawCondition.None or GameObjectDrawCondition.DrawObjectZero or GameObjectDrawCondition.ObjectZero)))
+            not (GameObjectDrawCondition.None or GameObjectDrawCondition.ObjectZero)))
         {
             Logger.LogDebug("Waiting for draw to finish before executing cache creation");
             return;
@@ -448,6 +448,10 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         {
             Logger.LogDebug("Cache Creation cancelled");
         }
+        catch (SnapshotCaptureDeferredException ex)
+        {
+            Logger.LogDebug("Deferring character capture: {Reason}", ex.Message);
+        }
         catch (Exception ex)
         {
             Logger.LogCritical(ex, "Error during Cache Creation Processing");
@@ -490,6 +494,7 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
             _lastSentSourcePathsByHash = sourcePathsByHash;
             if (_lastSentData != null && string.Equals(newData.DataHash.Value, _lastSentData.DataHash.Value, StringComparison.Ordinal))
             {
+                _publicationQueue.RefreshSources(newData.DataHash.Value, sourcePathsByHash);
                 Logger.LogDebug("Not sending data for {hash}", newData.DataHash.Value);
                 return;
             }
@@ -614,6 +619,13 @@ public sealed class CacheCreationService : DisposableMediatorSubscriberBase, IAs
         catch (OperationCanceledException)
         {
             Logger.LogDebug("Character data upload was cancelled");
+        }
+        catch (MissingAppearanceFilesException ex)
+        {
+            Logger.LogWarning(ex, "Local appearance sources changed; rebuilding character data before publication");
+            QueueAllBuilds("missing publication sources");
+            Mediator.Publish(new LocalCharacterDataPushFailedMessage(
+                new Dictionary<string, string>(data.ExtensionData, StringComparer.Ordinal), ex.Message));
         }
         catch (InvalidOperationException ex) when (string.Equals(ex.Message, "FileTransferManager is not initialized", StringComparison.Ordinal))
         {

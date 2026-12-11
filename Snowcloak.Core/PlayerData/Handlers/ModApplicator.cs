@@ -106,7 +106,8 @@ public sealed partial class ModApplicator
         if (_commonSync && changes.Any(change => change is PlayerChanges.ModFiles or PlayerChanges.ModManip or PlayerChanges.ForcedRedraw))
         {
             charaData.ResourceData.TryGetValue(kind, out var resource);
-            await _domains!.ApplyResourceAsync(logger, _owner, handle, kind, resource, _paths, applicationId, token).ConfigureAwait(false);
+            await _domains!.ApplyResourceAsync(logger, _owner, handle, kind, resource, _paths, changes.Contains(PlayerChanges.ModFiles),
+                changes.Contains(PlayerChanges.ModManip), applicationId, token).ConfigureAwait(false);
             if (redrawBeforeAppearance)
                 await _domains.RedrawAsync(logger, _owner, handle, kind, applicationId, token, replayAppearance: false).ConfigureAwait(false);
         }
@@ -128,7 +129,11 @@ public sealed partial class ModApplicator
                 var domain = change switch { PlayerChanges.Morphs => Snowcloak.API.CommonSync.SyncDomain.Morphs, PlayerChanges.Positionals => Snowcloak.API.CommonSync.SyncDomain.Positionals, PlayerChanges.Title => Snowcloak.API.CommonSync.SyncDomain.Title, _ => Snowcloak.API.CommonSync.SyncDomain.Pet };
                 var documents = change switch { PlayerChanges.Morphs => charaData.MorphsData, PlayerChanges.Positionals => charaData.PositionalsData, PlayerChanges.Title => charaData.TitleData, _ => charaData.PetData };
                 documents.TryGetValue(kind, out var document);
-                await _domains!.ApplyOptionalAsync(logger, _owner, handle, kind, domain, document, applicationId, token).ConfigureAwait(false);
+                try { await _domains!.ApplyOptionalAsync(logger, _owner, handle, kind, domain, document, applicationId, token).ConfigureAwait(false); }
+                catch (CommonSyncUnsupportedException error) when (domain == SyncDomain.Pet)
+                {
+                    logger.LogWarning("Skipping pet data: {Reason}", error.Message);
+                }
                 token.ThrowIfCancellationRequested(); continue;
             }
             switch (change)

@@ -64,7 +64,7 @@ public sealed class SnapshotBuilder
         {
             _logger.LogTrace("Pointer was zero for {objectKind}", playerRelatedObject.ObjectKind);
             if (playerRelatedObject.Address == nint.Zero) return null;
-            throw new InvalidOperationException("Actor drawing is unavailable for capture.");
+            throw new SnapshotCaptureDeferredException("Actor drawing is unavailable for capture.");
         }
 
         try
@@ -494,3 +494,5 @@ public enum SnapshotBuildStage
     MergeTransients,
     Fragment,
 }
+
+public sealed class SnapshotCaptureDeferredException(string reason) : Exception(reason);

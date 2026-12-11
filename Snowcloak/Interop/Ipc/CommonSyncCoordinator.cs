@@ -30,6 +30,25 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     private readonly ILogger<CommonSyncCoordinator> _logger;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Provider> _providers = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Token, string Lease, ulong Request), TaskCompletionSource<ApplyResult>> _pending = [];
+    private sealed class PendingRelease(TaskCompletionSource<ApplyResult> completion)
+    {
+        private ulong? _request;
+        private readonly List<ApplyResult> _early = [];
+        public TaskCompletionSource<ApplyResult> Completion { get; } = completion;
+        public void Accept(ApplyResult result)
+        {
+            if (result.Outcome is ApplyOutcome.Applied or ApplyOutcome.Submitted) return;
+            if (_request == null) _early.Add(result);
+            else if (result.RequestId == _request) Completion.TrySetResult(result);
+        }
+        public void SetRequest(ulong request)
+        {
+            _request = request;
+            foreach (var result in _early) Accept(result);
+            _early.Clear();
+        }
+    }
+    private readonly Dictionary<(string Token, string Lease), PendingRelease> _releases = [];
     private readonly Dictionary<ushort, (nint Address, ulong Id, ulong Generation)> _actors = [];
     private readonly List<Action> _unregister = [];
     private readonly ICallGateProvider<object> _initialized, _disposedEvent;
@@ -134,6 +153,8 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         provider.Completed.Unsubscribe(provider.OnCompleted); provider.Disposed.Unsubscribe(provider.OnDisposed);
         foreach (var key in _pending.Keys.Where(k => k.Token == token).ToArray())
         { _pending[key].TrySetException(new InvalidOperationException("CommonSync provider was unloaded.")); _pending.Remove(key); }
+        foreach (var key in _releases.Keys.Where(k => k.Token == token).ToArray())
+        { _releases[key].Completion.TrySetException(new InvalidOperationException("CommonSync provider was unloaded.")); _releases.Remove(key); }
         ProvidersChanged?.Invoke(); return Result(true, "Ok", token);
     }
     private static string Result(bool success, string code, string? token = null, string detail = "") => JsonSerializer.Serialize(new { success, code, token, detail });
@@ -146,6 +167,16 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     }
     private void Complete(string token, string lease, ulong request, byte[] bytes)
     {
+        if (_releases.TryGetValue((token, lease), out var releasing))
+        {
+            try
+            {
+                var result = ProviderCodec.DecodeResult(bytes);
+                if (result.RequestId == request) releasing.Accept(result);
+            }
+            catch (Exception error) { releasing.Completion.TrySetException(error); }
+            return;
+        }
         if (!_pending.TryGetValue((token, lease, request), out var completion)) return;
         try
         {
@@ -158,8 +189,35 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     public async Task<ApplyResult> Call(Provider provider, string lease, ulong request, Func<byte[]> invoke, CancellationToken token,
         bool release = false, [CallerMemberName] string operation = "")
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
+        var retryDelay = 50;
+        try
+        {
+            while (true)
+            {
+                var result = await CallOnce(provider, lease, request, invoke, timeout.Token, release, operation).ConfigureAwait(false);
+                if (!IsBusy(result)) return result;
+                await Task.Delay(retryDelay, timeout.Token).ConfigureAwait(false);
+                retryDelay = Math.Min(retryDelay * 2, 500);
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && timeout.IsCancellationRequested)
+        {
+            throw new TimeoutException("CommonSync provider did not complete the operation within 60 seconds.");
+        }
+    }
+    private static bool IsBusy(ApplyResult result)
+        => result.Outcome == ApplyOutcome.Retryable && !result.Issues.IsDefaultOrEmpty
+            && result.Issues.All(issue => issue.Code == IssueCode.Busy)
+            && result.Modules.All(module => module.Outcome == ApplyOutcome.Retryable && module.UnsupportedFeatures.IsDefaultOrEmpty);
+
+    private async Task<ApplyResult> CallOnce(Provider provider, string lease, ulong request, Func<byte[]> invoke, CancellationToken token,
+        bool release, string operation)
+    {
         var key = (provider.Token, lease, request);
         var completion = new TaskCompletionSource<ApplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasing = release ? new PendingRelease(completion) : null;
         var started = Stopwatch.GetTimestamp();
         double frameworkWaitMs = 0;
         double invokeMs = 0;
@@ -168,10 +226,21 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
             frameworkWaitMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             token.ThrowIfCancellationRequested();
             if (!_providers.ContainsKey(provider.Token)) throw new InvalidOperationException("CommonSync provider is unavailable.");
-            _pending.Add(key, completion);
+            if (releasing != null) _releases.Add((provider.Token, lease), releasing);
+            else _pending.Add(key, completion);
             var invoking = Stopwatch.GetTimestamp();
-            try { return ProviderCodec.DecodeResult(invoke()); }
-            catch { _pending.Remove(key); throw; }
+            try
+            {
+                var result = ProviderCodec.DecodeResult(invoke());
+                releasing?.SetRequest(result.RequestId);
+                return result;
+            }
+            catch
+            {
+                if (releasing != null) _releases.Remove((provider.Token, lease));
+                else _pending.Remove(key);
+                throw;
+            }
             finally
             {
                 invokeMs = Stopwatch.GetElapsedTime(invoking).TotalMilliseconds;
@@ -183,9 +252,10 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         var waiting = Stopwatch.GetTimestamp();
         try
         {
-            if (initial.RequestId != request && !(release && initial.RequestId == 0 && initial.Outcome == ApplyOutcome.Released)) throw new InvalidDataException("Provider returned a different request ID.");
+            if (!release && initial.RequestId != request) throw new InvalidDataException("Provider returned a different request ID.");
             var result = initial.Outcome == ApplyOutcome.Submitted
                 ? await completion.Task.WaitAsync(TimeSpan.FromSeconds(60), token).ConfigureAwait(false) : initial;
+            if (IsBusy(result)) return result;
             if (result.Modules.Any(module => !module.UnsupportedFeatures.IsDefaultOrEmpty || module.Outcome != (release ? ApplyOutcome.Released : ApplyOutcome.Applied)) || result.Outcome != (release ? ApplyOutcome.Released : ApplyOutcome.Applied))
             {
                 var message = $"CommonSync operation {result.Outcome}: {string.Join("; ", result.Issues.Select(i => i.Detail))}";
@@ -200,7 +270,11 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
             if (frameworkWaitMs + invokeMs + completionMs >= 1000)
                 _logger.LogWarning("Slow CommonSync provider {Provider} {Operation} request {Request}: framework {FrameworkMs:F0} ms, IPC {InvokeMs:F0} ms, completion wait {CompletionMs:F0} ms",
                     provider.Manifest.IpcPrefix, operation, request, frameworkWaitMs, invokeMs, completionMs);
-            await _framework.RunOnFrameworkThread(() => _pending.Remove(key)).ConfigureAwait(false);
+            await _framework.RunOnFrameworkThread(() =>
+            {
+                if (releasing != null) _releases.Remove((provider.Token, lease));
+                else _pending.Remove(key);
+            }).ConfigureAwait(false);
         }
     }
     public byte[] Apply(Provider p, ushort index, ulong generation, string lease, LocalApply apply)

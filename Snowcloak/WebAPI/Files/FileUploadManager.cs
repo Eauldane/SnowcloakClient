@@ -386,7 +386,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         Dictionary<string, FileCacheEntity> cachedEntriesByHash = new(StringComparer.Ordinal);
         foreach (var hash in hashesToVerify)
         {
-            var cacheEntry = _fileDbManager.GetFileCacheByHash(hash);
+            sourcePathsByHash.TryGetValue(hash, out var sourcePath);
+            var cacheEntry = await _fileDbManager.ResolveUploadSourceAsync(hash, sourcePath, uploadToken).ConfigureAwait(false);
             if (cacheEntry != null)
             {
                 cachedEntriesByHash[hash] = cacheEntry;
@@ -396,8 +397,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         var locallyMissingCount = hashesToVerify.Count - cachedEntriesByHash.Count;
         if (locallyMissingCount > 0)
         {
-            throw new InvalidOperationException(
-                $"Cannot publish the appearance because {locallyMissingCount} referenced file(s) are not available locally.");
+            throw new MissingAppearanceFilesException(locallyMissingCount);
         }
 
         hashesToVerify = cachedEntriesByHash.Keys.ToHashSet(StringComparer.Ordinal);

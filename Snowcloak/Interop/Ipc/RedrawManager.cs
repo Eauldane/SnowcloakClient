@@ -5,6 +5,8 @@ using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
 using Snowcloak.Utils;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Dalamud.Plugin.Services;
 
 namespace Snowcloak.Interop.Ipc;
 
@@ -15,12 +17,16 @@ public sealed class RedrawManager : IDisposable
     private readonly SemaphoreSlim _redrawSlots = new(2, 2);
     private int _disposed;
 
-    public RedrawManager(SnowMediator snowMediator)
+    private readonly IFramework _framework;
+
+    public RedrawManager(SnowMediator snowMediator, IFramework framework)
     {
         _snowMediator = snowMediator;
+        _framework = framework;
     }
 
-    public async Task RunWithRedrawSlotAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, Action<ICharacter> action, CancellationToken token)
+    public async Task RunWithRedrawSlotAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, Action<ICharacter> action, CancellationToken token,
+        [CallerMemberName] string operation = "")
     {
         ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(handler);
@@ -29,6 +35,7 @@ public sealed class RedrawManager : IDisposable
         var queuedAt = Stopwatch.GetTimestamp();
         await _redrawSlots.WaitAsync(token).ConfigureAwait(false);
         var slotAcquiredAt = Stopwatch.GetTimestamp();
+        using var frames = new FrameworkFrameWindow(_framework);
         try
         {
             await RunPenumbraRedrawAsync(logger, handler, applicationId, action, token).ConfigureAwait(false);
@@ -40,11 +47,11 @@ public sealed class RedrawManager : IDisposable
             if (totalMs >= 50)
             {
                 logger.LogWarning(
-                    "Slow redraw lifecycle {ApplicationId}: {TotalMs:F2}ms queue-to-completion, {SlotQueueMs:F2}ms waiting for a redraw slot, {LifecycleMs:F2}ms invocation/draw completion",
-                    applicationId,
+                    "Slow redraw lifecycle {ApplicationId} {Operation}: {TotalMs:F2}ms queue-to-completion, {SlotQueueMs:F2}ms waiting for a redraw slot, {LifecycleMs:F2}ms invocation/draw completion, longest framework update gap while holding slot {GapMs:F2}ms",
+                    applicationId, operation,
                     totalMs,
                     Stopwatch.GetElapsedTime(queuedAt, slotAcquiredAt).TotalMilliseconds,
-                    Stopwatch.GetElapsedTime(slotAcquiredAt).TotalMilliseconds);
+                    Stopwatch.GetElapsedTime(slotAcquiredAt).TotalMilliseconds, frames.LongestGap.TotalMilliseconds);
             }
         }
     }

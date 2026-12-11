@@ -62,11 +62,22 @@ internal sealed class CharacterDataPublicationQueue : IDisposable
                     continue;
                 }
 
-                // Cap the delay, not the number of attempts. Transient failures must
-                // recover even when the user makes no further appearance changes.
                 var delay = TimeSpan.FromSeconds(++failures switch { 1 => 2, 2 => 5, 3 => 10, _ => 30 });
                 await _changed.WaitAsync(delay, cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    public void RefreshSources(string dataHash, IReadOnlyDictionary<string, string> sourcePathsByHash)
+    {
+        lock (_gate)
+        {
+            if (_pending == null || !string.Equals(_pending.Data.DataHash.Value, dataHash, StringComparison.Ordinal)) return;
+            if (_pending.SourcePathsByHash.Count == sourcePathsByHash.Count
+                && sourcePathsByHash.All(pair => _pending.SourcePathsByHash.TryGetValue(pair.Key, out var path)
+                    && string.Equals(path, pair.Value, StringComparison.OrdinalIgnoreCase))) return;
+            _pending = _pending with { SourcePathsByHash = new Dictionary<string, string>(sourcePathsByHash, StringComparer.Ordinal), Revision = ++_revision };
+            if (_changed.CurrentCount == 0) _changed.Release();
         }
     }
 

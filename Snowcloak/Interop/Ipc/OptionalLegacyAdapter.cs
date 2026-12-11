@@ -59,8 +59,9 @@ public sealed class OptionalLegacyAdapter(IDalamudPluginInterface plugin, IFrame
                     throw new NotSupportedException("Moodles does not support the supplied status behavior.");
                 plugin.GetIpcSubscriber<nint, string, object>("Moodles.SetStatusManagerByPtrV2").InvokeAction(objects[index]!.Address, StatusDisplaysSourceCodec.Encode(statuses)); break;
             case PetBody p:
-                if (objects[index] is not IPlayerCharacter actor || actor.Name.TextValue != p.Owner.Name || actor.HomeWorld.RowId != p.Owner.HomeWorld || !ContentIdMatches(actor, p.Owner.ContentId))
-                    throw new InvalidDataException("Pet owner does not match the authorized actor.");
+                if (objects[index] is not IPlayerCharacter actor)
+                    throw new CommonSyncUnsupportedException("Pet data requires a player target.");
+                PetOwnerValidation.Require(p.Owner, actor.Name.TextValue, actor.HomeWorld.RowId, ContentId(actor));
                 plugin.GetIpcSubscriber<string, object>("PetRenamer.SetPlayerData").InvokeAction(PetSourceCodec.Encode(p)); break;
             default: throw new NotSupportedException("Unsupported legacy domain body.");
         }
@@ -83,8 +84,8 @@ public sealed class OptionalLegacyAdapter(IDalamudPluginInterface plugin, IFrame
             case "status-displays": plugin.GetIpcSubscriber<nint, object>("Moodles.ClearStatusManagerByPtrV2").InvokeAction(objects[index]!.Address); break;
         }
     });
-    private static unsafe bool ContentIdMatches(IPlayerCharacter actor, ulong contentId)
-        => contentId != 0 && ((FFXIVClientStructs.FFXIV.Client.Game.Character.BattleChara*)actor.Address)->Character.ContentId == contentId;
+    private static unsafe ulong ContentId(IPlayerCharacter actor)
+        => ((FFXIVClientStructs.FFXIV.Client.Game.Character.BattleChara*)actor.Address)->Character.ContentId;
     private void Require(SyncDomain domain, Func<bool> current)
     {
         if (!Available(OptionalState.Id(domain))) throw new InvalidOperationException("The selected legacy provider is unavailable.");

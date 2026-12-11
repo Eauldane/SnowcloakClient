@@ -338,6 +338,10 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         {
             return null;
         }
+        catch (NotImplementedException)
+        {
+            return null;
+        }
     }
 
     private void PrintAnalysis()

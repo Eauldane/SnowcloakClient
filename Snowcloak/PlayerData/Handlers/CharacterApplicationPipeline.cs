@@ -81,9 +81,10 @@ internal sealed partial class CharacterApplicationPipeline
 
     public CharacterData FilterReceivedData(CharacterData raw, PairFilterContext context)
     {
-        var data = InboundAppearancePolicy.Derive(raw, context);
-        _ = _modNullificationService.Apply(data, context.IsWhitelisted);
-        Snowcloak.Core.Appearance.ResourceProjection.UpdateFiles(data);
+        var changedRedirects = new HashSet<ObjectKind>();
+        var data = InboundAppearancePolicy.Derive(raw, context, changedRedirects);
+        _ = _modNullificationService.Apply(data, context.IsWhitelisted, changedRedirects);
+        Snowcloak.Core.Appearance.ResourceProjection.UpdateFiles(data, changedRedirects);
         return data;
     }
 
@@ -156,7 +157,8 @@ internal sealed partial class CharacterApplicationPipeline
         if (updateModdedPaths)
         {
             Dictionary<string, InstalledResource> installedResources = [];
-            List<FileReplacementData> toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken);
+            List<FileReplacementData> toDownloadReplacements;
+            (toDownloadReplacements, moddedPaths, moddedFileSizes) = await CalculateModdedDictionaryAsync(charaData, downloadToken).ConfigureAwait(false);
 
             if (toDownloadReplacements.Count > 0)
             {
@@ -177,14 +179,14 @@ internal sealed partial class CharacterApplicationPipeline
                     }
 
                     downloadToken.ThrowIfCancellationRequested();
-                    toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken);
+                    (toDownloadReplacements, moddedPaths, moddedFileSizes) = await CalculateModdedDictionaryAsync(charaData, downloadToken).ConfigureAwait(false);
                 }
 
                 installedResources = await _fileDbManager.FindInstalledResourcesAsync(
                     toDownloadReplacements.Select(file => file.Hash), downloadToken).ConfigureAwait(false);
                 if (installedResources.Count > 0)
                 {
-                    toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken, installedResources);
+                    (toDownloadReplacements, moddedPaths, moddedFileSizes) = await CalculateModdedDictionaryAsync(charaData, downloadToken, installedResources).ConfigureAwait(false);
                 }
 
                 if (toDownloadReplacements.Count > 0)
@@ -213,7 +215,7 @@ internal sealed partial class CharacterApplicationPipeline
                         return;
                     }
 
-                    toDownloadReplacements = TryCalculateModdedDictionary(charaData, out moddedPaths, out moddedFileSizes, downloadToken, installedResources);
+                    (toDownloadReplacements, moddedPaths, moddedFileSizes) = await CalculateModdedDictionaryAsync(charaData, downloadToken, installedResources).ConfigureAwait(false);
                     var blockingReplacements = toDownloadReplacements
                         .Where(replacement => !_downloadManager.IsHashForbidden(replacement.Hash))
                         .ToList();
@@ -305,17 +307,37 @@ internal sealed partial class CharacterApplicationPipeline
                     return null;
                 }
             }
+            Dictionary<string, string> paths = [];
+            long totalBytes = -1;
+            if (updateModdedPaths)
+            {
+                (paths, totalBytes) = await Task.Run(() =>
+                {
+                    var resolved = charaData.CommonSyncVersion >= 1
+                        ? moddedPaths.Where(pair => pair.Key.Hash != null).GroupBy(pair => pair.Key.Hash!, StringComparer.Ordinal)
+                            .ToDictionary(group => group.Key, group => group.First().Value, StringComparer.Ordinal)
+                        : moddedPaths.ToDictionary(pair => pair.Key.GamePath, pair => pair.Value, StringComparer.Ordinal);
+                    long total = -1;
+                    foreach (var path in moddedPaths.Values.Distinct(StringComparer.OrdinalIgnoreCase))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (!moddedFileSizes.TryGetValue(path, out var length))
+                        {
+                            var info = new FileInfo(path);
+                            if (!info.Exists) continue;
+                            length = info.Length;
+                        }
+                        total = Math.Max(0, total) + length;
+                    }
+                    return (resolved, total);
+                }, token).ConfigureAwait(false);
+            }
             bool applied;
             var modApplicationStarted = Stopwatch.GetTimestamp();
             try
             {
                 applied = await _modApplicator.ApplyModsAsync(Logger, _handler, handler, Pair.UserData.UID, TryGetObjectIdentityAsync,
-                    _handler.ApplicationId, updateModdedPaths, updateManip,
-                    charaData.CommonSyncVersion >= 1
-                        ? moddedPaths.Where(pair => pair.Key.Hash != null).GroupBy(pair => pair.Key.Hash!, StringComparer.Ordinal)
-                            .ToDictionary(group => group.Key, group => group.First().Value, StringComparer.Ordinal)
-                        : moddedPaths.ToDictionary(pair => pair.Key.GamePath, pair => pair.Value, StringComparer.Ordinal),
-                    charaData.ManipulationData, token, charaData).ConfigureAwait(false);
+                    _handler.ApplicationId, updateModdedPaths, updateManip, paths, charaData.ManipulationData, token, charaData).ConfigureAwait(false);
             }
             finally
             {
@@ -333,28 +355,7 @@ internal sealed partial class CharacterApplicationPipeline
                 return;
             }
 
-            if (updateModdedPaths)
-            {
-                _handler.LastAppliedDataBytes = -1;
-                foreach (var path in moddedPaths.Values.Distinct(StringComparer.OrdinalIgnoreCase))
-                {
-                    long length;
-                    if (moddedFileSizes.TryGetValue(path, out var cachedSize))
-                    {
-                        length = cachedSize;
-                    }
-                    else
-                    {
-                        var fileInfo = new FileInfo(path);
-                        if (!fileInfo.Exists) continue;
-                        length = fileInfo.Length;
-                    }
-
-                    if (_handler.LastAppliedDataBytes == -1) _handler.LastAppliedDataBytes = 0;
-
-                    _handler.LastAppliedDataBytes += length;
-                }
-            }
+            if (updateModdedPaths) _handler.LastAppliedDataBytes = totalBytes;
 
             token.ThrowIfCancellationRequested();
 
@@ -490,13 +491,17 @@ internal sealed partial class CharacterApplicationPipeline
         }
     }
 
-    private List<FileReplacementData> TryCalculateModdedDictionary(CharacterData charaData, out Dictionary<(string GamePath, string? Hash), string> moddedDictionary,
-        out Dictionary<string, long> moddedFileSizes, CancellationToken token, IReadOnlyDictionary<string, InstalledResource>? installedResources = null)
+    private Task<(List<FileReplacementData> Missing, Dictionary<(string GamePath, string? Hash), string> Paths, Dictionary<string, long> Sizes)>
+        CalculateModdedDictionaryAsync(CharacterData charaData, CancellationToken token, IReadOnlyDictionary<string, InstalledResource>? installedResources = null)
+        => Task.Run(() => CalculateModdedDictionary(charaData, token, installedResources), token);
+
+    private (List<FileReplacementData>, Dictionary<(string GamePath, string? Hash), string>, Dictionary<string, long>)
+        CalculateModdedDictionary(CharacterData charaData, CancellationToken token, IReadOnlyDictionary<string, InstalledResource>? installedResources)
     {
         Stopwatch st = Stopwatch.StartNew();
         ConcurrentBag<FileReplacementData> missingFiles = [];
-        moddedDictionary = [];
-        moddedFileSizes = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<(string GamePath, string? Hash), string> moddedDictionary;
+        Dictionary<string, long> moddedFileSizes;
         ConcurrentDictionary<(string GamePath, string? Hash), string> outputDict = new();
         ConcurrentDictionary<string, long> sizeByPath = new(StringComparer.OrdinalIgnoreCase);
 
@@ -563,7 +568,7 @@ internal sealed partial class CharacterApplicationPipeline
         }
         st.Stop();
         LogModdedPathsCalculated(st.ElapsedMilliseconds, missingFiles.Count, moddedDictionary.Keys.Count);
-        return [.. missingFiles];
+        return ([.. missingFiles], moddedDictionary, moddedFileSizes);
     }
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Nothing to update for {obj}")]

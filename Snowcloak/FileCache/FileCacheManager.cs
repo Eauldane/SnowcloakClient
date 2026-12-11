@@ -109,6 +109,25 @@ public sealed class FileCacheManager : IHostedService
         return CreateEntry(CachePathRoot.Cache, path, hash, useFileNameAsHash: false);
     }
 
+    public async Task<FileCacheEntity?> ResolveUploadSourceAsync(string hash, string? sourcePath, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var existing = GetFileCacheByHash(hash);
+        if (existing != null || string.IsNullOrEmpty(sourcePath)) return existing;
+        try
+        {
+            var entries = GetFileCachesByPaths([sourcePath]);
+            if (entries.TryGetValue(sourcePath, out var entry) && entry != null)
+                return HasRequestedHash(entry, hash) ? entry : null;
+            if (!File.Exists(sourcePath)) return null;
+            var imported = await ImportResourceSourceAsync(sourcePath, Path.GetExtension(sourcePath).TrimStart('.'), token).ConfigureAwait(false);
+            var importedEntries = GetFileCachesByPaths([imported]);
+            return importedEntries.TryGetValue(imported, out entry) && HasRequestedHash(entry, hash) ? entry : null;
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
     public FileCacheEntity? CreateSubstEntry(string path)
     {
         using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter();

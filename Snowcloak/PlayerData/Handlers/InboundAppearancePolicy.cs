@@ -11,7 +11,7 @@ namespace Snowcloak.PlayerData.Handlers;
 
 public static class InboundAppearancePolicy
 {
-    public static CharacterData Derive(CharacterData canonical, PairFilterContext context)
+    public static CharacterData Derive(CharacterData canonical, PairFilterContext context, HashSet<ObjectKind>? changedRedirects = null)
     {
         ArgumentNullException.ThrowIfNull(canonical);
         var data = canonical.Clone();
@@ -61,20 +61,24 @@ public static class InboundAppearancePolicy
             data.PositionalsData[kind] = new OptionalState(SyncDomain.Positionals, new((uint)kind, [new(offsets)])).Encode();
         }
 
-        foreach (var objectKind in data.FileReplacements.Keys.ToList())
+        const AppearanceCategoryMask fileCategories = AppearanceCategoryMask.Sound | AppearanceCategoryMask.Animation | AppearanceCategoryMask.Vfx;
+        bool AllowsPath(string path) =>
+            ((allowed & AppearanceCategoryMask.Sound) != 0 || !IsSound(path))
+            && ((allowed & AppearanceCategoryMask.Animation) != 0 || !IsAnimation(path))
+            && ((allowed & AppearanceCategoryMask.Vfx) != 0 || !IsVfx(path));
+
+        foreach (var (kind, files) in data.FileReplacements)
         {
-            data.FileReplacements[objectKind] = data.FileReplacements[objectKind]
-                .Select(file => new FileReplacementData
+            if ((allowed & fileCategories) != fileCategories)
+            {
+                foreach (var file in files)
                 {
-                    Hash = file.Hash,
-                    FileSwapPath = file.FileSwapPath,
-                    GamePaths = file.GamePaths.Where(path =>
-                        ((allowed & AppearanceCategoryMask.Sound) != 0 || !IsSound(path))
-                        && ((allowed & AppearanceCategoryMask.Animation) != 0 || !IsAnimation(path))
-                        && ((allowed & AppearanceCategoryMask.Vfx) != 0 || !IsVfx(path))).ToArray(),
-                })
-                .Where(file => file.GamePaths.Length > 0)
-                .ToList();
+                    if (Array.TrueForAll(file.GamePaths, AllowsPath)) continue;
+                    file.GamePaths = Array.FindAll(file.GamePaths, AllowsPath);
+                    changedRedirects?.Add(kind);
+                }
+            }
+            files.RemoveAll(file => file.GamePaths.Length == 0);
         }
 
         return data;

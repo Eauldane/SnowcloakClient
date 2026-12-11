@@ -26,7 +26,7 @@ public sealed class ModNullificationService
         _humanCmpDefaultsProvider = humanCmpDefaultsProvider;
     }
 
-    public ModNullificationKind Apply(CharacterData data, bool isWhitelisted)
+    public ModNullificationKind Apply(CharacterData data, bool isWhitelisted, HashSet<ObjectKind>? changedRedirects = null)
     {
         var config = _performanceConfigService.Current;
         if (isWhitelisted)
@@ -36,7 +36,7 @@ public sealed class ModNullificationService
 
         var kinds = ModNullificationKind.None;
 
-        var removedVfxCount = config.NullifyVfx ? RemoveFileReplacements(data, ".atex", ".avfx") : 0;
+        var removedVfxCount = config.NullifyVfx ? RemoveFileReplacements(data, changedRedirects, ".atex", ".avfx") : 0;
         if (removedVfxCount > 0)
         {
             kinds |= ModNullificationKind.Vfx;
@@ -44,7 +44,7 @@ public sealed class ModNullificationService
         }
         if (config.NullifyVfx && StatusDisplaysProjection.SuppressCustomVfx(data)) kinds |= ModNullificationKind.Vfx;
 
-        var removedSfxCount = config.NullifySfx ? RemoveFileReplacements(data, ".scd") : 0;
+        var removedSfxCount = config.NullifySfx ? RemoveFileReplacements(data, changedRedirects, ".scd") : 0;
         if (removedSfxCount > 0)
         {
             kinds |= ModNullificationKind.Sfx;
@@ -61,8 +61,11 @@ public sealed class ModNullificationService
                 {
                     var state = ResourceState.Decode(data.ResourceData[kind], kind);
                     var edits = state.Metadata.Edits.Where(edit => edit is not RspEdit rsp || rsp.Attribute is not (0 or 1 or 4 or 5)).ToImmutableArray();
-                    if (edits.Length != state.Metadata.Edits.Length) kinds |= ModNullificationKind.Height;
-                    data.ResourceData[kind] = new ResourceState(new((uint)kind, [new(state.Files), new(new MetadataBody(edits))])).Encode();
+                    if (edits.Length == state.Metadata.Edits.Length) continue;
+                    kinds |= ModNullificationKind.Height;
+                    var metadata = new MetadataBody(edits);
+                    data.ResourceData[kind] = new ResourceState(new((uint)kind, [new(state.Files), new(metadata)])).Encode();
+                    if (kind == ObjectKind.Player) data.ManipulationData = ResourceSourceCodec.Encode(metadata);
                 }
             }
             else if (PenumbraMetaManipulationCodec.TryRemoveHeightEntries(data.ManipulationData, out var filteredManipulations, out var removedCount))
@@ -174,17 +177,15 @@ public sealed class ModNullificationService
                 && estimatedCentimeters > config.HeightEstimatedCentimeters;
     }
 
-    private static int RemoveFileReplacements(CharacterData data, params string[] extensions)
+    private static int RemoveFileReplacements(CharacterData data, HashSet<ObjectKind>? changedRedirects, params string[] extensions)
     {
         var removedCount = 0;
-        foreach (var objectKind in data.FileReplacements.Keys.ToList())
+        foreach (var (kind, files) in data.FileReplacements)
         {
-            var filteredReplacements = data.FileReplacements[objectKind]
-                .Where(replacement => !replacement.GamePaths.Any(path =>
-                    extensions.Any(extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))))
-                .ToList();
-            removedCount += data.FileReplacements[objectKind].Count - filteredReplacements.Count;
-            data.FileReplacements[objectKind] = filteredReplacements;
+            var removed = files.RemoveAll(replacement => replacement.GamePaths.Any(path =>
+                extensions.Any(extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase))));
+            if (removed > 0) changedRedirects?.Add(kind);
+            removedCount += removed;
         }
 
         return removedCount;

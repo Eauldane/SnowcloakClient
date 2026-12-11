@@ -383,7 +383,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Informational,
             "Applying Character Data")));
 
-        var charaDataToUpdate = CharacterDataDiffer.Diff(_appliedState.CachedData, characterData);
+        var charaDataToUpdate = CharacterDataDiffer.Diff(_appliedState.CachedData, characterData, _ipcManager.Domains.UsesNativeResources);
         CharacterApplicationPlanner.ApplyForceModifiers(charaDataToUpdate, _appliedState.CachedData, characterData,
             forceApplyCustomization, forceApplyMods);
 
@@ -448,7 +448,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     // flag, cache the latest data, and notify. Does not itself apply anything.
     private void CacheDataForDeferredApplication(CharacterData characterData)
     {
-        var hasDiffMods = CharacterDataDiffer.Diff(_appliedState.CachedData, characterData)
+        var hasDiffMods = CharacterDataDiffer.Diff(_appliedState.CachedData, characterData, _ipcManager.Domains.UsesNativeResources)
             .ContainsAny(PlayerChanges.ModManip, PlayerChanges.ModFiles);
         if (hasDiffMods || _appliedState.ForceApplyMods || (PlayerCharacter == IntPtr.Zero && _appliedState.CachedData == null))
         {

@@ -8,7 +8,7 @@ public static class CharacterDataDiffer
 {
     private static readonly ObjectKind[] ObjectKinds = Enum.GetValues<ObjectKind>();
 
-    public static CharacterDataChangeSet Diff(CharacterData? oldData, CharacterData newData)
+    public static CharacterDataChangeSet Diff(CharacterData? oldData, CharacterData newData, bool nativeResources = true)
     {
         ArgumentNullException.ThrowIfNull(newData);
 
@@ -23,7 +23,16 @@ public static class CharacterDataDiffer
             oldData.ResourceData.TryGetValue(objectKind, out var oldResource); newData.ResourceData.TryGetValue(objectKind, out var newResource);
             if (!(oldResource ?? []).AsSpan().SequenceEqual(newResource ?? []))
             {
-                changes.Add(objectKind, PlayerChanges.ModFiles); changes.Add(objectKind, PlayerChanges.ModManip); changes.Add(objectKind, PlayerChanges.ForcedRedraw);
+                if (nativeResources || oldResource == null || newResource == null)
+                {
+                    changes.Add(objectKind, PlayerChanges.ModFiles);
+                    changes.Add(objectKind, PlayerChanges.ModManip);
+                }
+                else if (objectKind != ObjectKind.Player)
+                {
+                    changes.Add(objectKind, PlayerChanges.ModManip);
+                }
+                changes.Add(objectKind, PlayerChanges.ForcedRedraw);
             }
             CompareDomain(oldData.MorphsData, newData.MorphsData, objectKind, PlayerChanges.Morphs, changes);
             CompareDomain(oldData.TitleData, newData.TitleData, objectKind, PlayerChanges.Title, changes);
