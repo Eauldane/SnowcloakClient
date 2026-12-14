@@ -39,6 +39,7 @@ internal sealed partial class CharacterApplicationPipeline
     private readonly FileDownloadManager _downloadManager;
     private readonly PlayerPerformanceService _playerPerformanceService;
     private readonly IApplyGameState _gameState;
+    private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileDbManager;
     private readonly DatabaseService _databaseService;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
@@ -52,7 +53,7 @@ internal sealed partial class CharacterApplicationPipeline
         PairAppliedState appliedState, BackgroundTaskTracker backgroundTasks, CancellationTokenSource runtimeCts,
         SingleFlightCts applicationFlight, SingleFlightCts downloadFlight, SemaphoreSlim applicationGate,
         FileDownloadManager downloadManager, PlayerPerformanceService playerPerformanceService, IpcManager ipcManager,
-        IApplyGameState gameState, FileCacheManager fileDbManager, DatabaseService databaseService,
+        IApplyGameState gameState, DalamudUtilService dalamudUtil, FileCacheManager fileDbManager, DatabaseService databaseService,
         GameObjectHandlerFactory gameObjectHandlerFactory, ModNullificationService modNullificationService,
         UsageStatisticsService usageStatisticsService, ApplicationAdmissionController applicationAdmissionController)
     {
@@ -69,6 +70,7 @@ internal sealed partial class CharacterApplicationPipeline
         _downloadManager = downloadManager;
         _playerPerformanceService = playerPerformanceService;
         _gameState = gameState;
+        _dalamudUtil = dalamudUtil;
         _fileDbManager = fileDbManager;
         _databaseService = databaseService;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
@@ -122,6 +124,7 @@ internal sealed partial class CharacterApplicationPipeline
         }
         catch (InvalidOperationException ex) when (string.Equals(ex.Message, "FileTransferManager is not initialized", StringComparison.Ordinal))
         {
+            _appliedState.RequireModRecovery();
             LogSkippingDownloadNotInitialized(_handler);
             PublishApplicationState(SnowcloakApplicationState.Failed, "File transfers are not ready.");
         }
@@ -284,22 +287,13 @@ internal sealed partial class CharacterApplicationPipeline
 
             var handler = _handler.CharaHandler;
             if (handler == null)
-            {
-                LogAbortingNullHandler(_handler);
-                PublishApplicationState(SnowcloakApplicationState.Failed, "The target character is no longer available.");
-                return;
-            }
+                throw new InvalidOperationException("The target character is no longer available.");
 
             async Task<(ushort Index, nint Address, ulong GameObjectId)?> TryGetObjectIdentityAsync()
             {
                 try
                 {
-                    return await Service.RunOnFrameworkAsync<(ushort Index, nint Address, ulong GameObjectId)?>(() =>
-                    {
-                        var actor = handler.GetGameObject();
-                        return actor == null || actor.ObjectIndex == ushort.MaxValue ? null
-                            : (actor.ObjectIndex, actor.Address, actor.GameObjectId);
-                    }).ConfigureAwait(false);
+                    return await Service.RunOnFrameworkAsync(() => ResolvePlayerIdentity(handler)).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is NullReferenceException or AccessViolationException)
                 {
@@ -307,6 +301,11 @@ internal sealed partial class CharacterApplicationPipeline
                     return null;
                 }
             }
+
+            var identity = await TryGetObjectIdentityAsync().ConfigureAwait(false)
+                ?? throw new InvalidOperationException("The target character is no longer available.");
+            token.ThrowIfCancellationRequested();
+            _appliedState.LastKnownPlayerAddress = identity.Address;
             Dictionary<string, string> paths = [];
             long totalBytes = -1;
             if (updateModdedPaths)
@@ -336,7 +335,8 @@ internal sealed partial class CharacterApplicationPipeline
             var modApplicationStarted = Stopwatch.GetTimestamp();
             try
             {
-                applied = await _modApplicator.ApplyModsAsync(Logger, _handler, handler, Pair.UserData.UID, TryGetObjectIdentityAsync,
+                applied = await _modApplicator.ApplyModsAsync(Logger, _handler, handler, Pair.UserData.UID,
+                    async () => await TryGetObjectIdentityAsync().ConfigureAwait(false) == identity ? identity : null,
                     _handler.ApplicationId, updateModdedPaths, updateManip, paths, charaData.ManipulationData, token, charaData).ConfigureAwait(false);
             }
             finally
@@ -357,6 +357,8 @@ internal sealed partial class CharacterApplicationPipeline
 
             if (updateModdedPaths) _handler.LastAppliedDataBytes = totalBytes;
 
+            if (await TryGetObjectIdentityAsync().ConfigureAwait(false) != identity)
+                throw new InvalidOperationException("The target character changed during application.");
             token.ThrowIfCancellationRequested();
 
             var unsupportedAppearances = _appliedState.UnsupportedAppearances;
@@ -365,7 +367,7 @@ internal sealed partial class CharacterApplicationPipeline
             {
                 foreach (var kind in updatedData)
                 {
-                    var (attempted, unsupportedReason) = await ApplyCustomizationDataAsync(_handler.ApplicationId, kind, charaData, token).ConfigureAwait(false);
+                    var (attempted, unsupportedReason) = await ApplyCustomizationDataAsync(_handler.ApplicationId, kind, charaData, handler, identity, token).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
                     if (unsupportedReason != null)
                     {
@@ -382,6 +384,10 @@ internal sealed partial class CharacterApplicationPipeline
             {
                 customizationMs = Stopwatch.GetElapsedTime(customizationStarted).TotalMilliseconds;
             }
+
+            if (await TryGetObjectIdentityAsync().ConfigureAwait(false) != identity)
+                throw new InvalidOperationException("The target character changed during application.");
+            token.ThrowIfCancellationRequested();
 
             // Keep forced Penumbra recovery armed through download, admission and every IPC
             // mutation. Only the generation that planned a fully committed application may clear it.
@@ -413,13 +419,8 @@ internal sealed partial class CharacterApplicationPipeline
             var handler = _handler.CharaHandler;
             if (handler == null || handler.Address == nint.Zero)
             {
-                // The character object went away mid-application: mark invisible so it is
-                // re-detected, force a re-apply, and keep the data cached for the retry.
                 _handler.RearmVisibilityTracking();
                 _handler.IsVisible = false;
-                _appliedState.RequireModRecovery();
-                _appliedState.CachedData = charaData;
-                Mediator.Publish(new PairDataAppliedMessage(Pair.UserData.UID, charaData));
                 PublishApplicationState(SnowcloakApplicationState.Idle);
                 LogPlayerTurnedNull(ex);
             }
@@ -460,18 +461,31 @@ internal sealed partial class CharacterApplicationPipeline
     private static partial void LogSlowAppearanceOperation(ILogger logger, Guid applicationId, string operation,
         double totalMs, double modApplicationMs, double customizationMs);
 
-    private async Task<(bool Attempted, string? UnsupportedReason)> ApplyCustomizationDataAsync(Guid applicationId, KeyValuePair<ObjectKind, IReadOnlyList<PlayerChanges>> changes, CharacterData charaData, CancellationToken token)
+    private (ushort Index, nint Address, ulong GameObjectId)? ResolvePlayerIdentity(GameObjectHandler handler)
     {
-        if (_handler.PlayerCharacter == nint.Zero) return default;
-        var ptr = _handler.PlayerCharacter;
-        _appliedState.LastKnownPlayerAddress = ptr;
+        if (!_dalamudUtil.CanReadCharacterObjects || handler != _handler.CharaHandler || handler.Address == nint.Zero)
+            return null;
+
+        var address = _dalamudUtil.GetLivePlayerCharacterFromCachedTableByIdent(Pair.Ident);
+        if (address != handler.Address || handler.GetGameObject() is not { ObjectIndex: < ushort.MaxValue } actor)
+            return null;
+
+        return (actor.ObjectIndex, actor.Address, actor.GameObjectId);
+    }
+
+    private async Task<(bool Attempted, string? UnsupportedReason)> ApplyCustomizationDataAsync(Guid applicationId,
+        KeyValuePair<ObjectKind, IReadOnlyList<PlayerChanges>> changes, CharacterData charaData, GameObjectHandler player,
+        (ushort Index, nint Address, ulong GameObjectId) identity, CancellationToken token)
+    {
+        nint ResolveRelatedAddress(Func<nint, nint> getAddress)
+            => ResolvePlayerIdentity(player) == identity ? getAddress(identity.Address) : nint.Zero;
 
         var handler = changes.Key switch
         {
-            ObjectKind.Player => _handler.CharaHandler!,
-            ObjectKind.Companion => await _gameObjectHandlerFactory.Create(changes.Key, () => _gameState.GetCompanion(ptr), isWatched: false).ConfigureAwait(false),
-            ObjectKind.MinionOrMount => await _gameObjectHandlerFactory.Create(changes.Key, () => _gameState.GetMinionOrMount(ptr), isWatched: false).ConfigureAwait(false),
-            ObjectKind.Pet => await _gameObjectHandlerFactory.Create(changes.Key, () => _gameState.GetPet(ptr), isWatched: false).ConfigureAwait(false),
+            ObjectKind.Player => player,
+            ObjectKind.Companion => await _gameObjectHandlerFactory.Create(changes.Key, () => ResolveRelatedAddress(_gameState.GetCompanion), isWatched: false).ConfigureAwait(false),
+            ObjectKind.MinionOrMount => await _gameObjectHandlerFactory.Create(changes.Key, () => ResolveRelatedAddress(_gameState.GetMinionOrMount), isWatched: false).ConfigureAwait(false),
+            ObjectKind.Pet => await _gameObjectHandlerFactory.Create(changes.Key, () => ResolveRelatedAddress(_gameState.GetPet), isWatched: false).ConfigureAwait(false),
             _ => throw new NotSupportedException("ObjectKind not supported: " + changes.Key)
         };
 
@@ -479,6 +493,8 @@ internal sealed partial class CharacterApplicationPipeline
         {
             if (handler.Address == nint.Zero)
             {
+                if (handler == player)
+                    throw new InvalidOperationException("The target character is no longer available.");
                 return default;
             }
 
@@ -487,7 +503,7 @@ internal sealed partial class CharacterApplicationPipeline
         }
         finally
         {
-            if (handler != _handler.CharaHandler) handler.Dispose();
+            if (handler != player) handler.Dispose();
         }
     }
 
@@ -591,9 +607,6 @@ internal sealed partial class CharacterApplicationPipeline
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Starting application task for {obj}")]
     private partial void LogStartingApplicationTask(object obj);
-
-    [LoggerMessage(Level = LogLevel.Information, Message = "Aborting application task, character handler is null for {obj}")]
-    private partial void LogAbortingNullHandler(object obj);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Failed to resolve object index for {handler}")]
     private partial void LogFailedResolveObjectIndex(Exception ex, object handler);

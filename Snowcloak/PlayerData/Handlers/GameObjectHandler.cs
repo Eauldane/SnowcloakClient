@@ -298,12 +298,13 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
     private bool IsBeingDrawn()
     {
-        if (_haltProcessing)
+        var gposeActor = _dalamudUtil.IsInGpose && ObjectIndex is >= 201 and < 243;
+        if (_haltProcessing || gposeActor)
         {
             RefreshFromFramework();
         }
 
-        if (_dalamudUtil.IsAnythingDrawing)
+        if (!gposeActor && _dalamudUtil.IsAnythingDrawing)
         {
             LogGlobalDrawBlock(Logger, this);
             return true;

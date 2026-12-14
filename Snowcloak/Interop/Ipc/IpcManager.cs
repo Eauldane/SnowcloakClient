@@ -126,8 +126,11 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         }
 
         if (!Domains.UsesNativeResources) Penumbra.CheckModDirectory();
-        WarnUnavailable("Resource", Domains.ResourceAvailable, ref _shownResourceUnavailable);
-        WarnUnavailable("Appearance", Domains.AppearanceAvailable, ref _shownAppearanceUnavailable);
+        if (Domains.Coordinator.DiscoveryComplete)
+        {
+            WarnUnavailable("Resource", Domains.ResourceAvailable, ref _shownResourceUnavailable);
+            WarnUnavailable("Appearance", Domains.AppearanceAvailable, ref _shownAppearanceUnavailable);
+        }
 
         foreach (var caller in _ipcCallers)
         {

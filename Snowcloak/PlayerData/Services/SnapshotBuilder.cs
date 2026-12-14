@@ -153,16 +153,20 @@ public sealed class SnapshotBuilder
             var capture = await _ipcManager.Domains.CaptureResources(state.Handler).ConfigureAwait(false);
             _snowMediator.Publish(new NativeResourceSourcesMessage(state.ObjectKind,
                 capture.Redirects.Where(redirect => redirect.Kind == LocalRedirectKind.SourceFile).Select(redirect => redirect.Target).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()));
-            var imported = new List<FileReplacement>();
+            var replacements = new HashSet<FileReplacement>(FileReplacementComparer.Instance);
             foreach (var group in capture.Redirects.GroupBy(r => (r.Target, r.Kind)))
             {
                 var gamePaths = group.Select(r => r.GamePath).ToArray();
-                var path = group.Key.Kind == LocalRedirectKind.SourceFile
-                    ? await _fileCacheManager.ImportResourceSourceAsync(group.Key.Target, SupportedFileTypes.GetCacheExtension(gamePaths), ct).ConfigureAwait(false)
-                    : group.Key.Target;
-                imported.Add(new(gamePaths, path));
+                var replacement = new FileReplacement(gamePaths, group.Key.Target);
+                if (group.Key.Kind == LocalRedirectKind.SourceFile)
+                {
+                    var source = await _fileCacheManager.NativeResources.IndexAsync(group.Key.Target,
+                        SupportedFileTypes.GetCacheExtension(gamePaths), ct).ConfigureAwait(false);
+                    replacement.Hash = source.Hash;
+                }
+                replacements.Add(replacement);
             }
-            state.Fragment.FileReplacements = imported.ToHashSet(FileReplacementComparer.Instance);
+            state.Fragment.FileReplacements = replacements;
             state.Fragment.ResourceMetadata = capture.MetadataBody!.Value.ToArray();
             return;
         }
@@ -261,13 +265,16 @@ public sealed class SnapshotBuilder
 
         ct.ThrowIfCancellationRequested();
 
-        var toCompute = state.Fragment.FileReplacements.Where(f => !f.IsFileSwap).ToArray();
+        var toCompute = state.Fragment.FileReplacements.Where(f => !f.IsFileSwap && f.Hash.Length == 0).ToArray();
         _logger.LogDebug("Getting Hashes for {amount} Files", toCompute.Length);
-        var computedPaths = _fileCacheManager.GetFileCachesByPaths(toCompute.Select(c => c.ResolvedPath).ToArray());
-        foreach (var file in toCompute)
+        if (toCompute.Length > 0)
         {
-            ct.ThrowIfCancellationRequested();
-            file.Hash = computedPaths[file.ResolvedPath]?.Hash ?? string.Empty;
+            var computedPaths = _fileCacheManager.GetFileCachesByPaths(toCompute.Select(c => c.ResolvedPath).ToArray());
+            foreach (var file in toCompute)
+            {
+                ct.ThrowIfCancellationRequested();
+                file.Hash = computedPaths[file.ResolvedPath]?.Hash ?? string.Empty;
+            }
         }
 
         var removed = state.Fragment.FileReplacements.RemoveWhere(f => !f.IsFileSwap && string.IsNullOrEmpty(f.Hash));

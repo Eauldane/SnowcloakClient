@@ -53,7 +53,9 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     private readonly List<Action> _unregister = [];
     private readonly ICallGateProvider<object> _initialized, _disposedEvent;
     private ulong _generation, _request;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private volatile bool _discoveryComplete;
+    internal bool DiscoveryComplete => _discoveryComplete;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     public event Action? ProvidersChanged;
     public Func<string, string[]> SelectedDomains { get; set; } = _ => [];
@@ -70,7 +72,12 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         var status = plugin.GetIpcProvider<string, string>("CommonSync.GetProviderStatus.V1"); status.RegisterFunc(Status); _unregister.Add(status.UnregisterFunc);
         var changed = plugin.GetIpcProvider<string, ushort, ulong, byte[], object>("CommonSync.ProviderChanged.V1"); changed.RegisterAction(Changed); _unregister.Add(changed.UnregisterAction);
         framework.Update += Update;
-        framework.RunOnFrameworkThread(() => _initialized.SendMessage());
+        framework.RunOnFrameworkThread(() =>
+        {
+            if (_disposed) return;
+            try { _initialized.SendMessage(); }
+            finally { _discoveryComplete = true; }
+        });
     }
 
     public Provider[] Providers => _providers.Values.ToArray();
@@ -117,6 +124,7 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
             var disposed = _plugin.GetIpcSubscriber<object>($"{prefix}.Disposed.V1"); Action onDisposed = () => Unregister(token);
             completed.Subscribe(onCompleted); disposed.Subscribe(onDisposed);
             _providers.TryAdd(token, new() { Token = token, Name = name, Manifest = manifest, Completed = completed, OnCompleted = onCompleted, Disposed = disposed, OnDisposed = onDisposed });
+            _logger.LogInformation("Registered CommonSync provider {Prefix} for {Domains}", prefix, string.Join(", ", manifest.Domains.Select(d => d.Id)));
             ProvidersChanged?.Invoke(); return Result(true, "Ok", token);
         }
         catch (Exception exception) { _logger.LogDebug(exception, "CommonSync registration rejected"); return Result(false, "InvalidManifest", null, exception.Message); }
@@ -305,13 +313,18 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
+        if (_disposed) return;
         await _framework.RunOnFrameworkThread(DisposeCore).ConfigureAwait(false);
     }
     private void DisposeCore()
     {
         if (_disposed) return; _disposed = true;
-        _disposedEvent.SendMessage(); _framework.Update -= Update;
+        _framework.Update -= Update;
+        try { _disposedEvent.SendMessage(); }
+        catch (Exception error) { _logger.LogWarning(error, "CommonSync disposal notification failed"); }
+        foreach (var action in _unregister) action();
+        _unregister.Clear();
         foreach (var token in _providers.Keys.ToArray()) Unregister(token);
-        foreach (var action in _unregister) action(); _unregister.Clear(); _actors.Clear();
+        _actors.Clear();
     }
 }

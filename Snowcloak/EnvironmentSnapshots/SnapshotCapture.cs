@@ -9,6 +9,7 @@ namespace Snowcloak.EnvironmentSnapshots;
 
 public sealed record CapturedSnapshot(string Staging, List<BackupFileDto> Files, List<BackupDocumentDto> Documents, string ContentHash) : IDisposable
 {
+    public WeaveLibrary? Weave { get; init; }
     public string[] Mods { get; init; } = [];
     public TimeSpan HashingTime { get; init; }
     public TimeSpan DocumentTime { get; init; }
@@ -47,8 +48,11 @@ public sealed class SnapshotCapture
                 string stage = Path.Combine(stagingRoot, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
                 try
                 {
-                    var mods = Inventory(modRoot);
-                    var inputs = Enumerate(modRoot, mods, pluginRoots, ct, progress, attempt + 1);
+                    var weave = pluginRoots.TryGetValue("Weave", out var settings) ? WeaveLibrary.Read(settings.Root) : null;
+                    if (weave != null && !string.Equals(weave.Root, modRoot, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Weave storage changed. Refresh and retry.");
+                    var mods = Inventory(modRoot, weave);
+                    var inputs = Enumerate(modRoot, mods, weave, pluginRoots, ct, progress, attempt + 1);
                     int checkedFiles = 0;
                     progress?.Invoke(new(0, inputs.Count * 2, attempt + 1, ""));
                     var files = new List<BackupFileDto>(); var docs = new List<BackupDocumentDto>();
@@ -103,10 +107,11 @@ public sealed class SnapshotCapture
                         progress?.Invoke(new(++checkedFiles, inputs.Count * 2, attempt + 1, input.Mod + "/" + input.Path));
                     }
                     var stabilityStarted = Stopwatch.GetTimestamp();
-                    var afterMods = Inventory(modRoot);
-                    var after = Enumerate(modRoot, afterMods, pluginRoots, ct, progress, attempt + 1);
+                    var afterLibrary = weave == null ? null : WeaveLibrary.Read(settings.Root);
+                    var afterMods = Inventory(modRoot, afterLibrary);
+                    var after = Enumerate(modRoot, afterMods, afterLibrary, pluginRoots, ct, progress, attempt + 1);
                     progress?.Invoke(new(checkedFiles, inputs.Count * 2, attempt + 1, ""));
-                    bool stable = mods.SequenceEqual(afterMods, StringComparer.Ordinal) && inputs.SequenceEqual(after);
+                    bool stable = weave?.Json == afterLibrary?.Json && mods.SequenceEqual(afterMods, StringComparer.Ordinal) && inputs.SequenceEqual(after);
                     foreach (var input in after)
                     {
                         if (yield != null) await yield(ct).ConfigureAwait(false);
@@ -120,15 +125,17 @@ public sealed class SnapshotCapture
                     docs = docs.OrderBy(d => d.Plugin, StringComparer.Ordinal).ThenBy(d => d.Path, StringComparer.Ordinal).ToList();
                     var hints = new Dictionary<string, List<string>>();
                     var filesByPath = files.ToDictionary(f => f.Mod + "/" + f.Path, StringComparer.OrdinalIgnoreCase);
-                    foreach (var definition in files.Where(f => Path.GetFileName(f.Path).Equals("default_mod.json", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(f.Path).StartsWith("group_", StringComparison.OrdinalIgnoreCase) && f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)))
+                    var options = weave == null ? default : new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip };
+                    foreach (var definition in files.Where(f => weave == null || f.Mod != WeaveLibrary.OverrideFolder)
+                        .Where(f => Path.GetFileName(f.Path).Equals("default_mod.json", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(f.Path).StartsWith("group_", StringComparison.OrdinalIgnoreCase) && f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)))
                     {
                         var rawDefinition = await File.ReadAllBytesAsync(sourcesByHash[definition.Hash][0], ct).ConfigureAwait(false);
                         if (Hasher.Hash(rawDefinition).ToString().ToUpperInvariant() != definition.Hash) throw new IOException("Package metadata changed during capture.");
                         int offset = rawDefinition.Length >= 3 && rawDefinition[0] == 0xEF && rawDefinition[1] == 0xBB && rawDefinition[2] == 0xBF ? 3 : 0;
                         JsonDocument json;
-                        try { json = JsonDocument.Parse(rawDefinition.AsMemory(offset)); }
+                        try { json = JsonDocument.Parse(rawDefinition.AsMemory(offset), options); }
                         catch (JsonException ex) { throw new InvalidDataException($"Invalid package metadata {definition.Mod}/{definition.Path}: {ex.Message}", ex); }
-                        using (json) AddGamePaths(json.RootElement, definition.Mod, filesByPath, hints);
+                        using (json) AddGamePaths(json.RootElement, definition.Mod, filesByPath, hints, weave == null);
                     }
                     var metadataFiles = files.Where(f => f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)).ToList();
                     foreach (var metadata in metadataFiles)
@@ -139,10 +146,12 @@ public sealed class SnapshotCapture
                     }
                     files.RemoveAll(f => f.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                     docs = docs.OrderBy(d => d.Plugin, StringComparer.Ordinal).ThenBy(d => d.Path, StringComparer.Ordinal).ToList();
-                    if (!mods.SequenceEqual(Inventory(modRoot), StringComparer.Ordinal)) { Directory.Delete(stage, true); continue; }
+                    if (weave != null)
+                        docs.Single(d => d.Plugin == "Weave" && d.Path == "library.json").Json = weave.Json;
+                    if (weave == null && !mods.SequenceEqual(Inventory(modRoot, null), StringComparer.Ordinal)) { Directory.Delete(stage, true); continue; }
                     var digest = Hasher.Hash(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { Files = files, Documents = docs }))).ToString().ToUpperInvariant();
                     documentTime += Stopwatch.GetElapsedTime(metadataStarted);
-                    return new CapturedSnapshot(stage, files, docs, digest) { Mods = mods, HashingTime = hashingTime, DocumentTime = documentTime, StabilityTime = stabilityTime,
+                    return new CapturedSnapshot(stage, files, docs, digest) { Mods = mods, Weave = weave, HashingTime = hashingTime, DocumentTime = documentTime, StabilityTime = stabilityTime,
                         GamePathHints = hints, SourcesByHash = sourcesByHash, MetadataFiles = metadataFiles };
                 }
                 catch (IOException) when (attempt < 2) { Directory.Delete(stage, true); }
@@ -150,8 +159,9 @@ public sealed class SnapshotCapture
             }
             throw new IOException("Selected content changed during three capture attempts. Retry when changes settle.");
         }, ct);
-    private static string[] Inventory(string root) => Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Order(StringComparer.Ordinal).ToArray();
-    private static void AddGamePaths(JsonElement node, string mod, IReadOnlyDictionary<string, BackupFileDto> files, Dictionary<string, List<string>> hints)
+    private static string[] Inventory(string root, WeaveLibrary? weave)
+        => (weave?.Packages.Keys.AsEnumerable() ?? Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>()).Order(StringComparer.Ordinal).ToArray();
+    private static void AddGamePaths(JsonElement node, string mod, IReadOnlyDictionary<string, BackupFileDto> files, Dictionary<string, List<string>> hints, bool requireAssets)
     {
         if (node.ValueKind == JsonValueKind.Object)
             foreach (var property in node.EnumerateObject())
@@ -162,17 +172,18 @@ public sealed class SnapshotCapture
                         if (mapping.Value.ValueKind != JsonValueKind.String) continue;
                         var physical = mapping.Value.GetString()!.Replace('\\', '/');
                         files.TryGetValue(mod + "/" + physical, out var content);
+                        if (content == null && !requireAssets) continue;
                         if (content == null) throw new InvalidDataException("Unsupported package mapping: physical file is outside the captured package or missing.");
                         if (!hints.TryGetValue(content.Hash, out var paths)) hints[content.Hash] = paths = [];
                         paths.Add(mapping.Name);
                     }
-                else AddGamePaths(property.Value, mod, files, hints);
+                else AddGamePaths(property.Value, mod, files, hints, requireAssets);
             }
         else if (node.ValueKind == JsonValueKind.Array)
-            foreach (var item in node.EnumerateArray()) AddGamePaths(item, mod, files, hints);
+            foreach (var item in node.EnumerateArray()) AddGamePaths(item, mod, files, hints, requireAssets);
     }
     private sealed record Input(string FullPath, string Mod, string Path, string? Plugin);
-    private static List<Input> Enumerate(string modRoot, IEnumerable<string> mods, IReadOnlyDictionary<string, (string Root, string Version)> pluginRoots, CancellationToken ct, Action<SnapshotCaptureProgress>? progress, int attempt)
+    private static List<Input> Enumerate(string modRoot, IEnumerable<string> mods, WeaveLibrary? weave, IReadOnlyDictionary<string, (string Root, string Version)> pluginRoots, CancellationToken ct, Action<SnapshotCaptureProgress>? progress, int attempt)
     {
         var result = new List<Input>();
         progress?.Invoke(new(0, 0, attempt, "", SnapshotPhase.Enumerating));
@@ -183,7 +194,7 @@ public sealed class SnapshotCapture
         }
         foreach (var mod in mods.Order(StringComparer.Ordinal))
         {
-            var directory = SnapshotSafety.Source(modRoot, mod);
+            var directory = weave?.Packages[mod] ?? SnapshotSafety.Source(modRoot, mod);
             if (!Directory.Exists(directory)) throw new IOException("A selected mod no longer exists.");
             foreach (var file in Walk(directory, ct))
             {
@@ -191,8 +202,17 @@ public sealed class SnapshotCapture
                 Add(new(SnapshotSafety.Source(directory, Path.GetRelativePath(directory, file).Replace('\\', '/')), mod, Path.GetRelativePath(directory, file).Replace('\\', '/'), null));
             }
         }
+        if (weave != null)
+            foreach (var (path, file) in weave.Overrides)
+                Add(new(file, WeaveLibrary.OverrideFolder, path, null));
         foreach (var (plugin, settings) in pluginRoots.OrderBy(p => p.Key, StringComparer.Ordinal))
         {
+            if (plugin == "Weave")
+            {
+                foreach (var file in Directory.EnumerateFiles(settings.Root).Select(Path.GetFileName).OfType<string>().Where(WeaveLibrary.IsSetting))
+                    Add(new(SnapshotSafety.Source(settings.Root, file), "@Weave", file, plugin));
+                continue;
+            }
             if (File.Exists(settings.Root + ".json")) Add(new(SnapshotSafety.Source(Path.GetDirectoryName(settings.Root)!, Path.GetFileName(settings.Root) + ".json"), "@" + plugin, "@config.json", plugin));
             // Check for stuff that only has a config file
             if (!Directory.Exists(settings.Root))

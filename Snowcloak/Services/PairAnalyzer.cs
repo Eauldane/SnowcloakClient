@@ -22,8 +22,6 @@ public sealed class PairAnalyzer : DisposableMediatorSubscriberBase, IAsyncDispo
             fileCacheManager,
             modelAnalyzer,
             nameof(PairAnalyzer),
-            ignoreCacheEntries: false,
-            AnalysisCachePathChoice.Last,
             () => Mediator.Publish(new PairDataAnalyzedMessage(Pair.UserData.UID)),
             includeImportantNotes: false,
             logSubject: Pair.UserData.UID);
@@ -33,7 +31,7 @@ public sealed class PairAnalyzer : DisposableMediatorSubscriberBase, IAsyncDispo
         {
             if (msg.CharacterData != null)
             {
-                _engine.QueueBaseAnalysis(msg.CharacterData);
+                _engine.QueueBaseAnalysis(msg.CharacterData, AnalysisFileSource.Pair);
             }
             else
             {
@@ -44,7 +42,7 @@ public sealed class PairAnalyzer : DisposableMediatorSubscriberBase, IAsyncDispo
         var lastReceivedData = pair.LastReceivedCharacterData;
         if (lastReceivedData != null)
         {
-            _engine.QueueBaseAnalysis(lastReceivedData);
+            _engine.QueueBaseAnalysis(lastReceivedData, AnalysisFileSource.Pair);
         }
 #endif
     }

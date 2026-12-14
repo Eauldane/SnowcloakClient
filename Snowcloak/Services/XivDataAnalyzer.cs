@@ -177,9 +177,9 @@ public sealed class XivDataAnalyzer
         if (_failedCalculatedTris.Contains(hash, StringComparer.Ordinal))
             return 0;
 
-        var cachedPath = _fileCacheManager.GetFileCacheByHash(hash, preferSubst: true)?.ResolvedFilepath;
-        var filePath = cachedPath ?? installedPath;
-        if (filePath == null || (cachedPath != null && !cachedPath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)))
+        var cached = _fileCacheManager.GetFileCacheByHash(hash, preferSubst: true);
+        var filePath = cached?.ResolvedFilepath ?? installedPath;
+        if (filePath == null || (cached != null && !string.Equals(cached.Extension, "mdl", StringComparison.OrdinalIgnoreCase)))
             return 0;
 
         try
@@ -236,7 +236,7 @@ public sealed class XivDataAnalyzer
             return default;
 
         var path = _fileCacheManager.GetFileCacheByHash(hash);
-        if (path == null || !path.ResolvedFilepath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+        if (path == null || !string.Equals(path.Extension, "tex", StringComparison.OrdinalIgnoreCase))
             return default;
 
         var filePath = path.ResolvedFilepath;

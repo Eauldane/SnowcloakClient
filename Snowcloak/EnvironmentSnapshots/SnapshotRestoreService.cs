@@ -57,6 +57,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     public bool NeedsRecovery => _unreadableRecovery || _journal?.Consistent == false;
     public bool UnreadableRecovery => _unreadableRecovery;
     public string[] RequiredPlugins { get; private set; } = [];
+    public int ModCount { get; private set; }
     public Guid Snapshot { get; private set; }
     public string ModRoot { get; set; } = "";
     public bool AllowPartial { get; set; }
@@ -102,19 +103,25 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _previewOperation = operation; _previewFinished = finished; var ct = operation.Token;
         RepairUnavailable = false; Previewing = true; Error = null; Progress.Reset(); Progress.Phase(SnapshotPhase.Preview);
+        var checkingDestination = Snapshot == id && Choices.Count != 0 && !string.IsNullOrWhiteSpace(ModRoot);
         Choices = []; CustomizePlusCodes = [];
         try
         {
             var summary = await _backups.ReadAsync<BackupSummaryDto>($"backups/{id}/summary", ct).ConfigureAwait(false);
             if (!summary.Complete) throw new InvalidOperationException("Only complete snapshots can be restored.");
-            Snapshot = id; if (string.IsNullOrWhiteSpace(ModRoot)) ModRoot = _backups.ModRoot ?? ""; var previewChoices = new List<RestoreChoice>(); var previewCodes = new Dictionary<string, string>();
-            if (string.IsNullOrWhiteSpace(ModRoot)) throw new IOException("Select a usable Penumbra destination before preview.");
+            if (!recovering && _backups.UsesWeave && _backups.UnavailableReason is { } reason) throw new InvalidOperationException(reason);
+            if (!recovering && !checkingDestination)
+                ModRoot = await _backups.ReadRootAsync(ct).ConfigureAwait(false) ?? "";
+            Snapshot = id;
+            var previewChoices = new List<RestoreChoice>(); var previewCodes = new Dictionary<string, string>();
+            if (string.IsNullOrWhiteSpace(ModRoot)) throw new IOException("Load Weave or select a Penumbra mod folder before preview.");
             for (int offset = 0; ; offset += 256)
             {
                 var page = await _backups.ReadAsync<BackupPageDto>($"backups/{id}/page?offset={offset}", ct).ConfigureAwait(false);
                 foreach (var file in page.Files)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (file.Mod == "@Weave") throw new InvalidDataException("Weave settings must be backup documents.");
                     if (file.Mod.StartsWith('@') && !PersistentPluginFiles.Include(file.Path)) continue;
                     var target = Target(file.Mod, file.Path);
                     bool exists = System.IO.File.Exists(target);
@@ -134,6 +141,12 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             await foreach (var document in _backups.ReadDocumentsAsync(id, ct).ConfigureAwait(false))
             {
                 ct.ThrowIfCancellationRequested();
+                if (document.Plugin == "Weave")
+                {
+                    if (!WeaveLibrary.IsSetting(document.Path) || PersistentDocumentCodec.IsOpaque(document.Json))
+                        throw new InvalidDataException("Unsupported Weave settings document.");
+                    if (document.Path == "library.json") document.Json = WeaveLibrary.Restore(document.Json, ModRoot);
+                }
                 bool packageDocument = ModPackageDocuments.IsPackage(document);
                 if (!packageDocument && !PersistentPluginFiles.Include(document.Path)) continue;
                 if (packageDocument) _ = ModPackageDocuments.ReadBytes(document);
@@ -150,6 +163,11 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                     previewCodes[document.Path] = SnapshotSafety.CustomizePlusCode(document.Json, version);
                 }
             }
+            var weave = recovering ? _journal!.LoadedPlugins.GetValueOrDefault("Weave") : _backups.UsesWeave;
+            ValidateProvider(previewChoices, weave);
+            ModCount = previewChoices.Select(c => c.Document is { } doc && ModPackageDocuments.IsPackage(doc)
+                    ? doc.Path[..doc.Path.IndexOf('/')] : c.File?.Mod)
+                .Where(name => name != null && !name.StartsWith('@') && (!weave || name != WeaveLibrary.OverrideFolder)).Distinct().Count();
             SnapshotSafety.AssertUnique(previewChoices.Select(c => c.Destination));
             ct.ThrowIfCancellationRequested();
             Choices = previewChoices; CustomizePlusCodes = previewCodes;
@@ -160,6 +178,16 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         catch (Exception ex) { Error = ex.Message; Progress.Phase(SnapshotPhase.Failed); Status = "Preview failed: " + ex.Message; Choices = []; }
         finally { Previewing = false; _previewOperation = null; finished.TrySetResult(); }
     }
+    private static void ValidateProvider(List<RestoreChoice> choices, bool weave)
+    {
+        var library = choices.Any(c => c.Document is { Plugin: "Weave", Path: "library.json" });
+        if (library != weave)
+            throw new InvalidOperationException(library ? "Load Weave to restore this backup." : "Load Penumbra instead of Weave to restore this backup.");
+        if (choices.Any(c => weave ? c.Document?.Plugin is "Penumbra" or "Glamourer" || c.File?.Mod is "@Penumbra" or "@Glamourer"
+                                  : c.Document?.Plugin == "Weave"))
+            throw new InvalidDataException("The backup contains incompatible plugin settings.");
+    }
+
     private static string DocumentTitle(BackupDocumentDto document)
     {
         var parsed = JsonNode.Parse(document.Json);
@@ -238,7 +266,11 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
             _lease ??= await SnapshotExclusion.AcquireAsync(ct).ConfigureAwait(false);
             _mediator.Publish(new HaltScanMessage("Environment restore"));
             while (_monitor.IsScanRunning) await Task.Delay(100, ct).ConfigureAwait(false);
-            _lifecycle.Validate(_pi.InstalledPlugins.Where(p => SnapshotPlugins.IsSupported(p.InternalName)).Select(p => p.InternalName));
+            if (interrupted == null && _backups.UsesWeave && _backups.UnavailableReason is { } reason) throw new InvalidOperationException(reason);
+            var weave = interrupted?.LoadedPlugins.GetValueOrDefault("Weave") ?? _backups.UsesWeave;
+            ValidateProvider(Choices, weave);
+            var affected = _pi.InstalledPlugins.Where(p => SnapshotPlugins.ForProvider(p.InternalName, weave)).ToArray();
+            _lifecycle.Validate(affected.Select(p => p.InternalName));
             var originalModRoot = _backups.ModRoot;
             if (interrupted != null)
             {
@@ -246,7 +278,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 if (Directory.Exists(oldStage)) Directory.Delete(oldStage, true);
             }
             _journal = new() { Snapshot = Snapshot, ModRoot = ModRoot, AllowPartial = AllowPartial, RepairOperationId = interrupted?.RepairOperationId, RecoveryPhase = RestoreRecoveryPhase.Staging };
-            foreach (var plugin in _pi.InstalledPlugins.Where(p => SnapshotPlugins.IsSupported(p.InternalName)))
+            foreach (var plugin in affected)
                 _journal.LoadedPlugins.Add(plugin.InternalName, interrupted?.LoadedPlugins.GetValueOrDefault(plugin.InternalName) ?? plugin.IsLoaded);
             RequiredPlugins = _journal.LoadedPlugins.Keys.ToArray();
             _journal.Save(JournalPath);
@@ -367,7 +399,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
                 SnapshotSafety.VerifyDestination(entry.Destination);
                 if (entry.Destination != Choices.FirstOrDefault(c => c.Destination == entry.Destination)?.Destination && System.IO.File.Exists(entry.Destination)) throw new IOException("A destination appeared during staging.");
             }
-            if (!PartialRestore && selected.Any(c => c.File != null && !c.File.Mod.StartsWith('@') || c.Document is { } metadata && ModPackageDocuments.IsPackage(metadata)) && !string.Equals(originalModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)
+            if (!weave && !PartialRestore && selected.Any(c => c.File != null && !c.File.Mod.StartsWith('@') || c.Document is { } metadata && ModPackageDocuments.IsPackage(metadata)) && !string.Equals(originalModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)
                 && !selected.Any(c => c.Document is { } settings && PenumbraRestoreSettings.IsSettings(settings.Plugin, settings.Path)))
             {
                 var configPath = PenumbraRestoreSettings.ExistingPath(_pi.ConfigDirectory.Parent!.FullName);
@@ -433,7 +465,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
     private async Task VerifyAndReconcileInstalledAsync(CancellationToken ct)
     {
         var journal = _journal!;
-        var modPrefix = SnapshotSafety.SourceRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var modPrefix = SnapshotSafety.DestinationRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         bool IsModPath(RestoreEntry entry) => entry.Destination.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase);
         bool IsModPayload(RestoreEntry entry) => !entry.PluginJson && IsModPath(entry);
         var beforeReload = journal.RecoveryPhase != RestoreRecoveryPhase.Reloading;
@@ -542,7 +574,17 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         if (!AwaitingReload || _journal == null || Busy || _journal.RolledBack || _journal.RecoveryPhase != RestoreRecoveryPhase.Reloading) return;
         if (!ManualVerified) { Error = "Verification required."; Status = "Check restored settings before finishing."; return; }
         if (_pi.InstalledPlugins.Any(p => RequiredPlugins.Contains(p.InternalName) && _journal.LoadedPlugins[p.InternalName] && !p.IsLoaded)) { Error = "Reload required plugins."; Status = "Reload the plugins that were loaded before restore."; return; }
-        if (!PartialRestore && !string.Equals(_backups.ModRoot, ModRoot, StringComparison.OrdinalIgnoreCase)) { Error = "Penumbra mod root mismatch."; Status = "Penumbra mod root differs after reload; correct it before finishing."; return; }
+        if (!PartialRestore)
+        {
+            try
+            {
+                var current = await _backups.ReadRootAsync(CancellationToken.None).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(current) || !string.Equals(Path.TrimEndingDirectorySeparator(current),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(ModRoot)), StringComparison.OrdinalIgnoreCase))
+                { Error = "Mod folder differs after reload. Check the folder before finishing."; return; }
+            }
+            catch (Exception ex) { Error = ex.Message; return; }
+        }
         if (_journal.RepairOperationId is { } repair) await _repair.ReleaseAsync(repair).ConfigureAwait(false);
         _journal.Consistent = true; _journal.Save(JournalPath); AwaitingReload = false; Release(); _mediator.Publish(new EnvironmentRestoreCompletedMessage());
         Progress.Phase(RolledBack ? SnapshotPhase.RolledBack : SnapshotPhase.Complete); Error = null;
@@ -579,7 +621,7 @@ public sealed class SnapshotRestoreService : IAsyncDisposable
         Progress.Phase(SnapshotPhase.Verifying);
         if (reloadOnly)
         {
-            var modPrefix = SnapshotSafety.SourceRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var modPrefix = SnapshotSafety.DestinationRoot(ModRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             await journal.VerifyRollbackAsync(SnapshotCapture.HashAsync, CancellationToken.None,
                 entry => !entry.PluginJson && entry.Destination.StartsWith(modPrefix, StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
         }

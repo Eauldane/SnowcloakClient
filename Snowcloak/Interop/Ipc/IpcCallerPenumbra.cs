@@ -360,7 +360,8 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
             using var scope = logger.BeginScope("{ApplicationId}", applicationId);
             logger.LogTrace("Removing temp collection for {collId}", collId);
             var ret = _penumbraRemoveTemporaryCollection.Invoke(collId);
-            if (ret != PenumbraApiEc.Success && ret != PenumbraApiEc.NothingChanged) throw new InvalidOperationException($"Resource release was rejected: {ret}.");
+            if (ret is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged or PenumbraApiEc.CollectionMissing))
+                throw new InvalidOperationException($"Resource release was rejected: {ret}.");
             logger.LogTrace("RemoveTemporaryCollection: {ret}", ret);
             return ret;
         }).ConfigureAwait(false);

@@ -38,7 +38,7 @@ public sealed partial class CacheMonitor
         {
             if (Volatile.Read(ref _disposed) != 0 || !_ipcManager.Domains.UsesNativeResources) return;
             var paths = changes.Keys.Concat(changes.Values.Select(change => change.OldPath).OfType<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var path in paths) _fileDbManager.InvalidateResourceSource(path);
+            foreach (var path in paths) _fileDbManager.NativeResources.Invalidate(path);
             affected = _nativeSources.Where(source => source.Value.Overlaps(paths)).Select(source => source.Key).ToArray();
         }
         foreach (var kind in affected) Mediator.Publish(new NativeResourceFilesChangedMessage(kind));
@@ -51,6 +51,7 @@ public sealed partial class CacheMonitor
             foreach (var watcher in _nativeWatchers.Values) watcher.Dispose();
             _nativeWatchers.Clear();
             _nativeSources.Clear();
+            _fileDbManager.NativeResources.Clear();
         }
     }
 }

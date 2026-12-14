@@ -1,9 +1,8 @@
-﻿using Snowcloak.API.Data;
-using System.Text.RegularExpressions;
+using Snowcloak.API.Data;
 
 namespace Snowcloak.PlayerData.Data;
 
-public partial class FileReplacement
+public class FileReplacement
 {
     public FileReplacement(string[] gamePaths, string filePath)
     {
@@ -16,7 +15,7 @@ public partial class FileReplacement
     public bool HasFileReplacement => GamePaths.Count >= 1 && GamePaths.Any(p => !string.Equals(p, ResolvedPath, StringComparison.Ordinal));
 
     public string Hash { get; set; } = string.Empty;
-    public bool IsFileSwap => !LocalPathRegex().IsMatch(ResolvedPath) && GamePaths.All(p => !LocalPathRegex().IsMatch(p));
+    public bool IsFileSwap => !Path.IsPathFullyQualified(ResolvedPath) && !GamePaths.Any(Path.IsPathFullyQualified);
     public string ResolvedPath { get; init; }
 
     public FileReplacementData ToFileReplacementDto()
@@ -33,9 +32,4 @@ public partial class FileReplacement
     {
         return $"HasReplacement:{HasFileReplacement},IsFileSwap:{IsFileSwap} - {string.Join(",", GamePaths)} => {ResolvedPath}";
     }
-
-#pragma warning disable MA0009
-    [GeneratedRegex(@"^[a-zA-Z]:(/|\\)", RegexOptions.ECMAScript)]
-    private static partial Regex LocalPathRegex();
-#pragma warning restore MA0009
 }

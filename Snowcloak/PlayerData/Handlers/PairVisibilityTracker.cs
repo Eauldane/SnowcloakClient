@@ -54,9 +54,7 @@ internal sealed class PairVisibilityTracker
             return;
         }
 
-        var applicationBase = _handler.Deferred;
-        var data = _appliedState.CachedData;
-        if (applicationBase == Guid.Empty || data == null) return;
+        if (!_handler.HasDeferredApplication || Pair.LastReceivedCharacterData == null) return;
 
         var handler = _handler.CharaHandler;
         bool ready = handler != null && handler.Address != nint.Zero;
@@ -78,9 +76,9 @@ internal sealed class PairVisibilityTracker
 
         _ = _backgroundTasks.Run(() =>
         {
-            _handler.ApplyCharacterData(applicationBase, data, forceApplyCustomization: true);
+            Pair.ApplyLastReceivedData(forced: true);
             return Task.CompletedTask;
-        }, nameof(PairHandler.ApplyCharacterData));
+        }, nameof(Pair.ApplyLastReceivedData));
     }
 
     public void UpdateVisibility(bool nowVisible, bool invalidate = false)
@@ -129,34 +127,18 @@ internal sealed class PairVisibilityTracker
             _handler.CharaHandler?.ReactivateMonitoringAndRefresh();
             _handler.IsVisible = true;
             Mediator.Publish(new PairHandlerVisibleMessage(_handler));
-            if (_appliedState.CachedData != null && !_handler.NeedsPvPResume)
+            if (Pair.LastReceivedCharacterData != null)
             {
-                Guid appData = _handler.Deferred != Guid.Empty ? _handler.Deferred : Guid.NewGuid();
-                using (Logger.BeginScope("BASE-{ApplicationBase}", appData))
-                    Logger.LogTrace("{this} visibility changed, now: {visi}, cached data exists", _handler, _handler.IsVisible);
-                
                 _handler.ApplyAttemptedWhileReady = true;
                 _ = _backgroundTasks.Run(() =>
                 {
-                    _handler.ApplyCharacterData(appData, _appliedState.CachedData!, forceApplyCustomization: true);
+                    Pair.ApplyLastReceivedData(forced: true);
                     return Task.CompletedTask;
-                }, nameof(PairHandler.ApplyCharacterData));
+                }, nameof(Pair.ApplyLastReceivedData));
             }
             else
             {
-                Logger.LogTrace("{this} visibility changed, now: {visi}, no cached data exists", _handler, _handler.IsVisible);
-                if (Pair.LastReceivedCharacterData != null)
-                {
-                    _ = _backgroundTasks.Run(() =>
-                    {
-                        Pair.ApplyLastReceivedData(forced: true);
-                        return Task.CompletedTask;
-                    }, nameof(Pair.ApplyLastReceivedData));
-                }
-                else
-                {
-                    Mediator.Publish(new RequestPairDataMessage(Pair.UserData));
-                }
+                Mediator.Publish(new RequestPairDataMessage(Pair.UserData));
             }
         }
         else if (_handler.IsVisible && !nowVisible)

@@ -51,7 +51,6 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     private CombatData? _dataReceivedInDowntime;
     private readonly SingleFlightCts _downloadFlight = new();
     private bool _isVisible;
-    private Guid _deferred = Guid.Empty;
     private Guid _penumbraCollection = Guid.Empty;
     private bool _applyAttemptedWhileReady;
     private readonly DatabaseService _databaseService;
@@ -99,7 +98,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             _gameObjectHandlerFactory, _backgroundTasks, _runtimeCts, _applicationFlight, _downloadFlight, _applicationGate);
         _pipeline = new CharacterApplicationPipeline(this, Logger, Mediator, Pair, _appliedState, _backgroundTasks,
             _runtimeCts, _applicationFlight, _downloadFlight, _applicationGate, _downloadManager, _playerPerformanceService,
-            _ipcManager, new ApplyGameState(_dalamudUtil), _fileDbManager, _databaseService, _gameObjectHandlerFactory, modNullificationService,
+            _ipcManager, new ApplyGameState(_dalamudUtil), _dalamudUtil, _fileDbManager, _databaseService, _gameObjectHandlerFactory, modNullificationService,
             usageStatisticsService, applicationAdmissionController);
         _tracker = new PairVisibilityTracker(this, Logger, Mediator, Pair, _appliedState, _backgroundTasks,
             _visibilityService, _dalamudUtil, _gameObjectHandlerFactory, _notesStore, _ipcManager);
@@ -216,7 +215,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
 
     internal GameObjectHandler? CharaHandler { get => _charaHandler; set => _charaHandler = value; }
     public Guid PenumbraCollection { get => _penumbraCollection; set => _penumbraCollection = value; }
-    internal Guid Deferred { get => _deferred; set => _deferred = value; }
+    internal bool HasDeferredApplication { get; private set; }
     internal bool ApplyAttemptedWhileReady { get => _applyAttemptedWhileReady; set => _applyAttemptedWhileReady = value; }
     internal Task? PendingApplicationTask { get; set; }
     internal Task? ApplicationTask { get => _applicationTask; set => _applicationTask = value; }
@@ -328,16 +327,16 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Warning,
                 "Cannot apply character data: Receiving Player is in an invalid state, deferring application")));
             LogReceivedInvalidState(Logger, _charaHandler == null, PlayerCharacter == IntPtr.Zero);
-            CacheDataForDeferredApplication(characterData);
+            _appliedState.RequireModRecovery();
             // Defer: RetryDeferredApplicationIfReady (framework tick) re-attempts once the
             // character reaches a valid/ready state, instead of bouncing the visibility service.
-            _deferred = applicationBase;
+            HasDeferredApplication = true;
             _applyAttemptedWhileReady = false;
             Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, SnowcloakApplicationState.Waiting, "Waiting for the character to become ready."));
             return;
         }
 
-        _deferred = Guid.Empty;
+        HasDeferredApplication = false;
         _appliedState.LastKnownPlayerAddress = _charaHandler.Address;
 
         SetUploading(isUploading: false);
@@ -350,7 +349,6 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Warning,
                 $"Not applying character data: {reasons}")));
             LogNotApplyingDueToHold(Logger, reasons);
-            CacheDataForDeferredApplication(characterData);
             Mediator.Publish(new PairApplicationStateChangedMessage(Pair.UserData.UID, SnowcloakApplicationState.Blocked, reasons));
             return;
         }
@@ -442,21 +440,6 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
                 Volatile.Write(ref _requiredIpcRecoveryScheduled, 0);
             }
         }, nameof(ScheduleRequiredIpcRecovery));
-    }
-
-    // Shared by the "invalid state" and "download blocked" defer paths: recompute the force-mods
-    // flag, cache the latest data, and notify. Does not itself apply anything.
-    private void CacheDataForDeferredApplication(CharacterData characterData)
-    {
-        var hasDiffMods = CharacterDataDiffer.Diff(_appliedState.CachedData, characterData, _ipcManager.Domains.UsesNativeResources)
-            .ContainsAny(PlayerChanges.ModManip, PlayerChanges.ModFiles);
-        if (hasDiffMods || _appliedState.ForceApplyMods || (PlayerCharacter == IntPtr.Zero && _appliedState.CachedData == null))
-        {
-            _appliedState.RequireModRecovery();
-        }
-        _appliedState.CachedData = characterData;
-        Mediator.Publish(new PairDataAppliedMessage(Pair.UserData.UID, characterData));
-        LogSettingData(Logger, _appliedState.CachedData.DataHash.Value, _appliedState.ForceApplyMods);
     }
 
     private void LogCharacterDataChanges(CharacterDataChangeSet changes)
@@ -571,7 +554,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         _applicationFlight.Cancel();
         _downloadFlight.Cancel();
         _dataReceivedInDowntime = null;
-        _deferred = Guid.Empty;
+        HasDeferredApplication = false;
     }
 
     internal void InvalidateAfterEnvironmentRestore()
@@ -625,9 +608,6 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Downloading and applying character for {name}")]
     private static partial void LogDownloadingAndApplying(ILogger logger, object name);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Setting data: {hash}, forceApplyMods: {force}")]
-    private static partial void LogSettingData(ILogger logger, string? hash, bool force);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Updating {obj}/{kind} => {changes}")]
     private static partial void LogUpdatingChange(ILogger logger, object obj, ObjectKind kind, string changes);

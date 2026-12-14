@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Snowcloak.Core.Analysis;
 using Snowcloak.FileCache;
+using Snowcloak.Interop.Ipc;
 using Snowcloak.Services.Mediator;
 
 namespace Snowcloak.Services;
@@ -10,7 +11,8 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase, IAsync
     private readonly AnalysisEngine _engine;
     private int _disposed;
 
-    public CharacterAnalyzer(ILogger<CharacterAnalyzer> logger, SnowMediator mediator, FileCacheManager fileCacheManager, XivDataAnalyzer modelAnalyzer)
+    public CharacterAnalyzer(ILogger<CharacterAnalyzer> logger, SnowMediator mediator, FileCacheManager fileCacheManager,
+        XivDataAnalyzer modelAnalyzer, IpcManager ipcManager)
         : base(logger, mediator)
     {
         _engine = new AnalysisEngine(
@@ -19,12 +21,11 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase, IAsync
             fileCacheManager,
             modelAnalyzer,
             nameof(CharacterAnalyzer),
-            ignoreCacheEntries: true,
-            AnalysisCachePathChoice.First,
             () => Mediator.Publish(new CharacterDataAnalyzedMessage()),
             includeImportantNotes: true);
 
-        Mediator.Subscribe<CharacterDataCreatedMessage>(this, msg => _engine.QueueBaseAnalysis(msg.CharacterData));
+        Mediator.Subscribe<CharacterDataCreatedMessage>(this, msg => _engine.QueueBaseAnalysis(msg.CharacterData,
+            ipcManager.Domains.UsesNativeResources ? AnalysisFileSource.NativeResources : AnalysisFileSource.Penumbra));
     }
 
     public string DisplayName => "your character";

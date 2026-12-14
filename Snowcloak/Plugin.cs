@@ -5,6 +5,7 @@ using ElezenTools;
 using ElezenTools.Logging;
 using Snowcloak.Configuration;
 using Snowcloak.Initialization;
+using Snowcloak.Interop.Ipc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -17,6 +18,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private static readonly TimeSpan HostDisposeTimeout = TimeSpan.FromSeconds(10);
     private readonly IHost _host;
     private readonly IPluginLog _pluginLog;
+    private CommonSyncCoordinator? _coordinator;
     private int _disposeStarted;
 
     public Plugin(IDalamudPluginInterface pluginInterface, ICommandManager commandManager, IDataManager gameData,
@@ -66,6 +68,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         try
         {
             _host.Services.GetRequiredService<Snowcloak.EnvironmentSnapshots.SnapshotRestoreService>();
+            _coordinator = _host.Services.GetRequiredService<CommonSyncCoordinator>();
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
@@ -89,6 +92,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
             await stopCts.CancelAsync().ConfigureAwait(false);
             _pluginLog.Warning("Timed out stopping Snowcloak host after {Timeout}. Continuing plugin unload; cleanup will finish in the background.", HostStopTimeout);
+            await DetachCoordinatorAsync().ConfigureAwait(false);
             _ = FinishTimedOutStopAsync(stopTask, stopCts);
             return;
         }
@@ -96,6 +100,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
         stopCts.Dispose();
         await ObserveStopAsync(stopTask).ConfigureAwait(false);
         await DisposeHostAsync().ConfigureAwait(false);
+    }
+
+    private async Task DetachCoordinatorAsync()
+    {
+        // A later host disposal must not unregister the next plugin instance's IPC gates.
+        if (_coordinator == null) return;
+        try { await _coordinator.DisposeAsync().ConfigureAwait(false); }
+        catch (Exception error) { _pluginLog.Error(error, "Failed to detach CommonSync during unload."); }
     }
 
     private async Task FinishTimedOutStopAsync(Task stopTask, CancellationTokenSource stopCts)
@@ -142,6 +154,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         if (!await CompleteWithinAsync(disposeTask, HostDisposeTimeout).ConfigureAwait(false))
         {
             _pluginLog.Warning("Timed out disposing Snowcloak host after {Timeout}. Continuing plugin unload.", HostDisposeTimeout);
+            await DetachCoordinatorAsync().ConfigureAwait(false);
             _ = ObserveDisposeAsync(disposeTask);
             return;
         }

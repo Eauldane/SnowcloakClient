@@ -223,7 +223,7 @@ public sealed partial class CharaDataFileHandler : IDisposable
                 hash =>
                 {
                     var caches = _fileCacheManager.GetFileCachesByHash(hash);
-                    return (caches.Penumbra ?? caches.Cache ?? caches.Subst)?.ResolvedFilepath;
+                    return (caches.Local ?? caches.Cache ?? caches.Subst)?.ResolvedFilepath;
                 },
                 _logger).ConfigureAwait(false);
         }

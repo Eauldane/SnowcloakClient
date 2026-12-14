@@ -152,8 +152,10 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
         ElezenImgui.AttachTooltip("Mod recovery depends on server files, local copies or donors.");
         SnapshotProgressUi.Text(_review != null ? "Checking installed mods..." : $"All {_mods.Length:N0} installed mods");
         if (_plugins.Length > 0) SnapshotProgressUi.Text(string.Join(" - ", _plugins.Select(PluginName)));
-        ElezenImgui.AttachTooltip("Includes all installed mods (including unselected options) and settings for installed Penumbra, Glamourer, Customize+, Heels, Honorific, Moodles and Pet Names plugins.");
-        SnapshotProgressUi.Path(_service.ModRoot ?? "Can't read Penumbra folder!");
+        ElezenImgui.AttachTooltip(_plugins.Contains("Weave")
+            ? "Includes installed mods, all options, collections, designs and individual files selected as Weave overrides."
+            : "Includes installed mods, unselected options and settings for the listed plugins.");
+        SnapshotProgressUi.Path(_service.ModRoot ?? "Mod folder unavailable");
         ModernSection.SoftSeparator();
         if (_service.Current.Snapshot.HasValue) _automatic = _service.Current.Enabled;
         if (ImGui.Checkbox("Back up automatically each day", ref _automatic) && _service.Current.Snapshot.HasValue) _service.SetAutomatic(_automatic);
@@ -262,8 +264,9 @@ public sealed class EnvironmentBackupUi : WindowMediatorSubscriberBase, IStaticW
         var snapshot = _service.Snapshots.FirstOrDefault(s => s.Id == _restore.Snapshot);
         if (snapshot != null) SnapshotProgressUi.Text(snapshot.CreatedAtUtc.ToLocalTime().ToString("dd MMM yyyy HH:mm", CultureInfo.CurrentCulture));
         if (_restore.Choices.Count == 0) { SnapshotProgressUi.Text("Nothing to restore"); return; }
-        var mods = _restore.Choices.Where(c => c.File is { } f && !f.Mod.StartsWith('@')).Select(c => c.File!.Mod).Distinct().Count();
-        var plugins = _restore.Choices.Where(c => c.Document != null).Select(c => PluginName(c.Document!.Plugin)).Distinct().ToArray();
+        var plugins = _restore.Choices.Where(c => c.Document is { } doc && !ModPackageDocuments.IsPackage(doc))
+            .Select(c => PluginName(c.Document!.Plugin)).Distinct().ToArray();
+        var mods = _restore.ModCount;
         if (mods > 0) SnapshotProgressUi.Text($"All {mods:N0} mods in this backup");
         if (plugins.Length > 0) SnapshotProgressUi.Text(string.Join(" - ", plugins));
         var payloads = _restore.Choices.Where(c => c.File != null).ToArray();

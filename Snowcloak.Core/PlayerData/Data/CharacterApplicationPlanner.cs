@@ -16,7 +16,7 @@ public static class CharacterApplicationPlanner
         if (forceApplyMods)
             ApplyForcedModChanges(changes, oldData, newData);
 
-        if (forceApplyCustomization)
+        if (forceApplyCustomization || forceApplyMods)
             ApplyForcedCustomizationChanges(changes, oldData, newData);
     }
 

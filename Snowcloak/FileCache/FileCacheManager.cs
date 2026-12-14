@@ -72,36 +72,7 @@ public sealed class FileCacheManager : IHostedService
         return [];
     }
 
-    private readonly ConcurrentDictionary<string, (long Ticks, long Length, string Path)> _resourceSources = new(StringComparer.OrdinalIgnoreCase);
-    public void InvalidateResourceSource(string source)
-    {
-        foreach (var key in _resourceSources.Keys.Where(key => key.StartsWith(source + "|", StringComparison.OrdinalIgnoreCase)))
-            _resourceSources.TryRemove(key, out _);
-    }
-
-    public async Task<string> ImportResourceSourceAsync(string source, string extension, CancellationToken token)
-    {
-        var info = new FileInfo(source);
-        var key = source + "|" + extension;
-        if (_resourceSources.TryGetValue(key, out var cached) && cached.Ticks == info.LastWriteTimeUtc.Ticks && cached.Length == info.Length && File.Exists(cached.Path)) return cached.Path;
-        var temporary = GetTemporaryCacheFilePath(Guid.NewGuid().ToString("N"), extension);
-        Directory.CreateDirectory(Path.GetDirectoryName(temporary)!);
-        try
-        {
-            await using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
-            await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
-                await input.CopyToAsync(output, token).ConfigureAwait(false);
-            var hash = await Crypto.GetFileHashAsync(temporary, token).ConfigureAwait(false);
-            var destination = GetCacheFilePath(hash, extension);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            if (!File.Exists(destination) || !string.Equals(await Crypto.GetFileHashAsync(destination, token).ConfigureAwait(false), hash, StringComparison.Ordinal))
-                File.Move(temporary, destination, overwrite: true);
-            CreateCacheEntry(destination, hash);
-            _resourceSources[key] = (info.LastWriteTimeUtc.Ticks, info.Length, destination);
-            return destination;
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
-    }
+    internal NativeResourceIndex NativeResources { get; } = new();
 
     public FileCacheEntity? CreateCacheEntry(string path, string? hash = null)
     {
@@ -119,10 +90,8 @@ public sealed class FileCacheManager : IHostedService
             var entries = GetFileCachesByPaths([sourcePath]);
             if (entries.TryGetValue(sourcePath, out var entry) && entry != null)
                 return HasRequestedHash(entry, hash) ? entry : null;
-            if (!File.Exists(sourcePath)) return null;
-            var imported = await ImportResourceSourceAsync(sourcePath, Path.GetExtension(sourcePath).TrimStart('.'), token).ConfigureAwait(false);
-            var importedEntries = GetFileCachesByPaths([imported]);
-            return importedEntries.TryGetValue(imported, out entry) && HasRequestedHash(entry, hash) ? entry : null;
+            var source = await NativeResources.IndexAsync(sourcePath, SupportedFileTypes.GetCacheExtension([sourcePath]), token).ConfigureAwait(false);
+            return HasRequestedHash(source, hash) ? source : null;
         }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
@@ -144,7 +113,7 @@ public sealed class FileCacheManager : IHostedService
 
     public List<FileCacheEntity> GetAllFileCachesByHash(string hash, bool ignoreCacheEntries = false, bool validate = true)
     {
-        List<FileCacheEntity> output = [];
+        List<FileCacheEntity> output = ignoreCacheEntries ? [] : NativeResources.Find(hash);
         if (_fileCaches.TryGetValue(hash, out var fileCacheEntities))
         {
             foreach (var fileCache in fileCacheEntities.Where(c => !ignoreCacheEntries || (!c.IsCacheEntry && !c.IsSubstEntry)).ToList())
@@ -247,7 +216,7 @@ public sealed class FileCacheManager : IHostedService
 
     public async Task<(string, MemoryStream)> GetCompressedFileData(string fileHash, CancellationToken uploadToken, IReadOnlyDictionary<string, byte[]>? optionalMetadataFields = null)
     {
-        var fileCache = GetFileCacheByHash(fileHash)!;
+        var fileCache = GetFileCacheByHash(fileHash) ?? throw new FileNotFoundException("The upload source is unavailable.", fileHash);
         var fs = File.OpenRead(fileCache.ResolvedFilepath);
         var ms = new MemoryStream(64 * 1024);
 
@@ -255,11 +224,11 @@ public sealed class FileCacheManager : IHostedService
         {
             try
             {
-                var fileExtension = SupportedFileTypes.GetCacheFileType(fileCache.ResolvedFilepath);
+                var fileExtension = SupportedFileTypes.GetCacheFileType("." + fileCache.Extension);
                 var metadata = CalculateFileMetadata(fileCache.ResolvedFilepath, fileExtension);
                 var compressionType = ChooseCompressionType(fileExtension);
 
-                await ScfFile.CreateSCFFile(
+                var header = await ScfFile.CreateSCFFile(
                     fs,
                     ms,
                     fileExtension,
@@ -272,8 +241,13 @@ public sealed class FileCacheManager : IHostedService
                     compressionType,
                     optionalMetadata: null,
                     optionalMetadataFields: optionalMetadataFields).ConfigureAwait(false);
+                if (!string.Equals(header.Hash, fileHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (fileCache.IsNativeResource) NativeResources.Invalidate(fileCache.ResolvedFilepath);
+                    throw new IOException("The upload source changed after capture.");
+                }
                 fileCache.CompressedSize = ms.Length;
-                _index.UpsertMany([fileCache]);
+                if (!fileCache.IsNativeResource) _index.UpsertMany([fileCache]);
                 ms.Position = 0;
                 return (fileHash, ms);
             }
@@ -365,16 +339,16 @@ public sealed class FileCacheManager : IHostedService
         var caches = GetFileCachesByHash(hash);
         if (preferSubst && caches.Subst != null)
             return caches.Subst;
-        return caches.Penumbra ?? caches.Cache;
+        return caches.Local ?? caches.Cache;
     }
 
-    public (FileCacheEntity? Penumbra, FileCacheEntity? Cache, FileCacheEntity? Subst) GetFileCachesByHash(string hash)
+    public (FileCacheEntity? Local, FileCacheEntity? Cache, FileCacheEntity? Subst) GetFileCachesByHash(string hash)
     {
-        (FileCacheEntity? Penumbra, FileCacheEntity? Cache, FileCacheEntity? Subst) result = (null, null, null);
+        (FileCacheEntity? Local, FileCacheEntity? Cache, FileCacheEntity? Subst) result = (NativeResources.Find(hash).FirstOrDefault(), null, null);
         if (_fileCaches.TryGetValue(hash, out var hashes))
         {
             var candidates = hashes.ToList();
-            result.Penumbra = candidates.Where(p => p.PrefixedFilePath.StartsWith(PenumbraPrefix, StringComparison.Ordinal))
+            result.Local ??= candidates.Where(p => p.PrefixedFilePath.StartsWith(PenumbraPrefix, StringComparison.Ordinal))
                 .Select(GetValidatedFileCache).FirstOrDefault(p => HasRequestedHash(p, hash));
             result.Cache = candidates.Where(p => p.PrefixedFilePath.StartsWith(CachePrefix, StringComparison.Ordinal))
                 .Select(GetValidatedFileCache).FirstOrDefault(p => HasRequestedHash(p, hash));
@@ -513,7 +487,8 @@ public sealed class FileCacheManager : IHostedService
         _index.ReplaceAll(GetAllFileCaches());
     }
 
-    public void SaveFileCacheEntries(IReadOnlyCollection<FileCacheEntity> entries) => _index.UpsertMany(entries);
+    public void SaveFileCacheEntries(IReadOnlyCollection<FileCacheEntity> entries)
+        => _index.UpsertMany(entries.Where(entry => !entry.IsNativeResource).ToArray());
 
     internal FileCacheEntity MigrateFileHashToExtension(FileCacheEntity fileCache, string ext)
     {

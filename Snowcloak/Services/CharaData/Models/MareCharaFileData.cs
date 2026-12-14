@@ -54,7 +54,7 @@ public record MareCharaFileData
                 else
                 {
                     var caches = manager.GetFileCachesByHash(file.First().Hash);
-                    var filePath = (caches.Penumbra ?? caches.Cache ?? caches.Subst)?.ResolvedFilepath;
+                    var filePath = (caches.Local ?? caches.Cache ?? caches.Subst)?.ResolvedFilepath;
                     if (filePath == null)
                         throw new FileNotFoundException("A required appearance file is missing from the local cache. Restore it and retry the export.", file.First().Hash);
                     Files.Add(new FileData(file.SelectMany(f => f.GamePaths), checked((int)new FileInfo(filePath).Length), file.First().Hash));

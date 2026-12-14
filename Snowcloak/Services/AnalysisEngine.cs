@@ -19,20 +19,19 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
     private readonly SingleFlightCts _baseAnalysisFlight = new();
     private readonly Lock _analysisLock = new();
     private readonly FileCacheManager _fileCacheManager;
-    private readonly bool _ignoreCacheEntries;
     private readonly bool _includeImportantNotes;
     private readonly ILogger _logger;
     private readonly string? _logSubject;
     private readonly SnowMediator _mediator;
     private readonly string _ownerName;
     private readonly Action _publishAnalyzed;
-    private readonly AnalysisCachePathChoice _cachePathChoice;
     private readonly XivDataAnalyzer _xivDataAnalyzer;
     private AnalysisSnapshot _lastAnalysis = AnalysisSnapshot.Empty;
     private int _activeAnalysisGeneration;
     private int _analysisGeneration;
     private int _disposed;
     private string _lastDataHash = string.Empty;
+    private long _lastResourceRevision;
 
     public AnalysisEngine(
         ILogger logger,
@@ -40,8 +39,6 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         FileCacheManager fileCacheManager,
         XivDataAnalyzer xivDataAnalyzer,
         string ownerName,
-        bool ignoreCacheEntries,
-        AnalysisCachePathChoice cachePathChoice,
         Action publishAnalyzed,
         bool includeImportantNotes,
         string? logSubject = null)
@@ -51,8 +48,6 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         _fileCacheManager = fileCacheManager;
         _xivDataAnalyzer = xivDataAnalyzer;
         _ownerName = ownerName;
-        _ignoreCacheEntries = ignoreCacheEntries;
-        _cachePathChoice = cachePathChoice;
         _publishAnalyzed = publishAnalyzed;
         _includeImportantNotes = includeImportantNotes;
         _logSubject = logSubject;
@@ -69,14 +64,14 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         Volatile.Write(ref _activeAnalysisGeneration, 0);
     }
 
-    public void QueueBaseAnalysis(CharacterData charaData)
+    public void QueueBaseAnalysis(CharacterData charaData, AnalysisFileSource source)
     {
         var scope = _baseAnalysisFlight.Begin();
         _ = _backgroundTasks.Run(async () =>
         {
             using (scope)
             {
-                await BaseAnalysis(charaData, scope.Token).ConfigureAwait(false);
+                await BaseAnalysis(charaData, source, scope.Token).ConfigureAwait(false);
             }
         }, nameof(BaseAnalysis));
     }
@@ -111,7 +106,7 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
                     {
                         var filePath = file.FilePaths.Count > 0 ? file.FilePaths[0] : string.Empty;
                         LogComputingFile(_logger, filePath);
-                        updates.Add(await ComputeSizes(file, cancelToken).ConfigureAwait(false));
+                        updates.Add(await ComputeSizes(file, snapshot.Source, cancelToken).ConfigureAwait(false));
                         CurrentFile++;
                     }
 
@@ -183,8 +178,8 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         lock (_analysisLock)
         {
             _lastAnalysis = AnalysisSnapshot.Empty;
+            _lastDataHash = string.Empty;
         }
-        _lastDataHash = string.Empty;
     }
 
     public void Dispose()
@@ -216,9 +211,15 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         GC.SuppressFinalize(this);
     }
 
-    private async Task BaseAnalysis(CharacterData charaData, CancellationToken token)
+    private async Task BaseAnalysis(CharacterData charaData, AnalysisFileSource source, CancellationToken token)
     {
-        if (string.Equals(charaData.DataHash.Value, _lastDataHash, StringComparison.Ordinal)) return;
+        var hash = charaData.DataHash.Value;
+        var revision = source == AnalysisFileSource.NativeResources ? _fileCacheManager.NativeResources.Revision : 0;
+        lock (_analysisLock)
+        {
+            if (source == _lastAnalysis.Source && revision == _lastResourceRevision
+                && string.Equals(hash, _lastDataHash, StringComparison.Ordinal)) return;
+        }
 
         var objects = new List<AnalysisObjectSnapshot>();
 
@@ -229,15 +230,15 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
             {
                 token.ThrowIfCancellationRequested();
 
-                var fileCacheEntries = _fileCacheManager.GetAllFileCachesByHash(fileEntry.Hash, _ignoreCacheEntries, validate: false);
+                var fileCacheEntries = GetAnalysisEntries(fileEntry.Hash, source);
                 if (fileCacheEntries.Count == 0) continue;
 
-                var filePath = SelectExtensionPath(fileCacheEntries);
-                var ext = GetExtension(filePath);
+                var entry = fileCacheEntries[^1];
+                var ext = source == AnalysisFileSource.Pair ? entry.Extension : fileCacheEntries[0].Extension;
+                if (ext.Length == 0) ext = "unk?";
                 var tris = await Task.Run(() => _xivDataAnalyzer.GetTrianglesByHash(fileEntry.Hash), token).ConfigureAwait(false);
                 var filePaths = fileCacheEntries.Select(entry => entry.ResolvedFilepath).Distinct(StringComparer.Ordinal).ToList();
                 var textureTraits = AnalyzeTexture(ext, filePaths, fileEntry.GamePaths);
-                var entry = fileCacheEntries[^1];
 
                 data.Add(new AnalysisFileEntry(
                     fileEntry.Hash,
@@ -255,22 +256,23 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
 
         lock (_analysisLock)
         {
-            _lastAnalysis = new AnalysisSnapshot(objects);
+            token.ThrowIfCancellationRequested();
+            _lastAnalysis = new AnalysisSnapshot(objects, source);
+            _lastDataHash = hash;
+            _lastResourceRevision = revision;
         }
 
         _publishAnalyzed();
-
-        _lastDataHash = charaData.DataHash.Value;
     }
 
-    private async Task<AnalysisFileEntry> ComputeSizes(AnalysisFileEntry file, CancellationToken token)
+    private async Task<AnalysisFileEntry> ComputeSizes(AnalysisFileEntry file, AnalysisFileSource source, CancellationToken token)
     {
         var compressedData = await _fileCacheManager.GetCompressedFileData(file.Hash, token).ConfigureAwait(false);
         var compressedSize = compressedData.Item2;
         await using (compressedSize.ConfigureAwait(false))
         {
             var normalSize = new FileInfo(file.FilePaths[0]).Length;
-            var entries = _fileCacheManager.GetAllFileCachesByHash(file.Hash, _ignoreCacheEntries, validate: false);
+            var entries = GetAnalysisEntries(file.Hash, source);
             foreach (var entry in entries)
             {
                 entry.Size = normalSize;
@@ -282,17 +284,11 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         }
     }
 
-    private string SelectExtensionPath(List<FileCacheEntity> fileCacheEntries)
+    private List<FileCacheEntity> GetAnalysisEntries(string hash, AnalysisFileSource source)
     {
-        return _cachePathChoice == AnalysisCachePathChoice.First
-            ? fileCacheEntries[0].ResolvedFilepath
-            : fileCacheEntries[^1].ResolvedFilepath;
-    }
-
-    private static string GetExtension(string filePath)
-    {
-        var ext = Path.GetExtension(filePath);
-        return ext.Length > 1 ? ext[1..] : "unk?";
+        if (source == AnalysisFileSource.NativeResources)
+            return _fileCacheManager.NativeResources.Find(hash);
+        return _fileCacheManager.GetAllFileCachesByHash(hash, ignoreCacheEntries: source == AnalysisFileSource.Penumbra, validate: false);
     }
 
     private static AnalysisTextureTraits? AnalyzeTexture(string fileType, List<string> filePaths, IEnumerable<string> gamePaths)
@@ -456,10 +452,4 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
 
     [LoggerMessage(EventId = 29016, Level = LogLevel.Information, Message = "IMPORTANT NOTES:\n\r- For uploads and downloads only the compressed size is relevant.\n\r- An unusually high total files count beyond 200 and up will also increase your download time to others significantly.")]
     private static partial void LogImportantNotes(ILogger logger);
-}
-
-internal enum AnalysisCachePathChoice
-{
-    First,
-    Last,
 }

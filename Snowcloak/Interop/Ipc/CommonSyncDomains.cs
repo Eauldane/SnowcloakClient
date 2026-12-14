@@ -27,6 +27,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         public required string Id { get; init; }
         public CommonSyncCoordinator.Provider? Provider { get; init; }
         public Guid Collection { get; set; }
+        public bool CollectionRemoved { get; set; }
         public MetadataBody? AppliedMetadata { get; set; }
         public long Epoch { get; init; }
         public long? KtisisEpoch { get; init; }
@@ -494,7 +495,11 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                 await _coordinator.Call(provider, lease.Id, lease.Request, () => _coordinator.Release(provider, lease.Id), CancellationToken.None, release: true).ConfigureAwait(false);
             else if (lease.Domain == "resources" && lease.Collection != Guid.Empty)
             {
-                await _resource.RemoveTemporaryCollectionAsync(_logger, Guid.NewGuid(), lease.Collection).ConfigureAwait(false);
+                if (!lease.CollectionRemoved)
+                {
+                    await _resource.RemoveTemporaryCollectionAsync(_logger, Guid.NewGuid(), lease.Collection).ConfigureAwait(false);
+                    lease.CollectionRemoved = true;
+                }
                 using var handler = await _handlers.Create(lease.Kind, () => _coordinator.IsCurrent(lease.Index, lease.Generation, lease.Address) ? lease.Address : nint.Zero, false).ConfigureAwait(false);
                 if (handler.Address != nint.Zero) await _resource.RedrawAsync(_logger, handler, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
             }

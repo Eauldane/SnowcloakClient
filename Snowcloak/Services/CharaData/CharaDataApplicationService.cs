@@ -304,6 +304,7 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
     {
         var saved = Snowcloak.Core.CharaData.SavedAppearance.Read(glamourerData);
         Guid? cPlusId = null;
+        var completed = false;
         try
         {
             await RevertExistingAsync(tempHandler).ConfigureAwait(false);
@@ -318,16 +319,27 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
                 LogAddingToHandledObjects(Logger, tempHandler.Name);
                 _characterHandler.AddHandledChara(new HandledCharaDataEntry(tempHandler.Name, isSelf, cPlusId, metaInfo));
             }
-        }
-        catch
-        {
-            await _ipcManager.Domains.ReleaseAsync("saved:" + tempHandler.Name).ConfigureAwait(false);
-            throw;
+            completed = true;
         }
         finally
         {
-            await FinishApplicationAsync(tempHandler, autoRevert, cPlusId, metaInfo, token).ConfigureAwait(false);
+            try
+            {
+                if (autoRevert || token.IsCancellationRequested)
+                    await RevertApplicationAsync(tempHandler, cPlusId, token).ConfigureAwait(false);
+                else if (!completed)
+                    await _ipcManager.Domains.ReleaseAsync("saved:" + tempHandler.Name).ConfigureAwait(false);
+            }
+            catch (Exception error) when (!completed)
+            {
+                Logger.LogWarning(error, "Saved appearance cleanup is incomplete after application {ApplicationId} failed", applicationId);
+            }
+            finally
+            {
+                ApplicationProgress.Report(string.Empty);
+            }
         }
+        MarkFavoriteDownloaded(metaInfo);
     }
 
     private async Task RevertExistingAsync(GameObjectHandler tempHandler)
@@ -369,18 +381,14 @@ public sealed partial class CharaDataApplicationService : DisposableMediatorSubs
         }
     }
 
-    private async Task FinishApplicationAsync(GameObjectHandler tempHandler, bool autoRevert, Guid? cPlusId, CharaDataMetaInfoExtendedDto metaInfo, CancellationToken token)
+    private Task RevertApplicationAsync(GameObjectHandler tempHandler, Guid? cPlusId, CancellationToken token)
     {
         if (token.IsCancellationRequested)
             ApplicationProgress.Report("Application aborted. Reverting Character...");
-        else if (autoRevert)
+        else
             ApplicationProgress.Report("Application finished. Reverting Character...");
 
-        if (autoRevert || token.IsCancellationRequested)
-            await _characterHandler.RevertChara(tempHandler.Name, cPlusId).ConfigureAwait(false);
-
-        MarkFavoriteDownloaded(metaInfo);
-        ApplicationProgress.Report(string.Empty);
+        return _characterHandler.RevertChara(tempHandler.Name, cPlusId);
     }
 
     private void MarkFavoriteDownloaded(CharaDataMetaInfoExtendedDto metaInfo)

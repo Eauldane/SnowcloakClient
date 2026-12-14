@@ -77,7 +77,10 @@ internal sealed class AnalysisBrowser
 
         if (_hasUpdate)
         {
-            _cachedAnalysis = source.GetLastAnalysisSnapshot();
+            var snapshot = source.GetLastAnalysisSnapshot();
+            if (_cachedAnalysis?.Source != snapshot.Source)
+                Reset(onSelectionReset);
+            _cachedAnalysis = snapshot;
             _hasUpdate = false;
         }
 
@@ -109,7 +112,10 @@ internal sealed class AnalysisBrowser
 
         if (drawOptionsPanel != null)
         {
-            DrawOverviewAndOptions(kindData, groupedFiles, needAnalysis, isAnalyzing, drawOptionsPanel);
+            var canOptimize = _cachedAnalysis.Source == AnalysisFileSource.Penumbra;
+            if (!canOptimize)
+                extraColumns = null;
+            DrawOverviewAndOptions(kindData, groupedFiles, needAnalysis, isAnalyzing, canOptimize ? drawOptionsPanel : null);
             ImGuiHelpers.ScaledDummy(new Vector2(0, 8));
         }
 
@@ -419,13 +425,13 @@ internal sealed class AnalysisBrowser
     }
 
     private void DrawOverviewAndOptions(IReadOnlyDictionary<string, AnalysisFileEntry> kindData,
-        List<IGrouping<string, AnalysisFileEntry>> groupedFiles, bool needAnalysis, bool isAnalyzing, Action drawOptionsPanel)
+        List<IGrouping<string, AnalysisFileEntry>> groupedFiles, bool needAnalysis, bool isAnalyzing, Action? drawOptionsPanel)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var fullWidth = ImGui.GetContentRegionAvail().X;
         var gap = 10f * scale;
         var panelHeight = 168f * scale;
-        var leftWidth = fullWidth * 0.5f - gap * 0.5f;
+        var leftWidth = drawOptionsPanel == null ? fullWidth : fullWidth * 0.5f - gap * 0.5f;
         var rightWidth = fullWidth - leftWidth - gap;
         var kindLabel = _selectedObjectTab.ToString();
 
@@ -462,6 +468,7 @@ internal sealed class AnalysisBrowser
                 }
             }
 
+            if (drawOptionsPanel == null) return;
             ImGui.SameLine(0f, gap);
 
             using (var options = ImRaii.Child("options", new Vector2(rightWidth, panelHeight), border: true))

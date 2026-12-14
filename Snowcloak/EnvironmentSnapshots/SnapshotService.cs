@@ -10,6 +10,7 @@ using Snowcloak.API.Dto.Backups;
 using Snowcloak.CacheFile;
 using Snowcloak.CacheFile.Enums;
 using Snowcloak.Core.EnvironmentSnapshots;
+using Snowcloak.Core.FileRepair;
 using Snowcloak.Interop.Ipc;
 using Snowcloak.Services.ServerConfiguration;
 using Snowcloak.Services.Mediator;
@@ -52,8 +53,18 @@ public sealed class SnapshotService : BackgroundService
     public long ContentBytes => Progress.Read().ContentBytes;
     public long ReusedBytes => Progress.Read().ReusedBytes;
     public long UploadedBytes => Progress.Read().SentBytes;
-    public string? UnavailableReason => !_api.IsConnected ? "Offline" : !_penumbra.APIAvailable ? "Penumbra unavailable" : null;
-    public string? ModRoot => _penumbra.ModDirectory;
+    internal bool UsesWeave => _pi.InstalledPlugins.Any(p => p.InternalName == "Weave" && p.IsLoaded);
+    private string WeaveDirectory => Path.Combine(_pi.ConfigDirectory.Parent!.FullName, "Weave");
+    private string? _weaveRoot;
+    public string? UnavailableReason => !_api.IsConnected ? "Offline" : UsesWeave
+        ? _penumbra.APIAvailable ? "Disable Penumbra before using Weave backups." : null
+        : _penumbra.APIAvailable ? null : "Load Weave or Penumbra.";
+    public string? ModRoot => UsesWeave ? _weaveRoot : _penumbra.ModDirectory;
+    internal Task<string?> ReadRootAsync(CancellationToken ct) => Task.Run(() =>
+    {
+        if (UsesWeave) _weaveRoot = WeaveLibrary.Storage(WeaveDirectory);
+        return ModRoot;
+    }, ct);
     public List<BackupSummaryDto> Snapshots { get; private set; } = [];
     private string Key => _servers.CurrentApiUrl + "/" + _api.UID;
     private string StatePath => Path.Combine(_pi.ConfigDirectory.FullName, "environment-backup-schedule.json");
@@ -80,9 +91,23 @@ public sealed class SnapshotService : BackgroundService
             ScheduleWarning = "Snowcloak couldn't read your backup schedule! Automatic backups are disabled until you reset it.";
         }
     }
-    public string[] InstalledPlugins() => _pi.InstalledPlugins.Where(p => SnapshotPlugins.IsSupported(p.InternalName)).Select(p => p.InternalName).ToArray();
+    public string[] InstalledPlugins()
+    {
+        var weave = UsesWeave;
+        return _pi.InstalledPlugins.Select(p => p.InternalName).Where(name => SnapshotPlugins.ForProvider(name, weave)).ToArray();
+    }
     public Task<string[]> InstalledModsAsync() => Task.Run(InstalledMods);
-    public string[] InstalledMods() => ModRoot == null || !Directory.Exists(ModRoot) ? [] : Directory.GetDirectories(ModRoot).Select(Path.GetFileName).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    private string[] InstalledMods()
+    {
+        if (UsesWeave)
+        {
+            var library = WeaveLibrary.Read(WeaveDirectory);
+            _weaveRoot = library.Root;
+            return library.Packages.Keys.ToArray();
+        }
+        var root = ModRoot;
+        return Directory.Exists(root) ? Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray() : [];
+    }
     public void SetAutomatic(bool enabled) { Current.Enabled = enabled && Current.Snapshot.HasValue; if (!enabled && _automaticOperation) Cancel(); SaveState(); }
     public void TogglePause() => _paused = !_paused;
     public void Cancel() { try { _operation?.Cancel(); } catch (ObjectDisposedException) { } }
@@ -150,9 +175,10 @@ public sealed class SnapshotService : BackgroundService
         {
             using var restoreAdmission = SnapshotExclusion.Enter(ct);
             ct = restoreAdmission.Token;
-            if (!_api.IsConnected) throw new InvalidOperationException("Connect to Snowcloak before backing up.");
-            if (!_penumbra.APIAvailable || !_pi.InstalledPlugins.Any(p => p.InternalName == "Penumbra" && p.IsLoaded)) throw new InvalidOperationException("Load Penumbra before backing up.");
-            var root = ModRoot ?? throw new DirectoryNotFoundException("Penumbra mod root is unavailable.");
+            if (UnavailableReason is { } reason) throw new InvalidOperationException(reason);
+            if (!plugins.Contains(UsesWeave ? "Weave" : "Penumbra") || !plugins.ToHashSet().SetEquals(InstalledPlugins())) throw new IOException("Plugins changed. Refresh the backup list.");
+            var root = await ReadRootAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(root)) throw new DirectoryNotFoundException("Mod folder is unavailable.");
             Status = "Capturing stable contents...";
             var pluginRoots = new Dictionary<string, (string Root, string Version)>();
             var pluginMetadata = _pi.InstalledPlugins.Where(p => plugins.Contains(p.InternalName)).Select(p => (p.InternalName, Version: p.Version.ToString(), p.IsLoaded)).OrderBy(p => p.InternalName, StringComparer.Ordinal).ToArray();
@@ -174,7 +200,7 @@ public sealed class SnapshotService : BackgroundService
             _logger?.LogInformation("Backup capture: {Milliseconds} ms, {Files} files, {Documents} documents", captureWatch.ElapsedMilliseconds, capture.Files.Count, capture.Documents.Count);
             _logger?.LogInformation("Backup capture phases: hashing {Hashing} ms, documents {Documents} ms, stability {Stability} ms",
                 capture.HashingTime.TotalMilliseconds, capture.DocumentTime.TotalMilliseconds, capture.StabilityTime.TotalMilliseconds);
-            if (!pluginMetadata.SequenceEqual(_pi.InstalledPlugins.Where(p => plugins.Contains(p.InternalName)).Select(p => (p.InternalName, Version: p.Version.ToString(), p.IsLoaded)).OrderBy(p => p.InternalName, StringComparer.Ordinal)) || !string.Equals(root, ModRoot, StringComparison.Ordinal)) throw new IOException("Plugin inventory changed during capture.");
+            if (plugins.Contains("Weave") != UsesWeave || !pluginMetadata.SequenceEqual(_pi.InstalledPlugins.Where(p => plugins.Contains(p.InternalName)).Select(p => (p.InternalName, Version: p.Version.ToString(), p.IsLoaded)).OrderBy(p => p.InternalName, StringComparer.Ordinal)) || !string.Equals(root, ModRoot, StringComparison.Ordinal)) throw new IOException("Plugin inventory changed during capture.");
             if (serverKey != Key) throw new InvalidOperationException("Account or server changed during capture.");
             Progress.Inventory(capture.Files.Count + capture.MetadataFiles.Count, capture.Files.Concat(capture.MetadataFiles).Sum(f => f.Size), capture.Files.Select(f => f.Hash).Distinct().Count());
             Progress.Phase(SnapshotPhase.Submitting, capture.Files.Count + capture.Documents.Count);
@@ -219,7 +245,7 @@ public sealed class SnapshotService : BackgroundService
             }
             if (!renew)
             {
-                await RequestAsync<BackupSummaryDto>(HttpMethod.Post, "backups", new BackupCreateDto { Id = id, Label = "Environment backup", ContentHash = capture.ContentHash, ExpectedFiles = capture.Files.Count, ExpectedDocuments = capture.Documents.Count }, false, ct).ConfigureAwait(false);
+                await RequestAsync<BackupSummaryDto>(HttpMethod.Post, "backups", new BackupCreateDto { Id = id, Label = capture.Weave == null ? "Environment backup" : "Weave backup", ContentHash = capture.ContentHash, ExpectedFiles = capture.Files.Count, ExpectedDocuments = capture.Documents.Count }, false, ct).ConfigureAwait(false);
                 foreach (var page in capture.Files.Chunk(256))
                 {
                     await YieldAsync(ct).ConfigureAwait(false);
@@ -287,7 +313,13 @@ public sealed class SnapshotService : BackgroundService
             await RequestAsync<object>(HttpMethod.Post, $"files/backups/{id}/complete?epoch={epoch}", null, true, ct).ConfigureAwait(false);
             await RequestAsync<BackupSummaryDto>(HttpMethod.Post, $"backups/{id}/{(renew ? "renew" : "complete")}?epoch={epoch}", null, false, ct).ConfigureAwait(false);
             state.Success(id, DateTimeOffset.UtcNow); state.Mods = capture.Mods; state.Plugins = plugins; state.AllInstalledMods = true; if (!automatic) state.Enabled = automaticAfterSuccess; SaveState();
-            _repair.RecordSources(serverKey, capture.Files.Concat(capture.MetadataFiles).Where(f => !f.Mod.StartsWith('@')).Select(f => new Snowcloak.Core.FileRepair.RepairSource(f.Hash, f.Size, root, f.Mod + "/" + f.Path)));
+            _repair.RecordSources(serverKey, capture.Files.Concat(capture.MetadataFiles).Where(f => !f.Mod.StartsWith('@')).Select(file =>
+            {
+                if (capture.Weave == null) return new RepairSource(file.Hash, file.Size, root, file.Mod + "/" + file.Path);
+                if (file.Mod != WeaveLibrary.OverrideFolder) return new RepairSource(file.Hash, file.Size, capture.Weave.Packages[file.Mod], file.Path);
+                var source = capture.Weave.Overrides[file.Path];
+                return new RepairSource(file.Hash, file.Size, Path.GetDirectoryName(source)!, Path.GetFileName(source));
+            }));
             Progress.Phase(SnapshotPhase.Complete);
             Status = renew ? "Backup verified." : "Backup complete.";
             await RefreshAsync().ConfigureAwait(false);
@@ -415,7 +447,7 @@ public sealed class SnapshotService : BackgroundService
         {
             if (!_api.IsConnected || _scheduleUnreadable) continue;
             var state = Current;
-            if (state.Due(DateTimeOffset.UtcNow, _started, _penumbra.APIAvailable)) await RunAsync(InstalledPlugins(), true, true, stoppingToken).ConfigureAwait(false);
+            if (state.Due(DateTimeOffset.UtcNow, _started, UnavailableReason == null)) await RunAsync(InstalledPlugins(), true, true, stoppingToken).ConfigureAwait(false);
         }
     }
     public override void Dispose() { Cancel(); _http.Dispose(); base.Dispose(); }

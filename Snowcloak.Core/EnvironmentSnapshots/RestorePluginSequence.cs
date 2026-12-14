@@ -6,8 +6,8 @@ public static class RestorePluginSequence
         Func<string, bool> loaded, Func<string, bool, CancellationToken, Task> change, CancellationToken ct)
     {
         string[] order = reload
-            ? ["CustomizePlus", "Penumbra", "Glamourer", "SimpleHeels", "Honorific", "Moodles", "PetRenamer"]
-            : ["PetRenamer", "Moodles", "Honorific", "SimpleHeels", "Glamourer", "CustomizePlus", "Penumbra"];
+            ? ["CustomizePlus", "Penumbra", "Glamourer", "Weave", "SimpleHeels", "Honorific", "Moodles", "PetRenamer"]
+            : ["PetRenamer", "Moodles", "Honorific", "SimpleHeels", "Weave", "Glamourer", "CustomizePlus", "Penumbra"];
         foreach (var plugin in order)
         {
             ct.ThrowIfCancellationRequested();

@@ -23,9 +23,8 @@ public static class SnapshotSafety
             throw new InvalidDataException("Destination escapes its root.");
         return target;
     }
-    public static string Destination(string root, string relative)
+    public static string DestinationRoot(string root)
     {
-        RelativePath(root, relative);
         var missing = new Stack<string>();
         var existing = Path.GetFullPath(root);
         while (!Exists(existing))
@@ -35,6 +34,12 @@ public static class SnapshotSafety
         }
         var physicalRoot = SourceRoot(existing);
         foreach (var part in missing) physicalRoot = Path.Combine(physicalRoot, part);
+        return physicalRoot;
+    }
+    public static string Destination(string root, string relative)
+    {
+        RelativePath(root, relative);
+        var physicalRoot = DestinationRoot(root);
         var target = RelativePath(physicalRoot, relative);
         var current = physicalRoot;
         foreach (var part in relative.Split('/'))
