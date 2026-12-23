@@ -208,14 +208,14 @@
       },
       "Snowcloak.API": {
         "type": "Direct",
-        "requested": "[6.1.0, )",
-        "resolved": "6.1.0",
-        "contentHash": "0S2oT6TUMlIDSuer4d9ILbXisz2/mYraNGDS0bRbh19hHlsveMUJiQOekJF6+5yFmv3/Y3BmT1sIRPChQwqUWw==",
+        "requested": "[6.1.0.1, )",
+        "resolved": "6.1.0.1",
+        "contentHash": "mnKf9G9/y8582jSrssEin8azYNo7rAjTh3TlMFb4pqDim6m3M8oqFngEYBXT/aHTAetaNgu8GnfKUMDa7qifsw==",
         "dependencies": {
-          "Blake3.Native": "3.0.2",
-          "MessagePack": "4.1.1",
-          "MessagePack.Annotations": "4.1.1",
-          "Snowcloak.CommonSpec": "1.0.1.2"
+          "Blake3.Native": "3.1.0",
+          "MessagePack": "4.1.2",
+          "MessagePack.Annotations": "4.1.2",
+          "Snowcloak.CommonSpec": "1.0.2.1"
         }
       },
       "Snowcloak.CacheFile": {
@@ -745,7 +745,7 @@
           "HtmlAgilityPack": "[1.13.2, )",
           "MemoryPack": "[1.22.0, )",
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.16, )",
-          "Snowcloak.API": "[6.1.0, )",
+          "Snowcloak.API": "[6.1.0.1, )",
           "Snowcloak.CommonSpec": "[1.0.2.1, )"
         }
       },
