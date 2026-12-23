@@ -84,5 +84,88 @@
         ]
       }
     ]
+  },
+  {
+    "version": "6.0.2",
+    "announce": false,
+    "sections": [
+      {
+        "heading": "Changes and Fixes",
+        "changes": [
+          "Patrons can now choose where their vanity colour is applied in areas outside the Snowcloak UI.",
+          "Fixed some hangs related to redraws.",
+          "Fixed a server-side issue that could cause crashes, related to a package upgrade."
+        ]
+      }
+    ]
+  },
+  {
+    "version": "6.0.3",
+    "announce": false,
+    "sections": [
+      {
+        "heading": "Changes and Fixes",
+        "changes": [
+          "Fixed an issue that would prevent CommonSync applications in some scenarios.",
+          "Fixed an issue where Snowcloak might need to be restarted if a CommonSync provider was updated.",
+          "Fixed an issue where appearance changes might not get uploaded in rare circumstances.",
+          "Removed some earlier debug code that was slowing down draws.",
+          "Fixed pets rejecting their owners."
+        ]
+      }
+    ]
+  },
+  {
+    "version": "6.0.4",
+    "announce": false,
+    "sections": [
+      {
+        "heading": "Changes and Fixes",
+        "changes": [
+          "Backup support for Weave.",
+          "Fixed a race condition that could prevent mod application to synced partners after reloading into a zone, which should improve sync reliability.",
+          "Fixed an MCDF export/import issue related to GPose.",
+          "Fixed Character Analysis not working with Weave.",
+          "Fixed an issue that could delay the start of downloads."
+        ]
+      }
+    ]
+  },
+  {
+    "version": "6.1.0",
+    "announce": true,
+    "sections": [
+      {
+        "heading": "New Feature - Temporary Pairs",
+        "changes": [
+          "Frostbrand requests can now be accepted on a temporary basis.",
+          "Temporary pairs show on the recipient side as a temporary pair in the main UI, and as a regular pair in the sender's side.",
+          "Temporary pairs can be promoted to permanent pairs."
+        ]
+      },
+      {
+        "heading": "Frostbrand Changes",
+        "changes": [
+          "Filtering is now done serverside rather than on the client. This means people who'd be autorejected don't even see you're open to pairs.",
+          "Added an option to send requests with an introduction.",
+          "All of Frostbrand's functions are now in one window rather than scattered around.",
+          "Added \"looking for\" interests to help filter the nearby pairs list.",
+          "Added privacy settings who for who can see and send requests.",
+          "Added a Snooze option to temporarily pause Frostbrand.",
+          "Added a Sent tab where you can withdraw requests.",
+          "Default level filter removed."
+        ]
+      },
+      {
+        "heading": "Changes and Fixes",
+        "changes": [
+          "Fixed pending Frostbrand requests disappearing after reconnecting.",
+          "Fixed an issue preventing reports from being submitted if you weren't paired in some way.",
+          "Fixed some incorrect wording.",
+          "Fixed an issue where the file compactor would disable itself on fresh installs"
+        ]
+      }
+      
+    ]
   }
 ]
