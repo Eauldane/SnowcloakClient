@@ -215,14 +215,14 @@ public partial class ApiController
 
     public async Task UserSetPairingOptIn(PairingOptInDto dto)
     {
-        if (!IsConnected) return;
-        await _snowHub!.InvokeAsync(nameof(UserSetPairingOptIn), dto).ConfigureAwait(false);
+        CheckConnection();
+        await _snowHub!.InvokeAsync(nameof(UserSetPairingOptIn), dto, _connectionLifecycle.ConnectionToken).ConfigureAwait(false);
     }
 
     public async Task<bool> UserGetPairingOptIn()
     {
-        if (!IsConnected) return false;
-        return await _snowHub!.InvokeAsync<bool>(nameof(UserGetPairingOptIn)).ConfigureAwait(false);
+        CheckConnection();
+        return await _snowHub!.InvokeAsync<bool>(nameof(UserGetPairingOptIn), _connectionLifecycle.ConnectionToken).ConfigureAwait(false);
     }
     
     public async Task UserQueryPairingAvailability(PairingAvailabilityQueryDto query)
@@ -253,10 +253,22 @@ public partial class ApiController
         await _snowHub!.InvokeAsync(nameof(UserUnsubscribePairingAvailability)).ConfigureAwait(false);
     }
 
+    public Task<FrostbrandInboxDto> UserGetFrostbrandInbox()
+    {
+        CheckConnection();
+        return _snowHub!.InvokeAsync<FrostbrandInboxDto>(nameof(UserGetFrostbrandInbox), _connectionLifecycle.ConnectionToken);
+    }
+
+    public Task UserWithdrawPairRequest(Guid requestId)
+    {
+        CheckConnection();
+        return _snowHub!.InvokeAsync(nameof(UserWithdrawPairRequest), requestId, _connectionLifecycle.ConnectionToken);
+    }
+
     public async Task UserSendPairRequest(PairingRequestTargetDto dto)
     {
         CheckConnection();
-        await _snowHub!.InvokeAsync(nameof(UserSendPairRequest), dto).ConfigureAwait(false);
+        await _snowHub!.InvokeAsync(nameof(UserSendPairRequest), dto, _connectionLifecycle.ConnectionToken).ConfigureAwait(false);
     }
 
     public async Task UserRespondToPairRequest(PairingRequestDecisionDto dto)

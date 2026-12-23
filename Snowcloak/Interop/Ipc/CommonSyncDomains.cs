@@ -77,6 +77,16 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     public bool ResourceAvailable => ResourceProvider.Length == 0 ? _resource.APIAvailable : _coordinator.Find(ResourceProvider, "resources") != null;
     public bool UsesPenumbraAndGlamourer => ResourceProvider.Length == 0 && AppearanceProvider.Length == 0;
     public bool UsesNativeResources => ResourceProvider.Length != 0;
+    internal bool CanConvertModTextures => string.Equals(ResourceProvider, "Weave.CommonSync", StringComparison.Ordinal) && ResourceAvailable
+        && _coordinator.ConvertModTextures.HasFunction;
+
+    internal Task<int> ConvertModTextures(string[] paths, string[] hashes, Action<string, int, float> progress, CancellationToken token)
+        => _framework.RunOnTick(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            if (!CanConvertModTextures) throw new InvalidOperationException("Weave texture conversion is unavailable.");
+            return _coordinator.ConvertModTextures.InvokeFunc(paths, hashes, progress, token);
+        }, cancellationToken: token);
 
     public CommonSyncDomains(CommonSyncCoordinator coordinator, SnowcloakConfigService config, IPenumbraIpc resource, IGlamourerIpc appearance, IFramework framework, ILogger<CommonSyncDomains> logger, IpcCallerGlamourer appearanceSource, Snowcloak.Services.Mediator.SnowMediator mediator, IpcCallerPenumbra resourceSource, Snowcloak.PlayerData.Factories.GameObjectHandlerFactory handlers, OptionalLegacyAdapter optional, IpcCallerBrio gpose, Snowcloak.Services.DalamudUtilService game, IpcCallerKtisis ktisis)
     { _coordinator = coordinator; _config = config; _resource = resource; _appearance = appearance; _framework = framework; _logger = logger; _appearanceSource = appearanceSource; _mediator = mediator; _resourceSource = resourceSource; _handlers = handlers; _optional = optional; _gpose = gpose; _game = game;
@@ -172,6 +182,8 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
     {
         var provider = Selected("resources"); var (index, generation) = Actor(handle);
         var result = _coordinator.CaptureResources(provider, index, generation);
+        if (result.Outcome == CaptureOutcome.Unavailable && result.Issues.Any(issue => issue.Code == IssueCode.Busy))
+            throw new Snowcloak.PlayerData.Services.SnapshotCaptureDeferredException("Resource provider is still preparing the collection.");
         if (result.Outcome != CaptureOutcome.Complete || result.MetadataBody is null) throw new InvalidOperationException("Resource capture is unavailable.");
         return result;
     });

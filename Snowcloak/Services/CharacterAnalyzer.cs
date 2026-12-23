@@ -41,6 +41,18 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase, IAsync
     public Task ComputeAnalysis(bool print = true, bool recalculate = false)
         => _engine.ComputeAnalysis(print, recalculate);
 
+    internal void RefreshConvertedTextures(AnalysisSnapshot snapshot, IReadOnlyDictionary<string, string> files)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || snapshot.Source != AnalysisFileSource.NativeResources) return;
+        var kinds = snapshot.Objects.Where(pair => pair.Value.Files.Values.Any(file => file.FilePaths.Any(files.ContainsKey)))
+            .Select(pair => pair.Key).ToArray();
+        if (kinds.Length == 0) return;
+
+        // Old hashes no longer id files after conversion, need to recompute download sizes
+        _engine.RequestTextureSizes(files.Keys);
+        foreach (var kind in kinds) Mediator.Publish(new NativeResourceFilesChangedMessage(kind));
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)

@@ -50,16 +50,18 @@ internal sealed class SessionResumeState
         }
     }
 
-    public void CommitFullResync()
+    public long CaptureSnapshotBoundary()
+    {
+        lock (_lock) return Math.Max(LastSequence, _pendingSnapshotSequence ?? 0);
+    }
+
+    public void CommitFullResync(long through)
     {
         lock (_lock)
         {
-            if (_pendingSnapshotSequence.HasValue)
-            {
-                LastSequence = Math.Max(LastSequence, _pendingSnapshotSequence.Value);
-                _pendingSnapshotSequence = null;
-            }
-            _snapshotSequence = Math.Max(_snapshotSequence, LastSequence);
+            LastSequence = Math.Max(LastSequence, through);
+            _pendingSnapshotSequence = null;
+            _snapshotSequence = Math.Max(_snapshotSequence, through);
         }
     }
 

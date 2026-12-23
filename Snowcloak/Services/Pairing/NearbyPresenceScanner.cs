@@ -36,17 +36,18 @@ internal sealed class NearbyPresenceScanner : IDisposable
     private readonly PairManager _pairManager;
     private readonly PairingAvailabilityStore _availabilityStore;
     private readonly AvailabilitySubscriptionClient _subscriptionClient;
-    private readonly Func<HashSet<string>, Task> _evaluatePendingRequests;
+    private readonly Func<Task<bool>> _syncAdvertising;
     private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly HashSet<string> _lastNearbyIdentSnapshot = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _scanCts = new();
     private DateTime _lastNearbyAvailabilityCheck = DateTime.MinValue;
     private int _emptyNearbySnapshotCount;
+    private long _renewSnapshotAt;
 
     public NearbyPresenceScanner(ILogger logger, SnowcloakConfigService configService,
         Lazy<ApiController> apiController, DalamudUtilService dalamudUtilService, PairManager pairManager,
         PairingAvailabilityStore availabilityStore, AvailabilitySubscriptionClient subscriptionClient,
-        Func<HashSet<string>, Task> evaluatePendingRequests)
+        Func<Task<bool>> syncAdvertising)
     {
         _logger = logger;
         _configService = configService;
@@ -55,7 +56,7 @@ internal sealed class NearbyPresenceScanner : IDisposable
         _pairManager = pairManager;
         _availabilityStore = availabilityStore;
         _subscriptionClient = subscriptionClient;
-        _evaluatePendingRequests = evaluatePendingRequests;
+        _syncAdvertising = syncAdvertising;
     }
 
     public IReadOnlyCollection<string> GetLastNearbySnapshot()
@@ -130,6 +131,7 @@ internal sealed class NearbyPresenceScanner : IDisposable
 
         try
         {
+            if (_apiController.Value.IsConnected && await _syncAdvertising().ConfigureAwait(false)) force = true;
             if (!_configService.Current.PairingSystemEnabled)
             {
                 _availabilityStore.Clear();
@@ -159,13 +161,9 @@ internal sealed class NearbyPresenceScanner : IDisposable
 
                 var proximitySet = BuildProximitySet(nearby, localIdent);
                 nearbySet = BuildPairingCandidateSet(proximitySet);
-                if (ShouldHoldEmptyNearbySnapshot(nearbySet, force))
-                {
-                    await _evaluatePendingRequests(GetLastNearbySnapshot().ToHashSet(StringComparer.Ordinal)).ConfigureAwait(false);
-                    return;
-                }
+                if (ShouldHoldEmptyNearbySnapshot(nearbySet, force)) return;
 
-                var (entered, left) = ApplyNearbySnapshot(nearbySet, force);
+                var left = ApplyNearbySnapshot(nearbySet);
 
                 if (left.Count > 0)
                     _availabilityStore.ApplyDelta(Array.Empty<string>(), left, publishImmediately: true);
@@ -173,23 +171,18 @@ internal sealed class NearbyPresenceScanner : IDisposable
                 if (nearbySet.Count == 0)
                     _availabilityStore.Clear();
 
+                if (nearbySet.Count > 0 && Environment.TickCount64 >= _renewSnapshotAt) force = true;
                 var subscribed = await _subscriptionClient.UpdateAsync(location, nearbySet, proximitySet,
                         force: force, cancellationToken: _scanCts.Token)
                     .ConfigureAwait(false);
                 _availabilityStore.SetAvailabilityChannelActive(subscribed);
+                if (subscribed && force) _renewSnapshotAt = Environment.TickCount64 + 60_000;
+                if (nearbySet.Count > 0) _availabilityStore.RefreshState();
 
-                if (entered.Count == 0 && left.Count == 0 && !force && _subscriptionClient.PushChannelAvailable)
-                {
-                    await _evaluatePendingRequests(nearbySet).ConfigureAwait(false);
-                    return;
-                }
-
-                var shouldPollAvailability = force || !_subscriptionClient.PushChannelAvailable;
-                var queryTargets = shouldPollAvailability ? nearbySet : entered;
-                if (shouldPollAvailability && queryTargets.Count > 0)
+                if (!subscribed && nearbySet.Count > 0)
                 {
                     await _apiController.Value
-                        .UserQueryPairingAvailability(new PairingAvailabilityQueryDto([.. queryTargets]))
+                        .UserQueryPairingAvailability(new PairingAvailabilityQueryDto([.. nearbySet]))
                         .ConfigureAwait(false);
                 }
             }
@@ -201,8 +194,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
             {
                 LogAvailabilityQueryFailed(_logger, ex);
             }
-
-            await _evaluatePendingRequests(nearbySet).ConfigureAwait(false);
         }
         finally
         {
@@ -247,8 +238,6 @@ internal sealed class NearbyPresenceScanner : IDisposable
                     cancellationToken: _scanCts.Token)
                 .ConfigureAwait(false);
             _availabilityStore.SetAvailabilityChannelActive(subscribed);
-
-            await _evaluatePendingRequests(nearbySet).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -326,14 +315,10 @@ internal sealed class NearbyPresenceScanner : IDisposable
         return false;
     }
 
-    private (HashSet<string> Entered, HashSet<string> Left) ApplyNearbySnapshot(HashSet<string> nearbySet, bool force)
+    private HashSet<string> ApplyNearbySnapshot(HashSet<string> nearbySet)
     {
         lock (_lastNearbyIdentSnapshot)
         {
-            var entered = new HashSet<string>(nearbySet, StringComparer.Ordinal);
-            if (!force)
-                entered.ExceptWith(_lastNearbyIdentSnapshot);
-
             var left = new HashSet<string>(_lastNearbyIdentSnapshot, StringComparer.Ordinal);
             left.ExceptWith(nearbySet);
 
@@ -341,7 +326,7 @@ internal sealed class NearbyPresenceScanner : IDisposable
             foreach (var ident in nearbySet)
                 _lastNearbyIdentSnapshot.Add(ident);
 
-            return (entered, left);
+            return left;
         }
     }
 

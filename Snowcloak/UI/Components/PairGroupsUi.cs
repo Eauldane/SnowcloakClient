@@ -29,7 +29,8 @@ public class PairGroupsUi
         _selectGroupForPairUi = selectGroupForPairUi;
     }
 
-    public void Draw(List<DrawUserPair> visibleUsers, List<DrawUserPair> onlineUsers, List<DrawUserPair> pausedUsers, List<DrawUserPair> offlineUsers)
+    public void Draw(List<DrawUserPair> visibleUsers, List<DrawUserPair> onlineUsers, List<DrawUserPair> pausedUsers, List<DrawUserPair> offlineUsers,
+        IReadOnlyList<DrawPairBase> requesterRows)
     {
         var allUsers = visibleUsers.Concat(onlineUsers).Concat(pausedUsers).Concat(offlineUsers)
             .DistinctBy(static row => row.UID, StringComparer.Ordinal).ToList();
@@ -37,7 +38,7 @@ public class PairGroupsUi
             onlineUsers = onlineUsers.Concat(visibleUsers.Where(static row => row.IsOnline && row.UserPair!.OtherPermissions.IsPaired()
                 && !row.UserPair.OwnPermissions.IsPaused() && !row.UserPair.OtherPermissions.IsPaused()))
                 .DistinctBy(static row => row.UID, StringComparer.Ordinal).ToList();
-        DrawUserPairs(_tagHandler.GetAllTagsSorted(), allUsers, visibleUsers, onlineUsers, pausedUsers, offlineUsers);
+        DrawUserPairs(_tagHandler.GetAllTagsSorted(), allUsers, visibleUsers, onlineUsers, pausedUsers, offlineUsers, requesterRows);
     }
 
     private void DrawButtons(string tag, List<DrawUserPair> availablePairsInThisTag)
@@ -91,7 +92,7 @@ public class PairGroupsUi
         }
     }
 
-    private void DrawCategory(string tag, IEnumerable<DrawUserPair> onlineUsers, IEnumerable<DrawUserPair> pausedUsers, IEnumerable<DrawUserPair> allUsers, IEnumerable<DrawUserPair>? visibleUsers = null)
+    private void DrawCategory(string tag, IEnumerable<DrawUserPair> onlineUsers, IEnumerable<DrawUserPair> pausedUsers, IEnumerable<DrawUserPair> allUsers, IEnumerable<DrawUserPair>? visibleUsers = null, IEnumerable<DrawPairBase>? extraRows = null)
     {
         IEnumerable<DrawUserPair> usersInThisTag;
         HashSet<string>? otherUidsTaggedWithTag = null;
@@ -117,7 +118,8 @@ public class PairGroupsUi
             visibleInThisTag = visibleUsers?.Count(p => otherUidsTaggedWithTag.Contains(p.UID)) ?? 0;
         }
 
-        var usersInThisTagList = usersInThisTag.ToList();
+        var usersInThisTagList = usersInThisTag.Cast<DrawPairBase>().ToList();
+        if (extraRows != null) usersInThisTagList.AddRange(extraRows);
         if (isSpecialTag && !usersInThisTagList.Any()) return;
 
         var isOpen = _tagHandler.IsTagOpen(tag);
@@ -182,8 +184,29 @@ public class PairGroupsUi
 
         string resultFolderName = !isSpecialTag
             ? string.Format(CultureInfo.CurrentCulture, "{0} ({1}/{2}/{3}/{4} Pairs)", displayedName, visible, online, paused, total)
-            : string.Format(CultureInfo.CurrentCulture, "{0} ({1} Pairs)", displayedName, online);
-        //  FontAwesomeIcon.CaretSquareDown : FontAwesomeIcon.CaretSquareRight
+            : $"{displayedName} ({online} {(online == 1 ? "Pair" : "Pairs")})";
+        var headerHovered = DrawSectionHeader(tag, resultFolderName, headerHeight);
+        if (!isSpecialTag && headerHovered)
+        {
+            ImGui.BeginTooltip();
+            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "Group {0}", tag));
+            ImGui.Separator();
+            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs visible", visible));
+            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs online", online));
+            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs paused", paused));
+            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs total", total));
+            ImGui.EndTooltip();
+        }
+    }
+
+    internal bool DrawSectionHeader(string tag, string title)
+    {
+        DrawSectionHeader(tag, title, ImGui.GetTextLineHeightWithSpacing() + 6f * ImGuiHelpers.GlobalScale);
+        return _tagHandler.IsTagOpen(tag);
+    }
+
+    private bool DrawSectionHeader(string tag, string title, float headerHeight)
+    {
         var scale = ImGuiHelpers.GlobalScale;
         var headerMin = ImGui.GetCursorScreenPos();
         var headerMax = headerMin + new Vector2(ImGui.GetContentRegionAvail().X, headerHeight);
@@ -201,25 +224,14 @@ public class PairGroupsUi
             ElezenImgui.ShowIcon(icon);
         }
         ImGui.SameLine();
-        ImGui.TextUnformatted(resultFolderName);
+        ImGui.TextUnformatted(title);
         if (headerClicked)
         {
             ToggleTagOpen(tag);
         }
 
         ImGui.SetCursorScreenPos(new Vector2(headerMin.X, headerMax.Y));
-
-        if (!isSpecialTag && headerHovered)
-        {
-            ImGui.BeginTooltip();
-            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "Group {0}", tag));
-            ImGui.Separator();
-            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs visible", visible));
-            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs online", online));
-            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs paused", paused));
-            ImGui.TextUnformatted(string.Format(CultureInfo.CurrentCulture, "{0} Pairs total", total));
-            ImGui.EndTooltip();
-        }
+        return headerHovered;
     }
 
     private static void DrawPairs(IEnumerable<DrawPairBase> availablePairsInThisCategory)
@@ -229,11 +241,13 @@ public class PairGroupsUi
         ImGuiHelpers.ScaledDummy(3);
     }
 
-    private void DrawUserPairs(List<string> tagsWithPairsInThem, List<DrawUserPair> allUsers, IEnumerable<DrawUserPair> visibleUsers, IEnumerable<DrawUserPair> onlineUsers, IEnumerable<DrawUserPair> pausedUsers, IEnumerable<DrawUserPair> offlineUsers)
+    private void DrawUserPairs(List<string> tagsWithPairsInThem, List<DrawUserPair> allUsers, IEnumerable<DrawUserPair> visibleUsers, IEnumerable<DrawUserPair> onlineUsers, IEnumerable<DrawUserPair> pausedUsers, IEnumerable<DrawUserPair> offlineUsers, IReadOnlyList<DrawPairBase> requesterRows)
     {
-        if (_snowcloakConfig.Current.ShowVisibleUsersSeparately)
+        var separate = _snowcloakConfig.Current.ShowVisibleUsersSeparately;
+        var otherRows = requesterRows.Where(row => !separate || !row.Pair.IsVisible);
+        if (separate)
         {
-            using (ImRaii.PushId("$group-VisibleCustomTag")) DrawCategory(TagHandler.CustomVisibleTag, visibleUsers, Enumerable.Empty<DrawUserPair>(), allUsers);
+            using (ImRaii.PushId("$group-VisibleCustomTag")) DrawCategory(TagHandler.CustomVisibleTag, visibleUsers, [], allUsers, extraRows: requesterRows.Where(row => row.Pair.IsVisible));
         }
 
         var visibleUids = visibleUsers.Select(static row => row.UID).ToHashSet(StringComparer.Ordinal);
@@ -255,7 +269,7 @@ public class PairGroupsUi
         if (_snowcloakConfig.Current.ShowOfflineUsersSeparately)
         {
             using (ImRaii.PushId($"group-OnlineCustomTag")) DrawCategory(TagHandler.CustomOnlineTag,
-                onlineUsers.Where(u => !_tagHandler.HasAnyTag(u.UID)).ToList(), Enumerable.Empty<DrawUserPair>(), allUsers);
+                onlineUsers.Where(u => !_tagHandler.HasAnyTag(u.UID)).ToList(), [], allUsers, extraRows: otherRows);
             if (pausedUsers.Any()) using (ImRaii.PushId("group-PausedCustomTag")) DrawCategory(TagHandler.CustomPausedTag,
                 Enumerable.Empty<DrawUserPair>(), pausedUsers, allUsers);
             using (ImRaii.PushId($"group-OfflineCustomTag")) DrawCategory(TagHandler.CustomOfflineTag,
@@ -264,7 +278,7 @@ public class PairGroupsUi
         else
         {
             using (ImRaii.PushId($"group-OnlineCustomTag")) DrawCategory(TagHandler.CustomOnlineTag,
-                combinedUsers.Where(u => u.UserPair!.OtherPermissions.IsPaired() && !_tagHandler.HasAnyTag(u.UID)).ToList(), Enumerable.Empty<DrawUserPair>(), allUsers);
+                combinedUsers.Where(u => u.UserPair!.OtherPermissions.IsPaired() && !_tagHandler.HasAnyTag(u.UID)).ToList(), [], allUsers, extraRows: otherRows);
         }
 
         using (ImRaii.PushId($"group-UnpairedCustomTag")) DrawCategory(TagHandler.CustomUnpairedTag,

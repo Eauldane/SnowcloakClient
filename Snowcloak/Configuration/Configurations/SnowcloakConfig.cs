@@ -99,7 +99,7 @@ public class SnowcloakConfig : ISnowcloakConfiguration
     public bool TransferBarsShowText { get; set; } = true;
     public int TransferBarsWidth { get; set; } = 250;
     public bool UseAlternativeFileUpload { get; set; } = false;
-    public bool UseCompactor { get; set; } = false;
+    public bool UseCompactor { get; set; } = true;
     public int Version { get; set; } = 1;
     public NotificationLocation WarningNotification { get; set; } = NotificationLocation.Both;
 
@@ -126,7 +126,14 @@ public class SnowcloakConfig : ISnowcloakConfiguration
     public bool AllowBbCodeImages { get; set; } = true;
     public ElezenStrings.Colour PairRequestNameColors { get; set; } = new(Foreground: 0x87D745u, Glow: 0x7A6E0Eu);
     public bool PairingSystemEnabled { get; set; } = false;
-    public bool FrostbrandWelcomeSeen { get; set; } = false;
+    public Dictionary<string, bool> FrostbrandPendingChanges { get; set; } = [];
+    public HashSet<string> FrostbrandConsent { get; set; } = [];
+    public Snowcloak.API.Dto.User.FrostbrandIntent FrostbrandIntent { get; set; }
+    public Snowcloak.API.Dto.User.FrostbrandAudience FrostbrandVisibility { get; set; }
+    public Snowcloak.API.Dto.User.FrostbrandAudience FrostbrandRequests { get; set; }
+    public bool FrostbrandAllowIntroductions { get; set; } = true;
+    public DateTimeOffset? FrostbrandIntentUntil { get; set; }
+    public Dictionary<string, DateTimeOffset> FrostbrandSnoozes { get; set; } = [];
     public bool FrostbrandUseProfileCards { get; set; } = false;
     public bool FrostbrandOnlyWithProfiles { get; set; } = false;
     public string FrostbrandProfileSearch { get; set; } = string.Empty;
@@ -138,6 +145,6 @@ public class SnowcloakConfig : ISnowcloakConfiguration
     public bool RemindAvailabilityExpiry { get; set; } = true;
     public bool RemindHookExpiry { get; set; } = true;
     public int RpReminderWindowMinutes { get; set; } = 30;
-    public int PairRequestMinimumLevel { get; set; } = 15;
+    public int PairRequestMinimumLevel { get; set; } = 0;
     public bool PairRequestFriendsOnly { get; set; } = false;
 }

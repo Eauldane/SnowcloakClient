@@ -214,12 +214,7 @@ public partial class IntroUi
         {
             ImGui.Separator();
             ImGui.TextColored(SnowcloakColours.OnlineBlue, "STORAGE EFFICIENCY");
-            var useFileCompactor = _configService.Current.UseCompactor;
-            if (ImGui.Checkbox("Use File Compactor", ref useFileCompactor))
-            {
-                _configService.Update(c => c.UseCompactor = useFileCompactor);
-            }
-            ElezenImgui.DrawHelpText("The File Compactor can save substantial disk space. It adds a small CPU cost during downloads and can be changed later in Settings.");
+            _storageSettingsPanel.DrawCompactionSettings();
         }
     }
 

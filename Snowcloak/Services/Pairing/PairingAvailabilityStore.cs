@@ -24,9 +24,6 @@ internal delegate void CacheCharacterSnapshot(string ident, string? name, uint h
 
 internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, IDisposable
 {
-    private static readonly Action<ILogger, Exception?> LogAvailabilityFilterRebuildCancelled =
-        LoggerMessage.Define(LogLevel.Trace, new EventId(1, nameof(LogAvailabilityFilterRebuildCancelled)),
-            "Availability filter rebuild cancelled");
     private static readonly Action<ILogger, Exception?> LogAvailabilityStateRefreshCancelled =
         LoggerMessage.Define(LogLevel.Trace, new EventId(2, nameof(LogAvailabilityStateRefreshCancelled)),
             "Availability state refresh cancelled");
@@ -39,29 +36,24 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
     private readonly BackgroundTaskTracker _backgroundTasks;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly CacheCharacterSnapshot _cacheSnapshot;
-    private readonly Func<string, bool, Task<PairRequestFilterResult>> _filter;
+    private readonly Dictionary<string, PairingAvailabilityDto> _offers = new(StringComparer.Ordinal);
     private readonly PairingAvailabilitySet _availability = new();
     private readonly Lock _availabilityLock = new();
     private readonly Dictionary<string, RpAvailabilityCardDto> _rpCards = new(StringComparer.Ordinal);
-    private readonly Lock _filterLock = new();
     private readonly Lock _pendingLock = new();
-    private readonly SingleFlightCts _filterRebuild = new();
     private readonly SingleFlightCts _stateRefresh = new();
-    private HashSet<string> _filteredAvailableIdents = new(StringComparer.Ordinal);
-    private HashSet<string> _unfilteredAvailableIdents = new(StringComparer.Ordinal);
     private List<PendingPairRequestRow> _pendingRequests = [];
     private string _localPlayerIdent = string.Empty;
     private bool _availabilityChannelActive;
     private bool _locked;
     private bool _allowNsfw;
-    private sealed record CandidateSnapshot(IReadOnlyList<AvailabilityRow> Rows, int AutoRejectedCount);
+    private sealed record CandidateSnapshot(IReadOnlyList<AvailabilityRow> Rows);
     private CandidateSnapshot? _lockedCandidates;
     private int _disposed;
 
     public PairingAvailabilityStore(ILogger logger, SnowcloakConfigService configService,
         SnowProfileManager profileManager, SnowMediator mediator, BackgroundTaskTracker backgroundTasks,
-        DalamudUtilService dalamudUtil, CacheCharacterSnapshot cacheSnapshot,
-        Func<string, bool, Task<PairRequestFilterResult>> filter)
+        DalamudUtilService dalamudUtil, CacheCharacterSnapshot cacheSnapshot)
         : base(AvailabilityViewState.Empty)
     {
         _logger = logger;
@@ -71,7 +63,6 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         _backgroundTasks = backgroundTasks;
         _dalamudUtil = dalamudUtil;
         _cacheSnapshot = cacheSnapshot;
-        _filter = filter;
         _allowNsfw = configService.Current.ProfilesAllowNsfw;
         _configService.ConfigChanged += OnConfigChanged;
     }
@@ -97,6 +88,14 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         RequestStateRefresh();
     }
 
+    public PairingAvailabilityDto? RequestOffer(string ident)
+    {
+        lock (_availabilityLock)
+            return _availability.Contains(ident) && _offers.GetValueOrDefault(ident) is { CanRequest: true } offer ? offer : null;
+    }
+
+    public bool CanRequest(string ident) => RequestOffer(ident) != null;
+
     public bool Contains(string ident)
     {
         lock (_availabilityLock)
@@ -111,16 +110,6 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
             return _rpCards.TryGetValue(ident, out card);
     }
 
-    public AvailabilityFilterSnapshot GetFilterSnapshot()
-    {
-        lock (_filterLock)
-        {
-            return new AvailabilityFilterSnapshot(
-                new List<string>(_unfilteredAvailableIdents),
-                _filteredAvailableIdents.Count);
-        }
-    }
-
     public void UpdateFromProfiles(IEnumerable<PairingAvailabilityDto> available,
         IReadOnlyCollection<string>? authoritativeScope, IReadOnlyCollection<string> nearbySnapshot,
         IEnumerable<Pair> directPairs, bool publishImmediately)
@@ -131,6 +120,7 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         {
             foreach (var entry in entries)
             {
+                _offers[entry.Ident] = entry;
                 if (entry.RpCard == null) _rpCards.Remove(entry.Ident); else _rpCards[entry.Ident] = entry.RpCard;
             }
         }
@@ -168,6 +158,7 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         {
             foreach (var profile in profiles)
             {
+                _offers[profile.Ident] = profile;
                 if (profile.RpCard == null) _rpCards.Remove(profile.Ident); else _rpCards[profile.Ident] = profile.RpCard;
             }
         }
@@ -197,14 +188,18 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         bool changed;
         lock (_availabilityLock)
         {
-            foreach (var ident in removals) _rpCards.Remove(ident);
+            foreach (var ident in removals)
+            {
+                _rpCards.Remove(ident);
+                _offers.Remove(ident);
+            }
             changed = _availability.ApplyDelta(availableIdents, removals, _localPlayerIdent);
         }
 
         if (!changed)
             return;
 
-        _ = RebuildFiltersAsync(publishImmediately);
+        RequestStateRefresh(publishImmediately);
     }
 
     public void Clear(bool publishImmediately = true)
@@ -215,13 +210,7 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
             changed = _availability.Clear();
             changed |= _rpCards.Count > 0;
             _rpCards.Clear();
-        }
-
-        lock (_filterLock)
-        {
-            changed |= _filteredAvailableIdents.Count > 0 || _unfilteredAvailableIdents.Count > 0;
-            _filteredAvailableIdents.Clear();
-            _unfilteredAvailableIdents.Clear();
+            _offers.Clear();
         }
 
         if (changed)
@@ -239,62 +228,10 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         return _backgroundTasks.Run(async () =>
         {
             await _profileManager.RefreshSummaryAsync(ident).ConfigureAwait(false);
-            _ = RebuildFiltersAsync(publishImmediately: true);
+            RequestStateRefresh(publishImmediately: true);
         }, nameof(RefreshProfileSummaryAsync));
     }
 
-    public Task RebuildFiltersAsync(bool publishImmediately = true)
-    {
-        IReadOnlyCollection<string> existing;
-        lock (_availabilityLock)
-        {
-            existing = _availability.ToSnapshot();
-        }
-
-        if (Volatile.Read(ref _disposed) != 0)
-            return Task.CompletedTask;
-
-        var scope = _filterRebuild.Begin();
-        return _backgroundTasks.Run(async () =>
-        {
-            using (scope)
-            {
-                try
-                {
-                    var filtered = new HashSet<string>(StringComparer.Ordinal);
-                    var accepted = new HashSet<string>(StringComparer.Ordinal);
-
-                    foreach (var ident in existing)
-                    {
-                        if (scope.Token.IsCancellationRequested)
-                            return;
-
-                        var result = await _filter(ident, false).ConfigureAwait(false);
-                        if (result.ShouldReject)
-                            filtered.Add(ident);
-                        else
-                            accepted.Add(ident);
-                    }
-
-                    lock (_filterLock)
-                    {
-                        if (scope.Token.IsCancellationRequested)
-                            return;
-
-                        _filteredAvailableIdents = filtered;
-                        _unfilteredAvailableIdents = accepted;
-                    }
-
-                    RequestStateRefresh(publishImmediately);
-                }
-                catch (OperationCanceledException) when (scope.Token.IsCancellationRequested)
-                {
-                    LogAvailabilityFilterRebuildCancelled(_logger, null);
-                }
-            }
-        }, nameof(RebuildFiltersAsync));
-    }
-    
     public void SetLocked(bool locked)
     {
         if (_locked == locked)
@@ -399,17 +336,21 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
 
     private CandidateSnapshot BuildCandidates()
     {
-        var snapshot = GetFilterSnapshot();
-        var rows = new List<AvailabilityRow>(snapshot.Accepted.Count);
-        foreach (var ident in snapshot.Accepted)
+        var snapshot = AvailableIdents;
+        var rows = new List<AvailabilityRow>(snapshot.Count);
+        foreach (var ident in snapshot)
         {
             var pc = _dalamudUtil.FindPlayerByNameHash(ident);
             if (pc.EntityId == 0 || pc.Address == IntPtr.Zero) continue;
             _cacheSnapshot(ident, pc.Name, pc.HomeWorldId, pc.ClassJobId, pc.Level, pc.Sex, pc.RaceId, pc.TribeId);
-            rows.Add(BuildRow(ident, pc));
+            var actor = Service.ObjectTable.SearchById(pc.GameObjectId);
+            if (actor == null || actor.Address != pc.Address) continue;
+            var distance = Service.ObjectTable.LocalPlayer is { } local
+                ? Vector3.Distance(local.Position, actor.Position) : float.PositiveInfinity;
+            rows.Add(BuildRow(ident, pc) with { Distance = distance });
         }
         rows.Sort(static (left, right) => string.CompareOrdinal(left.CharacterName, right.CharacterName));
-        return new CandidateSnapshot(rows, snapshot.FilteredCount);
+        return new CandidateSnapshot(rows);
     }
 
     private AvailabilityViewState BuildViewState(CandidateSnapshot candidates)
@@ -420,6 +361,12 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         var rows = new List<AvailabilityRow>(candidates.Rows.Count);
         foreach (var candidate in candidates.Rows)
         {
+            PairingAvailabilityDto? offer;
+            lock (_availabilityLock)
+            {
+                if (!_availability.Contains(candidate.Ident)) continue;
+                offer = _offers.GetValueOrDefault(candidate.Ident);
+            }
             var profile = _profileManager.GetSummary(candidate.Ident);
             var card = GetVisibleRpCard(candidate.Ident);
             if (!config.ProfilesAllowNsfw && (profile?.ContentRating == ProfileContentRating.Adult
@@ -430,15 +377,18 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
                 RpCard = card,
                 DisplayName = string.IsNullOrWhiteSpace(profile?.CharacterName) ? candidate.CharacterName : profile.CharacterName,
                 Status = string.IsNullOrWhiteSpace(profile?.RpStatus) ? "Open to pairing" : profile.RpStatus,
+                Intent = offer?.IntentUntil <= DateTimeOffset.UtcNow ? FrostbrandIntent.None : offer?.Intent ?? FrostbrandIntent.None,
+                CanRequest = offer?.CanRequest == true,
+                AllowIntroductions = offer?.AllowIntroductions == true,
                 VisibleTags = ProfileTagUtilities.GetVisibleTagsForViewer(profile?.Tags, viewerTags),
             });
         }
         var visible = AvailabilityFilter.Apply(rows, config.FrostbrandOnlyWithProfiles,
             config.FrostbrandProfileSearch, config.FrostbrandRequiredTag);
-        return new AvailabilityViewState(visible, rows.Count, candidates.AutoRejectedCount, _locked,
+        return new AvailabilityViewState(visible, rows.Count, _locked,
             config.PairingSystemEnabled, pending.ChannelActive, config.FrostbrandUseProfileCards,
             config.FrostbrandOnlyWithProfiles, config.FrostbrandProfileSearch ?? string.Empty,
-            config.FrostbrandRequiredTag ?? string.Empty, pending.Requests);
+            config.FrostbrandRequiredTag ?? string.Empty, pending.Requests, config.FrostbrandIntent);
     }
 
     private (IReadOnlyList<PendingPairRequestRow> Requests, bool ChannelActive) GetPendingSnapshot()
@@ -529,7 +479,7 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
         _ => "-",
     };
 
-    public void Cancel() => _filterRebuild.Cancel();
+    public void Cancel() => _stateRefresh.Cancel();
 
     private void OnConfigChanged()
     {
@@ -546,7 +496,6 @@ internal sealed class PairingAvailabilityStore : Store<AvailabilityViewState>, I
             return;
 
         _configService.ConfigChanged -= OnConfigChanged;
-        _filterRebuild.Dispose();
         _stateRefresh.Dispose();
     }
 }

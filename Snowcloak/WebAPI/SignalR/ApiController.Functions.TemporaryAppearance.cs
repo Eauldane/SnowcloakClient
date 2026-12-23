@@ -39,6 +39,16 @@ public partial class ApiController
         => await _snowHub!.InvokeAsync<TemporaryAppearanceSnapshot>(nameof(TemporaryAppearanceSetPeerConsent), command,
             _connectionLifecycle.ConnectionToken).ConfigureAwait(false);
 
+    public Task<Snowcloak.API.Dto.User.PairingDecisionResult> UserAcceptTemporaryPair(Guid requestId, TemporaryPairDuration duration)
+    {
+        CheckConnection();
+        return _snowHub!.InvokeAsync<Snowcloak.API.Dto.User.PairingDecisionResult>(nameof(UserAcceptTemporaryPair),
+            requestId, duration, _connectionLifecycle.ConnectionToken);
+    }
+
+    public Task<TemporaryAppearanceSnapshot> UserStopTemporaryPair(Guid pairId)
+        => _snowHub!.InvokeAsync<TemporaryAppearanceSnapshot>(nameof(UserStopTemporaryPair), pairId, _connectionLifecycle.ConnectionToken);
+
     public Task Client_TemporaryAppearanceInvalidated(TemporaryAppearanceInvalidated invalidation)
     {
         var descriptor = TemporaryAppearanceDescriptor;

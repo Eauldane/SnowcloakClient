@@ -215,6 +215,7 @@ public sealed partial class StorageSettingsPanel : IDisposable
                         && _cacheDirectoryIsValidPath)
                     {
                         _configService.Update(c => c.CacheFolder = path);
+                        _fileCompactor.InitialiseDirectoryCompression();
                         _cacheMonitor.StartSnowWatcher(path);
                         _cacheMonitor.InvokeScan();
                     }
@@ -350,37 +351,23 @@ public sealed partial class StorageSettingsPanel : IDisposable
         }
     }
 
-    private void DrawCompactionSettings()
+    internal void DrawCompactionSettings()
     {
-        var isLinux = _dalamudUtil.IsWine;
-        var useFileCompactor = _configService.Current.UseCompactor;
-        if (!useFileCompactor && !isLinux)
+        var supported = _fileCompactor.IsSupported;
+        var useFileCompactor = supported && _configService.Current.UseCompactor;
+        using (ImRaii.Disabled(!supported))
         {
-            ElezenImgui.ColouredWrappedText("Hint: To free up space when using Snowcloak consider enabling the File Compactor", ImGuiColors.DalamudYellow);
-        }
-
-        if (isLinux || !_cacheMonitor.StorageisNTFS)
-        {
-            ImGui.BeginDisabled();
-        }
-
-        if (ImGui.Checkbox("Use file compactor", ref useFileCompactor))
-        {
-            _configService.Update(c => c.UseCompactor = useFileCompactor);
-            if (!isLinux)
+            if (ImGui.Checkbox("Use file compactor", ref useFileCompactor))
             {
+                _configService.Update(c => c.UseCompactor = useFileCompactor);
                 _fileCompactor.CompactStorage(useFileCompactor);
             }
         }
 
-        ElezenImgui.DrawHelpText("The file compactor can massively reduce your saved files. It might incur a minor penalty on loading files on a slow CPU."
-            + Environment.NewLine
-            + "It is recommended to leave it enabled to save on space.");
-        if (isLinux || !_cacheMonitor.StorageisNTFS)
-        {
-            ImGui.EndDisabled();
-            ImGui.TextUnformatted("The file compactor is only available on Windows and NTFS drives.");
-        }
+        if (supported)
+            ElezenImgui.DrawHelpText("Saves disk space at a small CPU cost during downloads.");
+        else
+            ImGui.TextUnformatted("Requires an NTFS storage folder on Windows.");
     }
 
     private void DrawCompressionSettings()

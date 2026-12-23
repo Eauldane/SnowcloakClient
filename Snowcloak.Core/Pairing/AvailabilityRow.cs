@@ -20,4 +20,8 @@ public sealed record AvailabilityRow(
     string HomeWorldName,
     CharacterProfileSummaryDto? Profile,
     IReadOnlyList<UserProfileTagDto> VisibleTags,
-    RpAvailabilityCardDto? RpCard);
+    RpAvailabilityCardDto? RpCard,
+    FrostbrandIntent Intent = FrostbrandIntent.None,
+    bool CanRequest = false,
+    bool AllowIntroductions = false,
+    float Distance = float.PositiveInfinity);

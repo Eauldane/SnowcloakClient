@@ -45,9 +45,15 @@ public sealed class PairRequestConfirmationWindow : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
-        ImGui.TextWrapped($"{PluginName} has asked Snowcloak to prepare a pair request for {CharacterName}.");
-        ImGuiHelpers.ScaledDummy(5f);
-        ImGui.TextColored(ImGuiColors.DalamudGrey, "Nothing is sent until you confirm here.");
+        if (!_pairRequestService.AvailabilityStore.CanRequest(Ident))
+        {
+            ImGui.TextDisabled("Player unavailable for pairing.");
+            if (ImGui.Button("Close")) IsOpen = false;
+            return;
+        }
+        ImGui.TextWrapped($"{PluginName} · {CharacterName}");
+        if (_sendTask?.IsFaulted == true)
+            ImGui.TextColored(ImGuiColors.DalamudRed, "Request failed. Retry.");
         ImGuiHelpers.ScaledDummy(12f);
 
         var sending = _sendTask is { IsCompleted: false };

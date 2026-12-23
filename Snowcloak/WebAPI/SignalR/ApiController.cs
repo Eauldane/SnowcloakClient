@@ -706,8 +706,12 @@ public sealed partial class ApiController : DisposableMediatorSubscriberBase, IS
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(graceSeconds), graceScope.Token).ConfigureAwait(false);
-                    _sessionResumeState.Reset();
-                    Mediator.Publish(new DisconnectedMessage());
+                    lock (_connectionStateLock)
+                    {
+                        graceScope.Token.ThrowIfCancellationRequested();
+                        _sessionResumeState.Reset();
+                        Mediator.Publish(new DisconnectedMessage());
+                    }
                 }
                 catch (OperationCanceledException) when (graceScope.Token.IsCancellationRequested)
                 {

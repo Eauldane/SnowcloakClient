@@ -20,7 +20,6 @@ internal sealed class PairVisibilityTracker
     private readonly Pair Pair;
     private readonly PairAppliedState _appliedState;
     private readonly BackgroundTaskTracker _backgroundTasks;
-    private readonly VisibilityService _visibilityService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
     private readonly NotesStore _notesStore;
@@ -29,7 +28,7 @@ internal sealed class PairVisibilityTracker
 
     public PairVisibilityTracker(PairHandler handler, ILogger logger, SnowMediator mediator, Pair pair,
         PairAppliedState appliedState, BackgroundTaskTracker backgroundTasks,
-        VisibilityService visibilityService, DalamudUtilService dalamudUtil, GameObjectHandlerFactory gameObjectHandlerFactory,
+        DalamudUtilService dalamudUtil, GameObjectHandlerFactory gameObjectHandlerFactory,
         NotesStore notesStore, IpcManager ipcManager)
     {
         _handler = handler;
@@ -38,7 +37,6 @@ internal sealed class PairVisibilityTracker
         Pair = pair;
         _appliedState = appliedState;
         _backgroundTasks = backgroundTasks;
-        _visibilityService = visibilityService;
         _dalamudUtil = dalamudUtil;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _notesStore = notesStore;
@@ -61,13 +59,6 @@ internal sealed class PairVisibilityTracker
         if (!ready)
         {
             _handler.ApplyAttemptedWhileReady = false;
-            if (handler == null)
-            {
-                // Deferred data can arrive before the initial visibility callback, and pair
-                // replacement can invalidate the shared ident registration. Keep it registered
-                // without clearing the visibility service's two-tick debounce.
-                _visibilityService.StartTracking(Pair.Ident);
-            }
             return;
         }
 
@@ -85,7 +76,7 @@ internal sealed class PairVisibilityTracker
     {
         if (string.IsNullOrEmpty(_handler.PlayerName))
         {
-            var pc = _dalamudUtil.FindPlayerByNameHash(Pair.Ident);
+            var pc = _dalamudUtil.FindPlayerByNameHash(_handler.PlayerNameHash);
             if (pc.EntityId == 0)
             {
                 _initLookupMisses++;
@@ -98,7 +89,7 @@ internal sealed class PairVisibilityTracker
                 {
                     Logger.LogDebug("Visibility update skipped for {this}, player not found yet; rearming tracking", _handler);
                 }
-                _visibilityService.RearmTracking(Pair.Ident);
+                _handler.RearmVisibilityTracking();
                 return;
             }
             _initLookupMisses = 0;
@@ -154,7 +145,7 @@ internal sealed class PairVisibilityTracker
     private void Initialize(string name)
     {
         _handler.PlayerName = name;
-        _handler.CharaHandler = _gameObjectHandlerFactory.Create(ObjectKind.Player, () => _dalamudUtil.GetPlayerCharacterFromCachedTableByIdent(Pair.Ident), isWatched: false).GetAwaiter().GetResult();
+        _handler.CharaHandler = _gameObjectHandlerFactory.Create(ObjectKind.Player, () => _dalamudUtil.GetPlayerCharacterFromCachedTableByIdent(_handler.PlayerNameHash), isWatched: false).GetAwaiter().GetResult();
 
         _notesStore.AutofillNoteWithCharacterName(Pair.UserData.UID, name);
 

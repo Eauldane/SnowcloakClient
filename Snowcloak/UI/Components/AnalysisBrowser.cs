@@ -55,10 +55,10 @@ internal sealed class AnalysisBrowser
         onSelectionReset?.Invoke();
     }
 
-    public void Draw(IAnalysisSource source, string introText, IReadOnlyList<AnalysisBrowserColumn>? extraColumns = null,
-        Action? drawOptionsPanel = null, Action? onSelectionReset = null)
+    public void Draw(IAnalysisSource source, string introText, TextureOptimizerFlow? optimizer = null, Action? requestCapture = null)
     {
         ArgumentNullException.ThrowIfNull(source);
+        Action? onSelectionReset = optimizer == null ? null : optimizer.ResetPlan;
 
         var scale = ImGuiHelpers.GlobalScale;
         using var palette = ImRaii.PushColor(ImGuiCol.WindowBg, SnowcloakColours.CompactBg)
@@ -85,7 +85,10 @@ internal sealed class AnalysisBrowser
         }
 
         if (_cachedAnalysis == null || _cachedAnalysis.IsEmpty)
+        {
+            if (requestCapture != null) DrawBottomBar(requestCapture);
             return;
+        }
 
         var isAnalyzing = source.IsAnalysisRunning;
         var needAnalysis = _cachedAnalysis.Files.Any(f => !f.IsComputed);
@@ -110,23 +113,28 @@ internal sealed class AnalysisBrowser
             .OrderBy(k => k.Key, StringComparer.Ordinal)
             .ToList();
 
-        if (drawOptionsPanel != null)
+        if (optimizer != null)
         {
-            var canOptimize = _cachedAnalysis.Source == AnalysisFileSource.Penumbra;
-            if (!canOptimize)
-                extraColumns = null;
-            DrawOverviewAndOptions(kindData, groupedFiles, needAnalysis, isAnalyzing, canOptimize ? drawOptionsPanel : null);
+            if (!optimizer.CanConvert(_cachedAnalysis.Source)) optimizer = null;
+            DrawOverviewAndOptions(kindData, groupedFiles, needAnalysis, isAnalyzing,
+                optimizer == null ? null : () => optimizer.DrawOptionsPanel(source));
             ImGuiHelpers.ScaledDummy(new Vector2(0, 8));
         }
 
-        DrawCategoryRow(groupedFiles, kindData.Count);
+        if (optimizer is { CandidatesOnly: true })
+        {
+            kindData = optimizer.Candidates(kindData);
+            _selectedFileTypeTab = string.Empty;
+            DrawCategoryRow([], kindData.Count);
+        }
+        else DrawCategoryRow(groupedFiles, kindData.Count);
         ImGuiHelpers.ScaledDummy(new Vector2(0, 4));
 
-        var columns = BuildColumns(_selectedFileTypeTab, extraColumns);
+        var columns = BuildColumns(_selectedFileTypeTab, optimizer is { Enabled: true } ? [optimizer.BuildColumn()] : null);
         DrawAnalysisTable(columns, kindData);
 
         DrawSelectedFileDetail(kindData);
-        DrawBottomBar();
+        DrawBottomBar(requestCapture);
     }
 
     private static List<AnalysisBrowserColumn> BuildColumns(string selectedFileType, IReadOnlyList<AnalysisBrowserColumn>? extraColumns)
@@ -653,7 +661,7 @@ internal sealed class AnalysisBrowser
         }
     }
 
-    private void DrawBottomBar()
+    private void DrawBottomBar(Action? requestCapture)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var avail = ImGui.GetContentRegionAvail().Y;
@@ -676,7 +684,10 @@ internal sealed class AnalysisBrowser
         var refreshWidth = ImGui.CalcTextSize("Refresh").X + 30f * scale + 8f * scale;
         ImGui.SetCursorPosX(ImGui.GetWindowContentRegionMax().X - refreshWidth);
         if (DrawAccentButton(FontAwesomeIcon.SyncAlt, "Refresh", "refresh"))
+        {
+            requestCapture?.Invoke();
             MarkDirty();
+        }
     }
 
     private static void DrawPanelTitle(string title)

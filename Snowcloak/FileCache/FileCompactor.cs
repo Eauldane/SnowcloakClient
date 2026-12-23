@@ -22,7 +22,6 @@ public sealed class FileCompactor
     private readonly SnowcloakConfigService _snowcloakConfigService;
     private readonly DalamudUtilService _dalamudUtilService;
     
-    private bool _directoryCompressionEnsured;
     public FileCompactor(ILogger<FileCompactor> logger, SnowcloakConfigService snowcloakConfigService, DalamudUtilService dalamudUtilService)
     {
         _clusterSizes = new(StringComparer.Ordinal);
@@ -31,6 +30,8 @@ public sealed class FileCompactor
         _dalamudUtilService = dalamudUtilService;
         InitialiseDirectoryCompression();
     }
+
+    public bool IsSupported { get; private set; }
 
     public bool MassCompactRunning { get; private set; }
 
@@ -127,39 +128,13 @@ public sealed class FileCompactor
         return _clusterSizes[root];
     }
     
-    private void EnsureDirectoryCompression()
+    internal void InitialiseDirectoryCompression()
     {
-        if (_directoryCompressionEnsured)
-        {
-            return;
-        }
-
-        var cacheFolder = _snowcloakConfigService.Current.CacheFolder;
-        if (string.IsNullOrEmpty(cacheFolder))
-        {
-            return;
-        }
-
-        if (!EnsureCacheDirectoryExists(cacheFolder))
-        {
-            return;
-        }
-        if (!IsCompressionSupportedForPath(cacheFolder))
-        {
-            return;
-        }
-
-        SetCompression(cacheFolder, compress: true, isDirectory: true);
-        _directoryCompressionEnsured = true;
-    }
-
-    private void InitialiseDirectoryCompression()
-    {
-        if (_dalamudUtilService.IsWine || !_snowcloakConfigService.Current.UseCompactor)
-        {
-            return;
-        }
-        EnsureDirectoryCompression();
+        var config = _snowcloakConfigService.Current;
+        var cacheFolder = config.CacheFolder;
+        IsSupported = !_dalamudUtilService.IsWine && !string.IsNullOrEmpty(cacheFolder) && IsCompressionSupportedForPath(cacheFolder);
+        if (IsSupported && config.UseCompactor && EnsureCacheDirectoryExists(cacheFolder))
+            SetCompression(cacheFolder, compress: true, isDirectory: true);
     }
 
     private void SetCompression(string path, bool compress, bool isDirectory)    {
@@ -203,7 +178,6 @@ public sealed class FileCompactor
         }
         if (!IsCompressionSupportedForPath(cacheFolder))
         {
-            _directoryCompressionEnsured = false;
             return;
         }
 
@@ -213,7 +187,6 @@ public sealed class FileCompactor
         {
             SetCompression(directory, compress, isDirectory: true);
         }
-        _directoryCompressionEnsured = compress;
     }
 
     private bool EnsureCacheDirectoryExists(string cacheFolder)    {

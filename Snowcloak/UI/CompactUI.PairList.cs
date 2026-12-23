@@ -22,6 +22,8 @@ using Snowcloak.Services.Mediator;
 using Snowcloak.Services.ServerConfiguration;
 using Snowcloak.UI.Components;
 using Snowcloak.UI.Handlers;
+using Snowcloak.UI.PairingAvailability;
+using Snowcloak.API.Dto.TemporaryAppearance;
 using Snowcloak.Utils;
 using Snowcloak.WebAPI;
 using Snowcloak.WebAPI.Files;
@@ -40,11 +42,118 @@ public partial class CompactUi
     private void DrawPendingPairRequestsSection()
     {
         var availability = _pairRequestService.AvailabilityStore.State;
-        if (!availability.PairingEnabled)
-            return;
+        if (!availability.PairingEnabled || availability.PendingRequestCount == 0) return;
+        if (!_pairGroupsUi.DrawSectionHeader(TagHandler.CustomPairRequestsTag, $"Pair Requests ({availability.PendingRequestCount})")) return;
+        using var indent = ImRaii.PushIndent(14f * ImGuiHelpers.GlobalScale);
+        PendingPairRequestSection.Draw(availability.PendingRequests, _availabilityDispatcher);
+    }
 
-        PendingPairRequestSection.Draw(availability.PendingRequests, _availabilityDispatcher, _tagHandler,
-            "CompactUI", indent: true, collapsibleWhenNoTag: false);
+    private readonly FrostbrandPlayerMenu _temporaryMenu = new();
+
+    private readonly Dictionary<Guid, RequesterPairRow> _requesterRows = [];
+
+    private sealed class RequesterPairRow(CompactUi ui, Pair pair, TemporaryPairDto grant)
+        : DrawPairBase("requester-" + grant.Id, pair, ui._apiController, ui._uidDisplayHandler)
+    {
+        protected override void DrawLeftSide(float textPosY, float originalY)
+        {
+            ImGui.SetCursorPosY(textPosY);
+            using var font = ImRaii.PushFont(UiBuilder.IconFont);
+            ElezenImgui.ColouredText((Pair.IsVisible ? FontAwesomeIcon.Eye : FontAwesomeIcon.Snowflake).ToIconString(), SnowcloakColours.OnlineBlue);
+            if (Pair.IsVisible && ImGui.IsItemClicked()) ui.Mediator.Publish(new TargetPairMessage(Pair));
+        }
+
+        protected override float DrawRightSide(float textPosY, float originalY)
+        {
+            var right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - RowActionButtonSize.X;
+            ImGui.SameLine(right);
+            ImGui.SetCursorPosY(originalY);
+            if (DrawRowActionButton(FontAwesomeIcon.Bars, "menu", SnowcloakColours.CompactTextMuted))
+                ui._temporaryMenu.Select(grant.Ident);
+            ElezenImgui.AttachTooltip("More actions");
+            right -= RowActionButtonSize.X + ImGui.GetStyle().ItemSpacing.X;
+            ImGui.SameLine(right);
+            ImGui.SetCursorPosY(originalY);
+            if (DrawRowActionButton(FontAwesomeIcon.Stop, "stop"))
+                ui._availabilityDispatcher.Dispatch(new StopTemporaryPairIntent(grant.Id));
+            ElezenImgui.AttachTooltip("Stop sync");
+            return right - ImGui.GetStyle().ItemSpacing.X;
+        }
+    }
+
+    private List<DrawPairBase> RequesterRows(IReadOnlyList<TemporaryPairDto> grants)
+    {
+        foreach (var id in _requesterRows.Keys.Where(id => !grants.Any(g => g.Id == id)).ToArray())
+            _requesterRows.Remove(id);
+
+        var rows = new List<DrawPairBase>();
+        foreach (var grant in grants)
+        {
+            if (grant.Duration != TemporaryPairDuration.Hidden
+                || _pairManager.GetPairByUID(grant.PeerUid) is not { UserPair: null } pair || !MatchesFilter(pair)) continue;
+            if (!_requesterRows.TryGetValue(grant.Id, out var row) || row.Pair != pair)
+                _requesterRows[grant.Id] = row = new RequesterPairRow(this, pair, grant);
+            rows.Add(row);
+        }
+        return rows;
+    }
+
+    private void DrawTemporaryPairsSection(IReadOnlyList<TemporaryPairDto> pairs)
+    {
+        if (pairs.Count == 0) return;
+
+        using var section = ImRaii.PushId("temporary-pairs");
+        if (!_pairGroupsUi.DrawSectionHeader(TagHandler.CustomTemporaryPairsTag, $"Temporary Pairs ({pairs.Count})")) return;
+        var scale = ImGuiHelpers.GlobalScale;
+        using var indent = ImRaii.PushIndent(14f * scale);
+        var stopWidth = ElezenImgui.GetIconButtonSize(FontAwesomeIcon.Stop).X;
+        using (var table = ImRaii.Table("##active", 2, ImGuiTableFlags.SizingStretchProp))
+        {
+            if (!table) return;
+            ImGui.TableSetupColumn("Character", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableSetupColumn("Stop", ImGuiTableColumnFlags.WidthFixed, stopWidth);
+            foreach (var pair in pairs)
+            {
+                using var id = ImRaii.PushId(pair.Id.ToString());
+                var duration = pair.Duration == TemporaryPairDuration.UntilLogout ? "Until logout"
+                    : $"{Math.Max(0, Math.Ceiling((DateTimeOffset.FromUnixTimeMilliseconds(pair.ExpiresAtUnixMs) - DateTimeOffset.UtcNow).TotalMinutes))} min left";
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                var name = PlayerName(pair);
+                var start = ImGui.GetCursorScreenPos();
+                var wrap = ImGui.CalcTextSize(name).X + ImGui.CalcTextSize(duration).X + 12 * scale > ImGui.GetContentRegionAvail().X;
+                var height = ImGui.GetFrameHeight() + (wrap ? ImGui.GetTextLineHeightWithSpacing() : 0);
+                if (ImGui.Selectable("##player", false, ImGuiSelectableFlags.None, new Vector2(0, height))
+                    || ImGui.IsItemClicked(ImGuiMouseButton.Right))
+                    _temporaryMenu.Select(pair.Ident);
+                ImGui.SetCursorScreenPos(start);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(name);
+                if (!wrap) ImGui.SameLine();
+                ImGui.TextColored(SnowcloakColours.CompactTextMuted, duration);
+                ImGui.TableNextColumn();
+                if (ElezenImgui.IconButton(FontAwesomeIcon.Stop))
+                    _availabilityDispatcher.Dispatch(new StopTemporaryPairIntent(pair.Id));
+                ElezenImgui.AttachTooltip("Stop temporary pairing");
+            }
+        }
+    }
+
+    private void DrawPairMenu(IReadOnlyList<TemporaryPairDto> pairs)
+    {
+        if (_temporaryMenu.Target is { } target)
+        {
+            var selected = pairs.FirstOrDefault(p => string.Equals(p.Ident, target, StringComparison.Ordinal));
+            var store = _pairRequestService.AvailabilityStore;
+            var offer = store.State.PairingEnabled && _pairRequestService.SnoozedUntil == null ? store.RequestOffer(target) : null;
+            _temporaryMenu.Draw(_availabilityDispatcher, selected == null ? null : PlayerName(selected), offer != null, offer?.AllowIntroductions == true);
+        }
+    }
+
+    private string PlayerName(TemporaryPairDto pair)
+    {
+        var player = _dalamudUtilService.FindPlayerByNameHash(pair.Ident);
+        return string.IsNullOrWhiteSpace(player.Name) ? pair.PeerUid : player.Name;
     }
 
     private void DrawAddPair()
@@ -230,10 +339,12 @@ public partial class CompactUi
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, 7f * ImGuiHelpers.GlobalScale)))
         using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 2f * ImGuiHelpers.GlobalScale)))
         {
-            _pairGroupsUi.Draw(visibleUsers, onlineUsers, pausedUsers, offlineUsers);
+            var grants = _pairRequestService.Temporary.TemporaryPairs;
+            _pairGroupsUi.Draw(visibleUsers, onlineUsers, pausedUsers, offlineUsers, RequesterRows(grants));
+            DrawPendingPairRequestsSection();
+            DrawTemporaryPairsSection(grants.Where(g => g.Duration != TemporaryPairDuration.Hidden).ToList());
+            DrawPairMenu(grants);
         }
-
-        DrawPendingPairRequestsSection();
         
         ImGui.EndChild();
     }
@@ -263,15 +374,15 @@ public partial class CompactUi
     {
         return _pairManager.DirectPairs
             .Where(p => p.UserPair != null)
-            .Where(p =>
-            {
-                if (_characterOrCommentFilter.IsNullOrEmpty()) return true;
-                return p.UserData.AliasOrUID.Contains(_characterOrCommentFilter, StringComparison.OrdinalIgnoreCase) ||
-                       (p.GetNote()?.Contains(_characterOrCommentFilter, StringComparison.OrdinalIgnoreCase) ?? false) ||
-                       (p.PlayerName?.Contains(_characterOrCommentFilter, StringComparison.OrdinalIgnoreCase) ?? false);
-            })
+            .Where(MatchesFilter)
             .ToList();
     }
+
+    private bool MatchesFilter(Pair pair)
+        => _characterOrCommentFilter.IsNullOrEmpty()
+            || pair.UserData.AliasOrUID.Contains(_characterOrCommentFilter, StringComparison.OrdinalIgnoreCase)
+            || pair.GetNote()?.Contains(_characterOrCommentFilter, StringComparison.OrdinalIgnoreCase) == true
+            || pair.PlayerName?.Contains(_characterOrCommentFilter, StringComparison.OrdinalIgnoreCase) == true;
 
     private static bool DrawCompactIconButton(FontAwesomeIcon icon, Vector2 size, string id)
     {

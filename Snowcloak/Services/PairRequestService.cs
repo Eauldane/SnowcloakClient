@@ -11,7 +11,7 @@ using Snowcloak.Configuration;
 using Snowcloak.API.Dto.CharaData;
 using Snowcloak.API.Dto.Roleplay;
 using Snowcloak.Configuration.Models;
-using Snowcloak.Interop.Ipc;
+using ElezenTools.Services;
 using Snowcloak.Services.Mediator;
 using Snowcloak.WebAPI;
 using System.Collections.Concurrent;
@@ -19,15 +19,11 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Linq;
 using System.IO;
-using System.Text.Json;
 using Snowcloak.Services.ServerConfiguration;
 using System.Threading;
 using Snowcloak.PlayerData.Pairs;
-using FFXIVClientStructs.FFXIV.Client.Game.Character;
-using System.Runtime.InteropServices;
 using Snowcloak.API.Data;
 using Snowcloak.API.Data.Enum;
-using Snowcloak.Core.Pairing;
 using Snowcloak.Services.Pairing;
 using Snowcloak.Utils;
 using System.Globalization;
@@ -42,7 +38,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
     private readonly PairingFilterConfigService _filterConfigService;
     private readonly Lazy<ApiController> _apiController;
     private readonly DalamudUtilService _dalamudUtilService;
-    private readonly IpcManager _ipcManager;
     private readonly PairManager _pairManager;
     private readonly SnowProfileManager _snowProfileManager;
     private readonly ConcurrentDictionary<string, PairRequesterCharacterSnapshot> _requesterCharacterSnapshots = new(StringComparer.Ordinal);
@@ -54,14 +49,35 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
     private readonly NearbyPresenceScanner _nearbyPresenceScanner;
     private readonly PairRequestInbox _requestInbox;
     private readonly Lazy<UserSafetyStore> _safetyStore;
-    private bool _advertisingPairing;
+    private readonly Lazy<TemporaryPartyAppearanceService> _temporary;
+    internal TemporaryPartyAppearanceService Temporary => _temporary.Value;
+    private FrostbrandProfile? _advertisedProfile;
+    private bool _advertised;
+    private long _renewAt;
+    private long _refreshInboxAt;
+    private readonly SemaphoreSlim _inboxGate = new(1, 1);
+    private volatile FrostbrandInboxDto _inbox = new([], []);
+    private string? _snoozeUntilLogout;
+    internal FrostbrandInboxDto Inbox => _inbox;
+    internal DateTimeOffset? SnoozedUntil
+    {
+        get
+        {
+            if (_connectedUid is not { } uid) return null;
+            if (_snoozeUntilLogout == uid) return DateTimeOffset.MaxValue;
+            var until = _configService.Current.FrostbrandSnoozes.GetValueOrDefault(uid);
+            return until > DateTimeOffset.UtcNow ? until : null;
+        }
+    }
+    private volatile string? _connectedUid;
+    private bool _allowAdult;
+    public bool VisibilityPending { get; private set; }
     private int _disposed;
-    private bool _lastPairingEnabled;
 
     public PairRequestService(ILogger<PairRequestService> logger, SnowcloakConfigService configService,
         PairingFilterConfigService filterConfigService,
         SnowMediator mediator, DalamudUtilService dalamudUtilService,
-        IpcManager ipcManager, IToastGui toastGui, IChatGui chatGui, IContextMenu contextMenu, IServiceProvider serviceProvider,
+        IToastGui toastGui, IChatGui chatGui, IContextMenu contextMenu, IServiceProvider serviceProvider,
         NotesStore notesStore, PairManager pairManager, SnowProfileManager snowProfileManager)
         : base(logger, mediator)
     {
@@ -71,20 +87,20 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         _filterConfigService = filterConfigService;
         _apiController = new Lazy<ApiController>(() => serviceProvider.GetRequiredService<ApiController>());
         _dalamudUtilService = dalamudUtilService;
-        _ipcManager = ipcManager;
         _contextMenu = contextMenu;
         _pairManager = pairManager;
         _snowProfileManager = snowProfileManager;
         _safetyStore = new Lazy<UserSafetyStore>(() => serviceProvider.GetRequiredService<UserSafetyStore>());
+        _temporary = new Lazy<TemporaryPartyAppearanceService>(() => serviceProvider.GetRequiredService<TemporaryPartyAppearanceService>());
         _notesStore = notesStore;
         _availabilityStore = new PairingAvailabilityStore(logger, configService, snowProfileManager, mediator,
-            _backgroundTasks, dalamudUtilService, CacheRequesterCharacterSnapshot, ShouldAutoRejectAsync);
+            _backgroundTasks, dalamudUtilService, CacheRequesterCharacterSnapshot);
         _availabilitySubscription = new AvailabilitySubscriptionClient(logger, _apiController);
         _requestInbox = new PairRequestInbox(logger, _backgroundTasks, _apiController, mediator, toastGui, chatGui,
-            ShouldAutoRejectAsync, GetRequesterDisplay, CacheRequesterSnapshotForInbox, ApplyAutoNote);
+            GetRequesterDisplay, CacheRequesterSnapshotForInbox, ApplyAutoNote);
         _nearbyPresenceScanner = new NearbyPresenceScanner(logger, configService, _apiController, dalamudUtilService,
-            pairManager, _availabilityStore, _availabilitySubscription, _requestInbox.EvaluateAsync);
-        _lastPairingEnabled = _configService.Current.PairingSystemEnabled;
+            pairManager, _availabilityStore, _availabilitySubscription, SyncAdvertisingAsync);
+        _allowAdult = _configService.Current.ProfilesAllowNsfw;
         _contextMenu.OnMenuOpened += ContextMenuOnMenuOpened;
         _configService.ConfigChanged += OnConfigSave;
         
@@ -93,7 +109,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         Mediator.Subscribe<DalamudLogoutMessage>(this, OnPlayerLoggedOut);
         Mediator.Subscribe<ZoneSwitchEndMessage>(this, OnZoneChanged);
         Mediator.Subscribe<ConnectedMessage>(this, OnConnected);
-        Mediator.Subscribe<HubReconnectedMessage>(this, OnHubReconnected);
         Mediator.Subscribe<DisconnectedMessage>(this, _ => HandleDisconnect());
         Mediator.Subscribe<OpenRpSafetyChangedMessage>(this, message => _ = _backgroundTasks.Run(
             () => RefreshNearbyAvailabilityAsync(force: true), nameof(RefreshNearbyAvailabilityAsync)));
@@ -107,7 +122,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         _ = _backgroundTasks.Run(OnConnectedAsync, nameof(OnConnectedAsync));
     }
     
-    private void OnHubReconnected(HubReconnectedMessage message) => _ = _backgroundTasks.Run(OnConnectedAsync, nameof(OnConnectedAsync));
     
     public Task ResumePairingAvailabilitySubscriptionAsync(PairingAvailabilityResumeRequestDto resumeRequest)
     {
@@ -126,6 +140,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
     private void OnPlayerLoggedOut(DalamudLogoutMessage message) => _ = _backgroundTasks.Run(OnPlayerLoggedOutAsync, nameof(OnPlayerLoggedOutAsync));
     private async Task OnPlayerLoggedOutAsync()
     {
+        _snoozeUntilLogout = null;
         await _availabilitySubscription.StopAsync().ConfigureAwait(false);
         _availabilityStore.SetAvailabilityChannelActive(false);
         _nearbyPresenceScanner.ClearNearbySnapshot();
@@ -135,6 +150,9 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
     
     private void HandleDisconnect()
     {
+        _connectedUid = null;
+        _inbox = new([], []);
+        _requestInbox.Clear();
         _nearbyPresenceScanner.ResetConnection();
         var unavailable = _availabilityStore.AvailableIdents.ToHashSet(StringComparer.Ordinal);
 
@@ -154,8 +172,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
     {
         _nearbyPresenceScanner.ResetConnection();
 
-        await RefreshPairingOptInFromServerAsync().ConfigureAwait(false);
-        await SyncAdvertisingAsync(force: true).ConfigureAwait(false);
+        _connectedUid = null;
         await _nearbyPresenceScanner.RefreshWithRetriesAsync().ConfigureAwait(false);
     }
     
@@ -204,9 +221,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
     public IReadOnlyCollection<string> AvailableIdents
         => _availabilityStore.AvailableIdents;
     
-    public AvailabilityFilterSnapshot GetAvailabilityFilterSnapshot()
-        => _availabilityStore.GetFilterSnapshot();
-
     internal PairingAvailabilityStore AvailabilityStore => _availabilityStore;
     public bool TryGetRpAvailability(string ident, out RpAvailabilityCardDto? card) => _availabilityStore.TryGetRpCard(ident, out card);
 
@@ -270,9 +284,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         if (!_configService.Current.PairingSystemEnabled) return;
         if (args.MenuType == ContextMenuType.Inventory) return;
         if (!PlayerInteractionService.TryGetIdentFromMenuTarget(args, _dalamudUtilService, out var ident)) return;
-        if (!_availabilityStore.Contains(ident)) return;
-        if (_configService.Current.PairRequestFriendsOnly && !_dalamudUtilService.IsFriendByIdent(ident))
-            return;
+        if (!_availabilityStore.CanRequest(ident)) return;
 
         var connectedPair = GetConnectedPairForIdent(ident);
         
@@ -339,61 +351,161 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         }
     }
 
-    public async Task SyncAdvertisingAsync(bool force = false)
+    private async Task<bool> SyncAdvertisingAsync()
     {
-        var advertise = _configService.Current.PairingSystemEnabled;
+        var api = _apiController.Value;
+        var uid = api.UID;
+        if (!api.IsConnected || string.IsNullOrEmpty(uid)) return false;
 
-        if (!force && _advertisingPairing == advertise) return;
-        
-        _advertisingPairing = advertise;
+        var config = _configService.Current;
+        if (!string.Equals(_connectedUid, uid, StringComparison.Ordinal))
+        {
+            var optedIn = await api.UserGetPairingOptIn().ConfigureAwait(false);
+            if (!api.IsConnected || !string.Equals(api.UID, uid, StringComparison.Ordinal)) return false;
+            _connectedUid = uid;
+            _refreshInboxAt = 0;
+            VisibilityPending = false;
+            var requested = config.FrostbrandPendingChanges.GetValueOrDefault(uid, optedIn);
+            var enabled = requested && config.FrostbrandConsent.Contains(uid) && !config.PairRequestFriendsOnly;
+            if (config.PairingSystemEnabled != enabled)
+                _configService.Update(c => c.PairingSystemEnabled = enabled);
+            _advertised = optedIn;
+            _advertisedProfile = null;
+            _availabilityStore.RefreshState();
+        }
 
-        try
+        if (Environment.TickCount64 >= _refreshInboxAt)
         {
-            await _apiController.Value.UserSetPairingOptIn(new PairingOptInDto(advertise)).ConfigureAwait(false);
+            if (_refreshInboxAt == 0 || _inbox.Sent.Length != 0 || _availabilityStore.State.PendingRequestCount != 0)
+                RefreshInbox();
+            _refreshInboxAt = Environment.TickCount64 + 30_000;
         }
-        catch (Exception ex)
+        if (config.FrostbrandIntentUntil <= DateTimeOffset.UtcNow)
+            _configService.Update(c => { c.FrostbrandIntent = FrostbrandIntent.None; c.FrostbrandIntentUntil = null; });
+        var advertise = config.PairingSystemEnabled;
+        FrostbrandProfile? profile = null;
+        if (advertise)
         {
-            _logger.LogWarning(ex, "Failed to send pairing availability update");
+            profile = await Service.RunOnFrameworkAsync(CaptureProfile).ConfigureAwait(false);
+            if (profile == null || !api.IsConnected || !string.Equals(api.UID, uid, StringComparison.Ordinal) || !config.PairingSystemEnabled)
+                return false;
         }
+        if (!VisibilityPending && _advertised == advertise && (!advertise || (Environment.TickCount64 < _renewAt && SameProfile(profile!, _advertisedProfile)))
+            && !config.FrostbrandPendingChanges.ContainsKey(uid))
+            return false;
+
+        VisibilityPending = true;
+        await api.UserSetPairingOptIn(new PairingOptInDto(advertise) { Profile = profile }).ConfigureAwait(false);
+        if (!api.IsConnected || !string.Equals(api.UID, uid, StringComparison.Ordinal) || !string.Equals(_connectedUid, uid, StringComparison.Ordinal)) return false;
+        _advertised = advertise;
+        _advertisedProfile = profile;
+        _renewAt = Environment.TickCount64 + 600_000;
+        if (config.PairingSystemEnabled != advertise) return true;
+        if (config.FrostbrandPendingChanges.ContainsKey(uid))
+            _configService.Update(c => c.FrostbrandPendingChanges.Remove(uid));
+        VisibilityPending = false;
+        if (!advertise || profile?.SnoozedUntil != null) ClearAvailability();
+        _availabilityStore.RefreshState();
+        return true;
     }
 
-    private async Task RefreshPairingOptInFromServerAsync()
-    {
-        if (!_apiController.Value.IsConnected)
-            return;
+    private static bool SameProfile(FrostbrandProfile profile, FrostbrandProfile? previous)
+        => previous != null && profile.Appearance == previous.Appearance && profile.HomeWorld == previous.HomeWorld
+            && profile.Level == previous.Level && profile.MinimumLevel == previous.MinimumLevel && profile.Intent == previous.Intent
+            && profile.Visibility == previous.Visibility && profile.Requests == previous.Requests
+            && profile.IntentUntil == previous.IntentUntil && profile.SnoozedUntil == previous.SnoozedUntil
+            && profile.RosterDigest == previous.RosterDigest && profile.AllowIntroductions == previous.AllowIntroductions
+            && profile.AllowAdultProfiles == previous.AllowAdultProfiles
+            && profile.ExcludedWorlds.SequenceEqual(previous.ExcludedWorlds)
+            && profile.ExcludedAppearances.SequenceEqual(previous.ExcludedAppearances);
 
+    private FrostbrandProfile? CaptureProfile()
+    {
+        var player = Service.PlayerState;
+        if (!player.IsLoaded || player.HomeWorld.RowId == 0 || player.Level <= 0
+            || player.Race.RowId == 0 || player.Tribe.RowId == 0 || player.Sex is not (Sex.Male or Sex.Female))
+            return null;
+        var filters = _filterConfigService.Current;
+        var config = _configService.Current;
+        var snoozed = SnoozedUntil;
+        return new FrostbrandProfile
+        {
+            HomeWorld = checked((ushort)player.HomeWorld.RowId),
+            Level = player.Level,
+            Appearance = new((byte)player.Race.RowId, (byte)player.Tribe.RowId, player.Sex == Sex.Female ? (byte)1 : (byte)0),
+            MinimumLevel = _configService.Current.PairRequestMinimumLevel,
+            ExcludedWorlds = [.. filters.PairRequestRejectedHomeworlds],
+            ExcludedAppearances = filters.AutoRejectCombos.Select(combo => new FrostbrandAppearance(combo.Race, combo.Clan, combo.Gender)).ToArray(),
+            Intent = config.FrostbrandIntent,
+            Visibility = config.FrostbrandVisibility,
+            Requests = config.FrostbrandRequests,
+            AllowIntroductions = config.FrostbrandAllowIntroductions,
+            AllowAdultProfiles = config.ProfilesAllowNsfw,
+            IntentUntil = config.FrostbrandIntentUntil,
+            SnoozedUntil = snoozed,
+            RosterDigest = snoozed == null ? Temporary.CaptureFrostbrandRosterDigest() : null,
+        };
+    }
+
+    internal void Snooze(DateTimeOffset? until)
+    {
+        if (_connectedUid is not { } uid) return;
+        _snoozeUntilLogout = until == DateTimeOffset.MaxValue ? uid : null;
+        _configService.Update(c =>
+        {
+            if (until.HasValue && until != DateTimeOffset.MaxValue) c.FrostbrandSnoozes[uid] = until.Value;
+            else c.FrostbrandSnoozes.Remove(uid);
+        });
+        if (until.HasValue) ClearAvailability();
+        VisibilityPending = true;
+        _ = _backgroundTasks.Run(() => RefreshNearbyAvailabilityAsync(true), nameof(Snooze));
+    }
+
+    internal void RefreshInbox() => _ = _backgroundTasks.Run(RefreshInboxAsync, nameof(RefreshInboxAsync));
+
+    private async Task RefreshInboxAsync()
+    {
+        var uid = _connectedUid;
+        if (uid == null) return;
+        await _inboxGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var optIn = await _apiController.Value.UserGetPairingOptIn().ConfigureAwait(false);
-            if (_configService.Current.PairingSystemEnabled == optIn)
-                return;
-
-            _configService.Update(c => c.PairingSystemEnabled = optIn);
-
-            if (!optIn)
-                ClearAvailability();
-            else
-                _availabilityStore.RefreshState();
+            if (uid != _connectedUid) return;
+            var prior = _requestInbox.GetPendingRequests();
+            var snapshot = await _apiController.Value.UserGetFrostbrandInbox().ConfigureAwait(false);
+            if (uid != _connectedUid) return;
+            foreach (var request in prior)
+                if (!snapshot.Incoming.Contains(request.RequestId)) _requestInbox.Remove(request.RequestId);
+            _inbox = snapshot;
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to query pairing opt-in status");
-        }
+        finally { _inboxGate.Release(); }
+    }
+
+    internal async Task WithdrawAsync(Guid requestId)
+    {
+        await _apiController.Value.UserWithdrawPairRequest(requestId).ConfigureAwait(false);
+        await RefreshInboxAsync().ConfigureAwait(false);
     }
 
     public void SetPairingSystemEnabled(bool enabled)
     {
-        if (_configService.Current.PairingSystemEnabled == enabled)
-            return;
-
-        _configService.Update(c => c.PairingSystemEnabled = enabled);
-        if (!enabled)
-            ClearAvailability();
-        else
-            _availabilityStore.RefreshState();
-
+        var uid = _apiController.Value.UID;
+        if (!_apiController.Value.IsConnected || string.IsNullOrEmpty(uid)) return;
+        VisibilityPending = true;
+        _configService.Update(c =>
+        {
+            if (enabled)
+            {
+                c.FrostbrandConsent.Add(uid);
+                c.PairRequestFriendsOnly = false;
+            }
+            c.PairingSystemEnabled = enabled;
+            c.FrostbrandPendingChanges[uid] = enabled;
+        });
+        if (!enabled) ClearAvailability();
+        _availabilityStore.RefreshState();
         Mediator.Publish(new PairingAvailabilityChangedMessage());
-        _ = _backgroundTasks.Run(() => SyncAdvertisingAsync(), nameof(SyncAdvertisingAsync));
+        _ = _backgroundTasks.Run(() => RefreshNearbyAvailabilityAsync(force: true), nameof(SetPairingSystemEnabled));
     }
 
     public void UpdateAvailability(IEnumerable<PairingAvailabilityDto> available,
@@ -434,6 +546,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
                 Intro = intro,
                 Source = source,
             }).ConfigureAwait(false);
+            RefreshInbox();
         }
         catch (Exception ex)
         {
@@ -448,8 +561,9 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         return _requestInbox.RespondAsync(request, accepted, reason);
     }
 
-    public Task RespondAsync(Guid requestId, bool accepted, string? reason = null)
-        => _requestInbox.RespondAsync(requestId, accepted, reason);
+    public Task RespondAsync(Guid requestId, bool accepted, string? reason = null,
+        Snowcloak.API.Dto.TemporaryAppearance.TemporaryPairDuration? duration = null)
+        => _requestInbox.RespondAsync(requestId, accepted, reason, duration);
 
     public async Task BlockRequesterAsync(Guid requestId, string uid)
     {
@@ -474,17 +588,13 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         await _safetyStore.Value.BlockAsync(uid, ident).ConfigureAwait(false);
     }
 
-    public Task DeclineAllPendingRequestsAsync(string? reason = null)
-        => _requestInbox.DeclineAllPendingRequestsAsync(reason);
-
     public void ReceiveRequest(PairingRequestDto dto)
         => _requestInbox.Receive(dto);
 
     public RequesterDisplay GetRequesterDisplay(PairingRequestDto dto, bool setNoteFromNearby = false)
     {
         ArgumentNullException.ThrowIfNull(dto);
-        var resolved = TryResolveRequester(dto, setNoteFromNearby);
-        return new RequesterDisplay(resolved.Name ?? "Unknown character", resolved.WorldId);
+        return TryResolveRequester(dto, setNoteFromNearby);
     }
 
     private PendingPairRequestRow BuildPendingRequestRow(PairingRequestDto dto)
@@ -528,10 +638,10 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         var characterSnapshot = GetRequesterCharacterSnapshot(dto);
         var metadata = BuildMetadataText(characterSnapshot);
         if (dto.Source == PairingRequestSource.RoleplayDirectory)
-            metadata = string.Join(Environment.NewLine, new[] { "Interest sent from the RP directory", metadata }.Where(value => !string.IsNullOrWhiteSpace(value)));
-        if (dto.Intro != null)
+            metadata = string.Join(Environment.NewLine, new[] { "RP directory", metadata }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        if (_configService.Current.FrostbrandAllowIntroductions && dto.Intro != null && (_allowAdult || dto.Intro.ContentRating is { } rating && rating != ProfileContentRating.Adult))
             metadata = string.Join(Environment.NewLine, new[] { metadata, dto.Intro.Title, dto.Intro.Description }.Where(value => !string.IsNullOrWhiteSpace(value)));
-        return new PendingPairRequestRow(dto.RequestId, dto.RequestedAt, displayName, requesterUid, aliasOrUid, showAlias,
+        return new PendingPairRequestRow(dto.RequestId, dto.RequesterIdent, dto.RequestedAt, displayName, requesterUid, aliasOrUid, showAlias,
             characterSnapshot, metadata);
     }
 
@@ -648,14 +758,12 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
 
     private void OnConfigSave()
     {
-        var enabled = _configService.Current.PairingSystemEnabled;
-        if (_lastPairingEnabled && !enabled)
-            _ = _backgroundTasks.Run(() => DeclineAllPendingRequestsAsync(), nameof(DeclineAllPendingRequestsAsync));
-
-        _lastPairingEnabled = enabled;
-        _ = _availabilityStore.RebuildFiltersAsync();
+        if (_allowAdult == _configService.Current.ProfilesAllowNsfw
+            && _advertisedProfile?.AllowIntroductions == _configService.Current.FrostbrandAllowIntroductions) return;
+        _allowAdult = _configService.Current.ProfilesAllowNsfw;
+        RefreshPendingRequestRows();
     }
-    
+
     private void ApplyAutoNote(PairingRequestDto request, string note)
     {
         if (string.IsNullOrWhiteSpace(note)) return;
@@ -666,181 +774,6 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
         _notesStore.SetNoteForUid(request.Requester.UID, note);
     }
 
-    private async Task<PairRequestFilterResult> ShouldAutoRejectAsync(string ident, bool deferIfUnavailable = true)
-    {
-        var settings = GetPairRequestFilterSettings();
-        if (!settings.PairingEnabled || !settings.HasAnyFilter)
-            return PairRequestFilterResult.Accept;
-        
-        var pc = _dalamudUtilService.FindPlayerByNameHash(ident);
-        if (pc.EntityId == 0 || pc.Address == IntPtr.Zero)
-            return PairRequestAutoRejectPolicy.Evaluate(settings, PairRequestFilterCandidate.Unavailable, deferIfUnavailable);
-
-        var isFriend = !settings.FriendsOnly || await _dalamudUtilService.IsFriendByIdentAsync(ident).ConfigureAwait(false);
-        var homeWorldId = pc.HomeWorldId is > 0 and <= ushort.MaxValue
-            ? (ushort)pc.HomeWorldId
-            : (ushort?)null;
-        var homeWorldName = homeWorldId.HasValue
-            ? _dalamudUtilService.WorldData.GetValueOrDefault(homeWorldId.Value, homeWorldId.Value.ToString(CultureInfo.InvariantCulture))
-            : null;
-        var appearance = await GetPairRequestAppearanceAsync(settings, pc.Address).ConfigureAwait(false);
-        var candidate = new PairRequestFilterCandidate(
-            true,
-            isFriend,
-            pc.Level > 0 ? pc.Level : null,
-            homeWorldId,
-            homeWorldName,
-            appearance);
-
-        return PairRequestAutoRejectPolicy.Evaluate(settings, candidate, deferIfUnavailable);
-    }
-
-    private PairRequestFilterSettings GetPairRequestFilterSettings()
-    {
-        var config = _configService.Current;
-        var filterConfig = _filterConfigService.Current;
-        return new PairRequestFilterSettings(
-            config.PairingSystemEnabled,
-            config.PairRequestFriendsOnly,
-            config.PairRequestMinimumLevel,
-            filterConfig.PairRequestRejectedHomeworlds.ToHashSet(),
-            filterConfig.AutoRejectCombos
-                .Select(combo => new PairRequestAppearanceFilter(combo.Race, combo.Clan, combo.Gender))
-                .ToHashSet());
-    }
-
-    private async Task<PairRequestAppearance?> GetPairRequestAppearanceAsync(PairRequestFilterSettings settings, IntPtr characterAddress)
-    {
-        if (!settings.HasAppearanceFilters)
-            return null;
-
-        return await ExtractAppearanceAsync(characterAddress).ConfigureAwait(false);
-    }
-
-    private const int CustomizeDataLength = 0x1A;
-    private enum CustomizeIndex : byte
-    {
-        Race = 0,
-        Gender = 1,
-        Tribe = 4,
-    }
-    
-    private async Task<PairRequestAppearance?> ExtractAppearanceAsync(IntPtr characterAddress)
-    {
-        if (TryExtractAppearanceFromGameData(characterAddress, out var appearance))
-        {
-            return appearance;
-
-        }
-        try
-        {
-            var glamourerState = await _ipcManager.Glamourer.GetCharacterCustomizationAsync(characterAddress).ConfigureAwait(false);
-            if (string.IsNullOrEmpty(glamourerState))
-                return null;
-
-            return TryDecodeGlamourerState(glamourerState);
-            
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to extract appearance data");
-            return null;
-        }
-    }
-    
-    private unsafe bool TryExtractAppearanceFromGameData(IntPtr characterAddress, out PairRequestAppearance? appearance)
-    {
-        appearance = null;
-
-        try
-        {
-            if (characterAddress == IntPtr.Zero)
-                return false;
-
-            var chara = (BattleChara*)characterAddress;
-            if (chara == null)
-                return false;
-
-            var customizeData = MemoryMarshal.CreateReadOnlySpan(ref chara->DrawData.CustomizeData.Data[0], CustomizeDataLength);
-
-            byte? gender = GetCustomizeValue(customizeData, CustomizeIndex.Gender);
-            byte? race = GetCustomizeValue(customizeData, CustomizeIndex.Race);
-            byte? tribe = GetCustomizeValue(customizeData, CustomizeIndex.Tribe);
-
-            if (gender == null || race == null || tribe == null)
-                return false;
-
-            appearance = new PairRequestAppearance(race, tribe, gender);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to read appearance from game data");
-            return false;
-        }
-    }
-
-    private static byte? GetCustomizeValue(ReadOnlySpan<byte> customizeData, CustomizeIndex index)
-    {
-        var idx = (int)index;
-        return idx < customizeData.Length ? customizeData[idx] : null;
-    }
-
-    private PairRequestAppearance? TryDecodeGlamourerState(string glamourerStateBase64)
-    {
-        try
-        {
-            var rawBytes = Convert.FromBase64String(glamourerStateBase64);
-            var gzipStart = Array.IndexOf(rawBytes, (byte)0x1F);
-            if (gzipStart < 0 || gzipStart + 1 >= rawBytes.Length || rawBytes[gzipStart + 1] != 0x8B)
-                return null;
-
-            using var memory = new MemoryStream(rawBytes, gzipStart, rawBytes.Length - gzipStart);
-            using var gzip = new System.IO.Compression.GZipStream(memory, System.IO.Compression.CompressionMode.Decompress);
-            using var reader = new StreamReader(gzip, Encoding.UTF8);
-            using var document = JsonDocument.Parse(reader.ReadToEnd());
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || !document.RootElement.TryGetProperty("Customize", out var customize)
-                || customize.ValueKind != JsonValueKind.Object)
-                return null;
-
-            var gender = ExtractByteFrom(customize, "Gender");
-            var race = ExtractByteFrom(customize, "Race");
-            var clan = ExtractByteFrom(customize, "Clan");
-            return gender.HasValue && race.HasValue && clan.HasValue
-                ? new PairRequestAppearance(race, clan, gender)
-                : null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to parse Glamourer state for appearance");
-            return null;
-        }
-    }
-
-    private static byte? ExtractByteFrom(JsonElement parent, string propertyName)
-    {
-        if (!parent.TryGetProperty(propertyName, out var element)) return null;
-        return ExtractByteValue(element);
-    }
-
-    private static byte? ExtractByteValue(JsonElement element)
-    {
-        if (element.ValueKind == JsonValueKind.Object && element.TryGetProperty("Value", out var valueElement))
-            return ExtractByteValue(valueElement);
-
-        if (element.ValueKind == JsonValueKind.Number && element.TryGetByte(out var numberValue))
-            return numberValue;
-
-        if (element.ValueKind == JsonValueKind.String
-            && byte.TryParse(element.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedValue))
-            return parsedValue;
-
-        return null;
-    }
-
-    
-    
     private void CancelBackgroundWork()
     {
         _backgroundTasks.StopAccepting();
@@ -850,6 +783,7 @@ public class PairRequestService : DisposableMediatorSubscriberBase, IAsyncDispos
 
     private void DisposeOwnedResources()
     {
+        _inboxGate.Dispose();
         _nearbyPresenceScanner.Dispose();
         _availabilitySubscription.Dispose();
         _availabilityStore.Dispose();
@@ -871,8 +805,3 @@ public readonly record struct PairRequesterCharacterSnapshot(
     uint RaceId,
     uint TribeId,
     DateTimeOffset CapturedAt);
-
-public readonly record struct AvailabilityFilterSnapshot(IReadOnlyCollection<string> Accepted, int FilteredCount)
-{
-    public int AcceptedCount => Accepted.Count;
-}

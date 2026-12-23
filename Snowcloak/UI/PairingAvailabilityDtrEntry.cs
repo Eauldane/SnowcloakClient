@@ -70,7 +70,7 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
         }
 
         var availabilityActive = availability.AvailabilityChannelActive;
-        if (!availabilityActive && !hasPending && availability.TotalCount == 0 && availability.AutoRejectedCount == 0)
+        if (!availabilityActive && !hasPending && availability.TotalCount == 0)
         {
             ShowUnavailable();
             return;
@@ -80,7 +80,6 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
 
         var hoverPlayers = ResolveHoverPlayers(availability);
         var availableCount = hoverPlayers.Total;
-        var filteredCount = hoverPlayers.FilteredCount;
 
         var iconText = "\uE044";
         var valueText = availableCount.ToString(CultureInfo.InvariantCulture);
@@ -92,9 +91,9 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
         
         var tooltipLines = new List<string>();
         if (hasPending)
-            tooltipLines.Add(string.Format(CultureInfo.InvariantCulture, "{0} pending pair requests", pendingCount));
+            tooltipLines.Add(pendingCount == 1 ? "1 pending pair request" : $"{pendingCount} pending pair requests");
 
-        if (availabilityActive || availability.TotalCount > 0 || filteredCount > 0)
+        if (availabilityActive || availability.TotalCount > 0)
         {
             var hoverText = hoverPlayers.Count > 0
                 ? string.Join(Environment.NewLine, hoverPlayers.Names)
@@ -105,9 +104,6 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
 
             if (remaining > 0)
                 hoverText += $"{Environment.NewLine}" + string.Format(CultureInfo.InvariantCulture, "... and {0} more", remaining);
-            if (filteredCount > 0)
-                hoverText += $"{Environment.NewLine}" + string.Format(CultureInfo.InvariantCulture, "({0} auto-rejected players)", filteredCount);
-
             var nearbyTooltip = availableCount > 0
                 ? string.Format(CultureInfo.InvariantCulture,
                     availabilityActive ? "Users nearby open to pairing:{0}{1}" : "Last known users nearby open to pairing:{0}{1}",
@@ -183,10 +179,10 @@ public sealed class PairingAvailabilityDtrEntry : DtrEntryBase
             .ToList();
 
         var visible = resolved.Take(20).ToList();
-        return new HoverPlayers(visible, resolved.Count, availability.AutoRejectedCount);
+        return new HoverPlayers(visible, resolved.Count);
     }
     
-    private readonly record struct HoverPlayers(IReadOnlyList<string> Names, int Total, int FilteredCount)
+    private readonly record struct HoverPlayers(IReadOnlyList<string> Names, int Total)
     {
         public int Count => Names.Count;
     }

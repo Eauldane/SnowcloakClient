@@ -2,158 +2,115 @@ using System.Numerics;
 using System.Globalization;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
-using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using ElezenTools.Data;
 using ElezenTools.UI;
 using ElezenTools.UI.Mvu;
+using Snowcloak.API.Dto.TemporaryAppearance;
 using Snowcloak.Services;
 using Snowcloak.Services.Pairing;
-using Snowcloak.UI.Handlers;
 using Snowcloak.UI.PairingAvailability;
 
 namespace Snowcloak.UI.Components;
 
 public static class PendingPairRequestSection
 {
-    public static void Draw(IReadOnlyList<PendingPairRequestRow> pendingRequests, IDispatcher dispatch,
-        TagHandler? tagHandler, string localisationPrefix, bool indent = false, bool collapsibleWhenNoTag = true)
+    public static void Draw(IReadOnlyList<PendingPairRequestRow> pendingRequests, IDispatcher dispatch)
     {
-        ArgumentNullException.ThrowIfNull(pendingRequests);
-        ArgumentNullException.ThrowIfNull(dispatch);
-
-        var pending = pendingRequests
-            .OrderBy(request => request.RequestedAt)
-            .ToList();
-
-        if (pending.Count == 0)
-            return;
-
-        var title = $"Pair Requests ({pending.Count})";
-        var isOpen = tagHandler?.IsTagOpen(TagHandler.CustomPairRequestsTag) ?? true;
-        var usedCollapsingHeader = false;
-
-        if (tagHandler == null && collapsibleWhenNoTag)
-        {
-            usedCollapsingHeader = true;
-            isOpen = ImGui.CollapsingHeader(title, ImGuiTreeNodeFlags.DefaultOpen);
-        }
-        else if (tagHandler != null)
-        {
-            var icon = isOpen ? FontAwesomeIcon.CaretSquareDown : FontAwesomeIcon.CaretSquareRight;
-            ElezenImgui.ShowIcon(icon);
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
-            {
-                isOpen = !isOpen;
-                tagHandler.SetTagOpen(TagHandler.CustomPairRequestsTag, isOpen);
-            }
-
-            ImGui.SameLine();
-            ImGui.TextUnformatted(title);
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
-            {
-                isOpen = !isOpen;
-                tagHandler.SetTagOpen(TagHandler.CustomPairRequestsTag, isOpen);
-            }
-        }
-
-        if (!isOpen)
-        {
-            ImGui.Separator();
-            return;
-        }
-
-        if (indent)
-            ImGui.Indent(20 * ImGuiHelpers.GlobalScale);
-
-        using (ImRaii.PushColor(ImGuiCol.Text, SnowcloakColours.CompactTextMuted))
-        {
-            ImGui.TextWrapped("Notes will be auto-filled with the sender's name when you accept.");
-        }
-
-        using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(ImGui.GetStyle().FramePadding.X, 7f * ImGuiHelpers.GlobalScale)))
-        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(ImGui.GetStyle().ItemSpacing.X, 2f * ImGuiHelpers.GlobalScale)))
-        {
-            foreach (var request in pending)
-                DrawRequestRow(request, dispatch);
-        }
-
-        if (indent)
-            ImGui.Unindent(20 * ImGuiHelpers.GlobalScale);
-
-        DrawSoftSeparator();
-
-        if (!usedCollapsingHeader && tagHandler == null)
-            ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+        using var padding = ImRaii.PushStyle(ImGuiStyleVar.FramePadding, new Vector2(9f, 4f) * ImGuiHelpers.GlobalScale);
+        using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(7f, 5f) * ImGuiHelpers.GlobalScale);
+        foreach (var request in pendingRequests.OrderBy(request => request.RequestedAt))
+            DrawRequestRow(request, dispatch);
     }
 
     private static void DrawRequestRow(PendingPairRequestRow request, IDispatcher dispatch)
     {
-        var scale = ImGuiHelpers.GlobalScale;
-        var metadataText = request.MetadataText;
-        var hasMetadata = !string.IsNullOrWhiteSpace(metadataText);
-        var nameSize = ImGui.CalcTextSize(request.DisplayName);
-        var metaSize = hasMetadata ? ImGui.CalcTextSize(metadataText) : Vector2.Zero;
-        var buttonSize = DrawPairBase.RowActionButtonSize;
-        var height = MathF.Max(buttonSize.Y + 8f * scale, nameSize.Y + (hasMetadata ? metaSize.Y + 4f * scale : 0f) + 14f * scale);
-        var min = ImGui.GetCursorScreenPos();
-        var max = min + new Vector2(ImGui.GetContentRegionAvail().X, height);
-        var drawList = ImGui.GetWindowDrawList();
-        var hovered = ImGui.IsMouseHoveringRect(min, max);
-        var fill = hovered
-            ? new Vector4(0.075f, 0.130f, 0.185f, 0.42f)
-            : new Vector4(0.030f, 0.070f, 0.100f, 0.10f);
-
-        drawList.AddRectFilled(min, max, Colour.Vector4ToColour(fill), 0f);
-        drawList.AddLine(min with { Y = max.Y }, max, Colour.Vector4ToColour(new Vector4(SnowcloakColours.CompactBorderSubtle.X, SnowcloakColours.CompactBorderSubtle.Y, SnowcloakColours.CompactBorderSubtle.Z, 0.18f)), 1f * scale);
-
         using var id = ImRaii.PushId(request.RequestId.ToString());
-        var leftX = min.X + 4f * scale;
-        var textX = leftX;
+        var scale = ImGuiHelpers.GlobalScale;
+        var name = request.ShowAlias ? $"{request.DisplayName} ({request.AliasOrUid})" : request.DisplayName;
+        ImGui.BeginGroup();
         if (request.CharacterSnapshot is { ClassJobId: > 0 } snapshot)
         {
-            var badgeSize = DrawJobBadge(snapshot, min + new Vector2(4f * scale, (height - 24f * scale) * 0.5f));
-            textX += badgeSize.X + 9f * scale;
-        }
-
-        var buttonsWidth = buttonSize.X * 3f + ImGui.GetStyle().ItemSpacing.X * 2f;
-        var textWidth = MathF.Max(1f, max.X - textX - buttonsWidth - 12f * scale);
-        ImGui.SetCursorScreenPos(new Vector2(textX, min.Y + (height - nameSize.Y - (hasMetadata ? metaSize.Y + 4f * scale : 0f)) * 0.5f));
-        ImGui.PushTextWrapPos(ImGui.GetCursorScreenPos().X + textWidth);
-        ImGui.TextUnformatted(request.DisplayName);
-        ImGui.PopTextWrapPos();
-
-        if (request.ShowAlias)
-        {
+            ImGui.Dummy(DrawJobBadge(snapshot, ImGui.GetCursorScreenPos()));
             ImGui.SameLine();
-            using (ImRaii.PushColor(ImGuiCol.Text, SnowcloakColours.CompactTextMuted))
-                ImGui.TextUnformatted($"({request.AliasOrUid})");
         }
-
-        if (hasMetadata)
+        ImGui.AlignTextToFramePadding();
+        ImGui.PushTextWrapPos(0);
+        ImGui.TextUnformatted(name);
+        if (!string.IsNullOrWhiteSpace(request.MetadataText))
         {
-            ImGui.SetCursorScreenPos(new Vector2(textX, ImGui.GetCursorScreenPos().Y + 3f * scale));
-            using (ImRaii.PushColor(ImGuiCol.Text, SnowcloakColours.CompactTextMuted))
-                ImGui.TextUnformatted(metadataText);
+            using var muted = ImRaii.PushColor(ImGuiCol.Text, SnowcloakColours.CompactTextMuted);
+            ImGui.TextUnformatted(request.MetadataText);
+        }
+        ImGui.PopTextWrapPos();
+        ImGui.Dummy(new Vector2(ImGui.GetContentRegionAvail().X, 0));
+        ImGui.EndGroup();
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            ImGui.SetTooltip($"Requested {request.RequestedAt.LocalDateTime:g}");
+            if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) || ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                ImGui.OpenPopup("##request");
         }
 
-        if (hovered)
-            ImGui.SetTooltip($"Requested at {request.RequestedAt:HH:mm:ss}");
-
-        ImGui.SetCursorScreenPos(new Vector2(max.X - buttonsWidth, min.Y + (height - buttonSize.Y) * 0.5f));
-        if (DrawPairBase.DrawRowActionButton(FontAwesomeIcon.UserPlus, "accept", SnowcloakColours.OnlineBlue))
+        using var colors = ImRaii.PushColor(ImGuiCol.PopupBg, Colour.WithAlpha(SnowcloakColours.CompactPanel, 1f));
+        using var padding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12, 10) * scale);
+        var fullWidth = ElezenImgui.GetIconButtonTextSize(FontAwesomeIcon.UserPlus, "Pair permanently")
+            + ElezenImgui.GetIconButtonTextSize(FontAwesomeIcon.Clock, "Pair temporarily...")
+            + ElezenImgui.GetIconButtonTextSize(FontAwesomeIcon.Times, "Decline") + 2 * ImGui.GetStyle().ItemSpacing.X;
+        var compact = fullWidth > ImGui.GetContentRegionAvail().X;
+        if (ElezenImgui.ShowIconButton(FontAwesomeIcon.UserPlus, compact ? "Permanent" : "Pair permanently"))
             dispatch.Dispatch(new RespondPairRequestIntent(request.RequestId, true));
-
-        ImGui.SameLine();
-        if (DrawPairBase.DrawRowActionButton(FontAwesomeIcon.Times, "reject", SnowcloakColours.CompactTextMuted))
+        var temporary = NextButton(FontAwesomeIcon.Clock, compact ? "Temporary..." : "Pair temporarily...");
+        if (NextButton(FontAwesomeIcon.Times, "Decline"))
             dispatch.Dispatch(new RespondPairRequestIntent(request.RequestId, false));
 
-        ImGui.SameLine();
-        if (DrawPairBase.DrawRowActionButton(FontAwesomeIcon.UserSlash, "block requester", ImGuiColors.DalamudRed))
-            dispatch.Dispatch(new BlockPairRequesterIntent(request.RequestId, request.RequesterUid));
+        static bool NextButton(FontAwesomeIcon icon, string label)
+        {
+            var right = ImGui.GetWindowPos().X + ImGui.GetWindowContentRegionMax().X;
+            if (ImGui.GetItemRectMax().X + ImGui.GetStyle().ItemSpacing.X + ElezenImgui.GetIconButtonTextSize(icon, label) <= right)
+                ImGui.SameLine();
+            return ElezenImgui.ShowIconButton(icon, label);
+        }
 
-        ImGui.SetCursorScreenPos(new Vector2(min.X, max.Y + 2f * scale));
+        if (ImGui.BeginPopup("##request"))
+        {
+            var width = MathF.Max(ImGui.CalcTextSize(name).X, ImGui.CalcTextSize("View Snowcloak Profile").X + 52 * scale);
+            ImGui.TextUnformatted(name);
+            ModernSection.SoftSeparator();
+            if (FrostbrandPlayerMenu.Item(FontAwesomeIcon.User, "View Snowcloak Profile", width))
+                dispatch.Dispatch(new ViewProfileIntent(request.Ident));
+            ModernSection.SoftSeparator();
+            if (FrostbrandPlayerMenu.Item(FontAwesomeIcon.UserPlus, "Pair permanently", width))
+                dispatch.Dispatch(new RespondPairRequestIntent(request.RequestId, true));
+            temporary = FrostbrandPlayerMenu.Item(FontAwesomeIcon.Clock, "Pair temporarily...", width);
+            if (FrostbrandPlayerMenu.Item(FontAwesomeIcon.Times, "Decline", width))
+                dispatch.Dispatch(new RespondPairRequestIntent(request.RequestId, false));
+            ModernSection.SoftSeparator();
+            if (FrostbrandPlayerMenu.Item(FontAwesomeIcon.Flag, "Report", width))
+                dispatch.Dispatch(new ReportRequesterIntent(request.RequesterUid, request.Ident));
+            if (FrostbrandPlayerMenu.Item(FontAwesomeIcon.UserSlash, "Block all contact", width))
+                dispatch.Dispatch(new BlockPairRequesterIntent(request.RequestId, request.RequesterUid));
+            ImGui.EndPopup();
+        }
+        if (temporary) ImGui.OpenPopup("##duration");
+        if (ImGui.BeginPopup("##duration"))
+        {
+            ImGui.TextUnformatted(name);
+            ModernSection.SoftSeparator();
+            Duration("30 minutes", TemporaryPairDuration.HalfHour);
+            Duration("1 hour", TemporaryPairDuration.Hour);
+            Duration("3 hours", TemporaryPairDuration.ThreeHours);
+            Duration("Until logout", TemporaryPairDuration.UntilLogout);
+            ImGui.EndPopup();
+        }
+        ModernSection.SoftSeparator();
+
+        void Duration(string label, TemporaryPairDuration duration)
+        {
+            if (ImGui.MenuItem(label)) dispatch.Dispatch(new RespondPairRequestIntent(request.RequestId, true, duration));
+        }
     }
 
     private static Vector2 DrawJobBadge(PairRequesterCharacterSnapshot snapshot, Vector2 min)
@@ -171,13 +128,5 @@ public static class PendingPairRequestSection
         ImGui.GetWindowDrawList().AddRectFilled(min, min + size, Colour.Vector4ToColour(fill), 3f * scale);
         ImGui.GetWindowDrawList().AddText(min + (size - textSize) * 0.5f, Colour.Vector4ToColour(color), label);
         return size;
-    }
-
-    private static void DrawSoftSeparator()
-    {
-        var min = ImGui.GetCursorScreenPos();
-        var max = min with { X = min.X + ImGui.GetContentRegionAvail().X };
-        ImGui.GetWindowDrawList().AddLine(min, max, Colour.Vector4ToColour(new Vector4(SnowcloakColours.CompactBorderSubtle.X, SnowcloakColours.CompactBorderSubtle.Y, SnowcloakColours.CompactBorderSubtle.Z, 0.26f)), 1f * ImGuiHelpers.GlobalScale);
-        ImGuiHelpers.ScaledDummy(new Vector2(0, 3));
     }
 }

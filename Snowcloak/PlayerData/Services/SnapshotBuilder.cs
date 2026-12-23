@@ -74,6 +74,7 @@ public sealed class SnapshotBuilder
                 return await BuildSnapshot(playerRelatedObject, token).ConfigureAwait(false);
             }).ConfigureAwait(true);
         }
+        catch (SnapshotCaptureDeferredException) { throw; }
         catch (OperationCanceledException)
         {
             _logger.LogDebug("Cancelled creating Character data for {object}", playerRelatedObject);

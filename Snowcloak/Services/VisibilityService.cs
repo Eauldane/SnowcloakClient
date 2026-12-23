@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Snowcloak.Core.Scheduling;
 using Snowcloak.Game.Scheduling;
+using Snowcloak.PlayerData.Handlers;
 using Snowcloak.Services.Mediator;
 
 namespace Snowcloak.Services;
@@ -11,7 +12,7 @@ public class VisibilityService : DisposableMediatorSubscriberBase
     private readonly ObjectTableCache _objectTableCache;
     private readonly IFrameTickHandle _tick;
     private readonly Lock _trackingGate = new();
-    private readonly HashSet<string> _trackedPlayers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PairHandler> _trackedPlayers = new(StringComparer.Ordinal);
     private readonly HashSet<string> _visiblePending = new(StringComparer.Ordinal);
     private readonly HashSet<string> _visiblePlayers = new(StringComparer.Ordinal);
     private readonly List<string> _noLongerVisible = [];
@@ -30,31 +31,38 @@ public class VisibilityService : DisposableMediatorSubscriberBase
         base.Dispose(disposing);
     }
 
-    public void StartTracking(string ident)
-    {
-        lock (_trackingGate)
-            _trackedPlayers.Add(ident);
-    }
-
-    public void StopTracking(string ident)
-    {
-        // No PairVisibilityMessage is emitted if the player was visible when removed
-        lock (_trackingGate)
-        {
-            _trackedPlayers.Remove(ident);
-            _visiblePending.Remove(ident);
-            _visiblePlayers.Remove(ident);
-        }
-    }
-
-    public void RearmTracking(string ident)
+    internal void StartTracking(PairHandler handler)
     {
         lock (_trackingGate)
         {
-            _trackedPlayers.Add(ident);
-            _visiblePending.Remove(ident);
-            _visiblePlayers.Remove(ident);
+            _trackedPlayers[handler.PlayerNameHash] = handler;
+            ResetVisibility(handler.PlayerNameHash);
         }
+    }
+
+    internal void StopTracking(PairHandler handler)
+    {
+        lock (_trackingGate)
+        {
+            if (_trackedPlayers.GetValueOrDefault(handler.PlayerNameHash) != handler) return;
+            _trackedPlayers.Remove(handler.PlayerNameHash);
+            ResetVisibility(handler.PlayerNameHash);
+        }
+    }
+
+    internal void RearmTracking(PairHandler handler)
+    {
+        lock (_trackingGate)
+        {
+            if (_trackedPlayers.GetValueOrDefault(handler.PlayerNameHash) == handler)
+                ResetVisibility(handler.PlayerNameHash);
+        }
+    }
+
+    private void ResetVisibility(string ident)
+    {
+        _visiblePending.Remove(ident);
+        _visiblePlayers.Remove(ident);
     }
 
     private void FrameworkUpdate()
@@ -65,7 +73,7 @@ public class VisibilityService : DisposableMediatorSubscriberBase
         {
             foreach (var (ident, player) in snapshot)
             {
-                if (player.EntityId == 0 || !_trackedPlayers.Contains(ident) || _visiblePlayers.Contains(ident))
+                if (player.EntityId == 0 || !_trackedPlayers.ContainsKey(ident) || _visiblePlayers.Contains(ident))
                     continue;
 
                 if (_visiblePending.Remove(ident))

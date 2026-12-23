@@ -9,60 +9,83 @@ public partial class ApiController
 {
     private async Task ReconcileConnectionState()
     {
-        _chatPairStateReady = false;
-        _pairManager.SuspendSynchronisation();
+        var (_, token) = CapturePairConnection();
+        await _pairCallbackGate.WaitAsync(token).ConfigureAwait(false);
         var timer = Stopwatch.StartNew();
-        long listMilliseconds;
-        long memberMilliseconds = 0;
-        var generation = _inboundDispatcher.Generation;
-        await _pairCallbackGate.WaitAsync().ConfigureAwait(false);
+        long listMilliseconds, memberMilliseconds, pairMilliseconds, snapshotThrough;
+        List<(long Sequence, Func<Task> Apply)> pending = [];
         try
         {
-            while (true)
+            lock (_connectionStateLock)
             {
-                var revision = Volatile.Read(ref _pairEventRevision);
+                token.ThrowIfCancellationRequested();
+                _chatPairStateReady = false;
+                _pairManager.SuspendSynchronisation();
+                snapshotThrough = _sessionResumeState.CaptureSnapshotBoundary();
+                _pendingPairEvents = pending;
+            }
+
+            try
+            {
                 var onlineTask = UserGetOnlinePairs();
                 var userPairsTask = UserGetPairedClients();
                 var groupsTask = GroupsGetAll();
-                await Task.WhenAll(onlineTask, userPairsTask, groupsTask).ConfigureAwait(false);
+                await Task.WhenAll(onlineTask, userPairsTask, groupsTask).WaitAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
                 var groups = await groupsTask.ConfigureAwait(false);
                 listMilliseconds = timer.ElapsedMilliseconds;
                 timer.Restart();
-                var groupUsers = await Task.WhenAll(groups.Select(GroupsGetUsersInGroup)).ConfigureAwait(false);
+                var groupUsers = await Task.WhenAll(groups.Select(GroupsGetUsersInGroup)).WaitAsync(token).ConfigureAwait(false);
                 memberMilliseconds = timer.ElapsedMilliseconds;
+                timer.Restart();
                 lock (_connectionStateLock)
                 {
-                    if (generation != _inboundDispatcher.Generation)
-                        throw new OperationCanceledException("Connection changed during pair reconciliation.");
-                    if (revision != Volatile.Read(ref _pairEventRevision)) continue;
+                    token.ThrowIfCancellationRequested();
                     _pairManager.ReconcileServerState(userPairsTask.Result, groups,
                         groupUsers.SelectMany(users => users).ToList(), onlineTask.Result);
-                    _snapshotEventRevision = revision;
-                    _sessionResumeState.CommitFullResync();
+                    _sessionResumeState.CommitFullResync(snapshotThrough);
                 }
-                timer.Restart();
-                break;
+            }
+            finally
+            {
+                lock (_connectionStateLock) _pendingPairEvents = null;
+                await ApplyPendingPairEventsAsync(pending, token).ConfigureAwait(false);
+            }
+
+            pairMilliseconds = timer.ElapsedMilliseconds;
+            timer.Restart();
+            lock (_connectionStateLock)
+            {
+                token.ThrowIfCancellationRequested();
+                _chatPairStateReady = true;
+                _pairManager.ResumeSynchronisation();
             }
         }
         finally { _pairCallbackGate.Release(); }
 
-        var pairMilliseconds = timer.ElapsedMilliseconds;
-        timer.Restart();
-        lock (_connectionStateLock)
-        {
-            if (generation != _inboundDispatcher.Generation)
-                throw new OperationCanceledException("Connection changed during pair reconciliation.");
-            _chatPairStateReady = true;
-            _pairManager.ResumeSynchronisation();
-        }
         Mediator.Publish(new ChatPairStateReadyMessage());
-        Logger.LogInformation("Chat bootstrap ready: lists={ListMs}ms, group members={MemberMs}ms, local pairs={PairMs}ms, ready dispatch={DispatchMs}ms",
-            listMilliseconds, memberMilliseconds, pairMilliseconds, timer.ElapsedMilliseconds);
-        _sessionGraceFlight.Cancel();
-        
+        Logger.LogInformation("Chat bootstrap ready: lists={ListMs}ms, group members={MemberMs}ms, local pairs={PairMs}ms, queued events={EventCount}, ready dispatch={DispatchMs}ms",
+            listMilliseconds, memberMilliseconds, pairMilliseconds, pending.Count, timer.ElapsedMilliseconds);
+
         var visible = _pairManager.GetVisibleUsers()
             .Select(user => new OnlineUserIdentDto(user, string.Empty))
             .ToList();
         _ = _backgroundTasks.Run(() => ResolveManifestsForVisiblePairs(visible), nameof(ResolveManifestsForVisiblePairs));
+    }
+
+    private static async Task ApplyPendingPairEventsAsync(List<(long Sequence, Func<Task> Apply)> pending, CancellationToken token)
+    {
+        if (pending.All(e => e.Sequence > 0)) pending.Sort((a, b) => a.Sequence.CompareTo(b.Sequence));
+        List<Exception>? failures = null;
+        foreach (var entry in pending)
+        {
+            token.ThrowIfCancellationRequested();
+            try { await entry.Apply().ConfigureAwait(false); }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                (failures ??= []).Add(ex);
+            }
+        }
+        if (failures != null) throw new AggregateException("Could not apply all pair changes during reconnect.", failures);
     }
 }

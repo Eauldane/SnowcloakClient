@@ -203,7 +203,7 @@ internal sealed class CharacterReverter
             if (_dalamudUtil.CanReadCharacterObjects && !string.IsNullOrEmpty(name))
             {
                 Logger.LogTrace("Restoring state for {name} ({OnlineUser})", name, Pair.UserPair);
-                var address = _dalamudUtil.GetPlayerCharacterFromCachedTableByIdent(Pair.Ident);
+                var address = _dalamudUtil.GetPlayerCharacterFromCachedTableByIdent(_handler.PlayerNameHash);
                 if (address == nint.Zero)
                 {
                     Logger.LogDebug("Restoring Glamourer for {name} ({user})", name, Pair.UserPair);
@@ -369,7 +369,7 @@ internal sealed class CharacterReverter
         token.ThrowIfCancellationRequested();
         if (!_dalamudUtil.CanReadCharacterObjects) return nint.Zero;
 
-        var player = _dalamudUtil.GetLivePlayerCharacterFromCachedTableByIdent(Pair.Ident);
+        var player = _dalamudUtil.GetLivePlayerCharacterFromCachedTableByIdent(_handler.PlayerNameHash);
         if (player == nint.Zero) return nint.Zero;
 
         var address = objectKind switch

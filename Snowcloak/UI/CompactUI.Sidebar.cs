@@ -178,7 +178,8 @@ public partial class CompactUi
         Separator();
         if (_apiController.ServerState is ServerState.Connected)
         {
-            Button(Menu.Frostbrand, FontAwesomeIcon.Snowflake, GetFrostbrandSidebarLabel());
+            ActionButton(FontAwesomeIcon.Snowflake, GetFrostbrandSidebarLabel(),
+                () => Mediator.Publish(new OpenFrostbrandUiMessage()));
         }
         ActionButton(FontAwesomeIcon.CommentDots, GetRoleplaySidebarLabel(),
             () => Mediator.Publish(new UiToggleMessage(typeof(RoleplayWindow))));

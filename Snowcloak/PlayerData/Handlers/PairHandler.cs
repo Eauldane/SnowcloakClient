@@ -101,11 +101,11 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             _ipcManager, new ApplyGameState(_dalamudUtil), _dalamudUtil, _fileDbManager, _databaseService, _gameObjectHandlerFactory, modNullificationService,
             usageStatisticsService, applicationAdmissionController);
         _tracker = new PairVisibilityTracker(this, Logger, Mediator, Pair, _appliedState, _backgroundTasks,
-            _visibilityService, _dalamudUtil, _gameObjectHandlerFactory, _notesStore, _ipcManager);
+            _dalamudUtil, _gameObjectHandlerFactory, _notesStore, _ipcManager);
 
-        _visibilityService.StartTracking(Pair.Ident);
-
-        Mediator.SubscribeKeyed<PlayerVisibilityMessage>(this, Pair.Ident, (msg) => _tracker.UpdateVisibility(msg.IsVisible, msg.Invalidate));
+        PlayerNameHash = pair.Ident;
+        Mediator.SubscribeKeyed<PlayerVisibilityMessage>(this, PlayerNameHash, msg => _tracker.UpdateVisibility(msg.IsVisible, msg.Invalidate));
+        _visibilityService.StartTracking(this);
 
         Mediator.Subscribe<ZoneSwitchStartMessage>(this, (_) =>
         {
@@ -211,7 +211,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         ? uint.MaxValue
         : ((FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)_charaHandler!.Address)->EntityId;
     public string? PlayerName { get; internal set; }
-    public string PlayerNameHash => Pair.Ident;
+    public string PlayerNameHash { get; }
 
     internal GameObjectHandler? CharaHandler { get => _charaHandler; set => _charaHandler = value; }
     public Guid PenumbraCollection { get => _penumbraCollection; set => _penumbraCollection = value; }
@@ -223,7 +223,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     internal Guid ApplicationId { get => _applicationId; set => _applicationId = value; }
     internal CharacterReverter Reverter => _reverter;
 
-    internal void RearmVisibilityTracking() => _visibilityService.RearmTracking(Pair.Ident);
+    internal void RearmVisibilityTracking() => _visibilityService.RearmTracking(this);
 
     internal void StopVisibleApplication()
     {
@@ -543,7 +543,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     private void BeginDisposal()
     {
         _backgroundTasks.StopAccepting();
-        _visibilityService.StopTracking(Pair.Ident);
+        _visibilityService.StopTracking(this);
         _applicationFlight.Cancel();
         _downloadFlight.Cancel();
         SetUploading(isUploading: false);

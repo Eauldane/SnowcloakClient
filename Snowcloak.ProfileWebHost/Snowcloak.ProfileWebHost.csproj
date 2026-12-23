@@ -9,7 +9,7 @@
     <PublishSingleFile>false</PublishSingleFile>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" GeneratePathProperty="true" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" GeneratePathProperty="true" />
     <Compile Include="../Snowcloak.Core/Profiles/ProfileWebTransport.cs" Link="ProfileWebTransport.cs" />
     <Compile Include="../Snowcloak.Core/Profiles/ProfileWebResourcePolicy.cs" Link="ProfileWebResourcePolicy.cs" />
     <Compile Include="../Snowcloak.Core/Profiles/ProfileWebHostLaunch.cs" Link="ProfileWebHostLaunch.cs" />
@@ -19,7 +19,7 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Update="Meziantou.Analyzer" Version="3.0.344">
+    <PackageReference Update="Meziantou.Analyzer" Version="3.0.362">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>

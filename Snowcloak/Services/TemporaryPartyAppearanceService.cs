@@ -44,6 +44,9 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
     private long _renewDescriptorAtUnixMs;
     private int _networkInFlight;
     private int _snapshotRefreshPending;
+    private volatile TemporaryPairDto[] _temporaryPairs = [];
+    private long _nextPairRefresh;
+    public IReadOnlyList<TemporaryPairDto> TemporaryPairs => _temporaryPairs;
     private ulong _viewRevision;
     private ulong _peerConsentSequence;
 
@@ -67,14 +70,17 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
         Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearLocalState());
         Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => SuspendAllSources(TemporaryAppearanceOperation.Reset, "ZoneTemporaryAppearance"));
         Mediator.Subscribe<DalamudLogoutMessage>(this, _ => SuspendAllSources(TemporaryAppearanceOperation.Reset, "LogoutTemporaryAppearance"));
-        Mediator.Subscribe<TemporaryAppearanceInvalidatedMessage>(this, _ =>
-        {
-            Interlocked.Exchange(ref _snapshotRefreshPending, 1);
-            TryQueueSnapshotRefresh();
-        });
+        Mediator.Subscribe<TemporaryAppearanceInvalidatedMessage>(this, _ => RequestSnapshot());
     }
 
-    public int ActivePeerCount => _pairs.TemporaryAppearancePeerCount;
+    private void RequestSnapshot()
+    {
+        Interlocked.Exchange(ref _snapshotRefreshPending, 1);
+        TryQueueSnapshotRefresh();
+    }
+
+    public int ActivePeerCount => _pairs.GetTemporaryAppearancePairs().Count(pair =>
+        pair.TemporaryAppearance!.Grants.Any(grant => grant.Source != TemporaryAppearanceSourceKind.Frostbrand));
     public bool IsSupported => _api.SupportsTemporaryAppearance;
     public bool IsAutomaticallySuspended => _gameState.IsInInstancedDutyOrPvP;
 
@@ -144,20 +150,40 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
         }
     }
 
+    public async Task StopPairAsync(Guid pairId)
+    {
+        var descriptor = _descriptor;
+        await _networkGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (descriptor == null || !ReferenceEquals(descriptor, _descriptor) || !_api.IsConnected)
+                throw new InvalidOperationException("Reconnect to manage pairs.");
+            ApplySnapshot(await _api.UserStopTemporaryPair(pairId).ConfigureAwait(false));
+        }
+        finally
+        {
+            _networkGate.Release();
+        }
+    }
+
     private void ResetForConnection(TemporaryAppearanceDescriptor? descriptor)
     {
         _descriptor = descriptor;
+        _temporaryPairs = [];
+        lock (_leaseLock) _leaseDeadlines.Clear();
         Interlocked.Exchange(ref _renewDescriptorAtUnixMs, NextDescriptorRenewal());
         _viewRevision = 0;
         _peerConsentSequence = 0;
         Interlocked.Exchange(ref _snapshotRefreshPending, 0);
         foreach (var state in _sources.Values) state.Reset();
         _pairs.ReconcileTemporaryAppearance(new TemporaryAppearanceSnapshot());
+        if (descriptor != null && _config.Current.PairingSystemEnabled) RequestSnapshot();
     }
 
     private void ClearLocalState()
     {
         _descriptor = null;
+        _temporaryPairs = [];
         Interlocked.Exchange(ref _snapshotRefreshPending, 0);
         foreach (var state in _sources.Values) state.Reset();
         lock (_leaseLock) _leaseDeadlines.Clear();
@@ -170,13 +196,19 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
         {
             var descriptor = _descriptor;
             var automaticallySuspended = IsAutomaticallySuspended;
-            if (descriptor != null) ExpireLocalLeases();
+            if (descriptor != null)
+            {
+                ExpireLocalLeases();
+                if (_temporaryPairs.Length > 0 && Environment.TickCount64 >= Interlocked.Read(ref _nextPairRefresh)
+                    && QueueNetworkOperation(RefreshSnapshotAsync, nameof(RefreshSnapshotAsync)))
+                    Interlocked.Exchange(ref _nextPairRefresh, Environment.TickCount64 + 15_000);
+            }
             var renewalDue = descriptor != null && _api.SupportsTemporaryAppearance
                 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= Volatile.Read(ref _renewDescriptorAtUnixMs);
             if (!_config.Current.EnableTemporaryPartyAllianceAppearance || descriptor == null
                 || !_api.SupportsTemporaryAppearance || automaticallySuspended)
             {
-                if (_sources.Values.Any(state => state.ClaimEnabled) || _pairs.TemporaryAppearancePeerCount > 0)
+                if (_sources.Values.Any(state => state.ClaimEnabled))
                 {
                     var operationName = automaticallySuspended
                         ? "SuspendTemporaryAppearanceForDuty"
@@ -284,18 +316,7 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
             var value = capture ?? throw new InvalidOperationException("A replace command requires a roster capture.");
             if (value.ContentIds.Length > source.MaxMembers) return false;
             publishedRoster = $"{(byte)value.Layout}:" + string.Join(',', value.ContentIds);
-            var tokens = value.ContentIds.Select(contentId => ComputeToken(epoch, sourceKind,
-                    CharacterIdentityProtocol.FromContentId(contentId)))
-                .OrderBy(Convert.ToHexString, StringComparer.Ordinal).ToList();
-            observations.Add(new CompleteRosterObservation
-            {
-                ClaimEpochId = epoch.EpochId,
-                Layout = value.Layout,
-                DeclaredMemberCount = tokens.Count,
-                MemberTokens = tokens,
-                RosterDigest = TemporaryAppearanceClaimProtocol.ComputeRosterDigest(epoch.ServerScope, epoch.EpochId,
-                    sourceKind, value.Layout, tokens),
-            });
+            observations.Add(BuildObservation(value, epoch));
             if (!string.Equals(state.AcceptedRoster, state.CandidateRoster, StringComparison.Ordinal)) state.Generation++;
         }
 
@@ -389,10 +410,13 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
             || !snapshot.ServerEpoch.AsSpan().SequenceEqual(descriptor.ServerEpoch)
             || snapshot.ViewRevision < _viewRevision) return;
         _viewRevision = snapshot.ViewRevision;
+        _temporaryPairs = [.. snapshot.TemporaryPairs];
+        Interlocked.Exchange(ref _nextPairRefresh, Environment.TickCount64 + 15_000);
         HashSet<TemporaryAppearanceSourceKind> allowedSources =
             _config.Current.EnableTemporaryPartyAllianceAppearance && !IsAutomaticallySuspended
                 ? _sources.Where(entry => entry.Value.LocalRosterAvailable).Select(entry => entry.Key).ToHashSet()
                 : [];
+        allowedSources.Add(TemporaryAppearanceSourceKind.Frostbrand);
         var localSnapshot = new TemporaryAppearanceSnapshot
         {
             ServerEpoch = snapshot.ServerEpoch,
@@ -414,7 +438,8 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
             foreach (var peer in localSnapshot.Peers)
             foreach (var grant in peer.Grants)
             {
-                var maxTtl = descriptor.Sources.FirstOrDefault(source => source.Kind == grant.Source)?.ClaimTtlMs ?? 0;
+                var maxTtl = grant.Source == TemporaryAppearanceSourceKind.Frostbrand ? 45_000
+                    : descriptor.Sources.FirstOrDefault(source => source.Kind == grant.Source)?.ClaimTtlMs ?? 0;
                 var remaining = Math.Clamp(grant.RemainingMs, 0, Math.Max(0, maxTtl));
                 if (remaining > 0) _leaseDeadlines[(peer.User.UID, grant.Source)] = now + remaining;
             }
@@ -426,7 +451,8 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
     }
 
     private bool HasTemporaryOnlyPeer()
-        => _pairs.GetTemporaryAppearancePairs().Any(pair => !pair.HasDurableConnection);
+        => _pairs.GetTemporaryAppearancePairs().Any(pair => !pair.HasDurableConnection
+            && pair.TemporaryAppearance!.Grants.Any(grant => grant.Source != TemporaryAppearanceSourceKind.Frostbrand));
 
     private void ExpireLocalLeases()
     {
@@ -438,6 +464,13 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
                 _leaseDeadlines.Remove(key);
         }
 
+        ReconcileLiveGrants();
+        Interlocked.Exchange(ref _snapshotRefreshPending, 1);
+        TryQueueSnapshotRefresh();
+    }
+
+    private void ReconcileLiveGrants()
+    {
         var peers = _pairs.GetTemporaryAppearancePairs().Select(pair => new TemporaryAppearancePeer
         {
             User = pair.UserData,
@@ -446,8 +479,6 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
                 .ToList(),
         }).Where(peer => peer.Grants.Count > 0).ToList();
         _pairs.ReconcileTemporaryAppearance(new TemporaryAppearanceSnapshot { Peers = peers });
-        Interlocked.Exchange(ref _snapshotRefreshPending, 1);
-        TryQueueSnapshotRefresh();
     }
 
     private void SuspendAllSources(TemporaryAppearanceOperation operation, string operationName)
@@ -476,8 +507,13 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
             state.StableSamples = 0;
             state.LocalRosterAvailable = false;
         }
-        lock (_leaseLock) _leaseDeadlines.Clear();
-        _pairs.ReconcileTemporaryAppearance(new TemporaryAppearanceSnapshot());
+        lock (_leaseLock)
+        {
+            var rosterKeys = _leaseDeadlines.Keys.Where(key => key.Source != TemporaryAppearanceSourceKind.Frostbrand).ToArray();
+            if (rosterKeys.Length == 0) return;
+            foreach (var key in rosterKeys) _leaseDeadlines.Remove(key);
+        }
+        ReconcileLiveGrants();
     }
 
     private void TryQueueSnapshotRefresh()
@@ -507,6 +543,32 @@ public sealed class TemporaryPartyAppearanceService : MediatorSubscriberBase, IH
             }
         }, name);
         return true;
+    }
+
+    internal string? CaptureFrostbrandRosterDigest()
+    {
+        if (_descriptor is not { } descriptor || !_rosterReader.TryCapture(out var roster)) return null;
+        var source = descriptor.Sources.SingleOrDefault(item => item.Kind == roster.Source);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var epoch = source?.ClaimEpochs.SingleOrDefault(item => item.ValidFromUnixMs <= now && item.ValidUntilUnixMs > now);
+        if (source == null || epoch == null || roster.ContentIds.Length > source.MaxMembers) return null;
+        return Convert.ToHexString(BuildObservation(roster, epoch).RosterDigest);
+    }
+
+    private static CompleteRosterObservation BuildObservation(TemporaryRosterCapture roster, TemporaryAppearanceClaimEpoch epoch)
+    {
+        var tokens = roster.ContentIds.Select(contentId => ComputeToken(epoch, roster.Source,
+                CharacterIdentityProtocol.FromContentId(contentId)))
+            .OrderBy(Convert.ToHexString, StringComparer.Ordinal).ToList();
+        return new CompleteRosterObservation
+        {
+            ClaimEpochId = epoch.EpochId,
+            Layout = roster.Layout,
+            DeclaredMemberCount = tokens.Count,
+            MemberTokens = tokens,
+            RosterDigest = TemporaryAppearanceClaimProtocol.ComputeRosterDigest(epoch.ServerScope, epoch.EpochId,
+                roster.Source, roster.Layout, tokens),
+        };
     }
 
     private static byte[] ComputeToken(TemporaryAppearanceClaimEpoch epoch,

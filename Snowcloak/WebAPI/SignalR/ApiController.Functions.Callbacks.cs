@@ -257,6 +257,12 @@ public partial class ApiController
         return Task.CompletedTask;
     }
 
+    public Task Client_FrostbrandChanged()
+    {
+        ExecuteSafely(_pairRequestService.RefreshInbox);
+        return Task.CompletedTask;
+    }
+
     public Task Client_UserPairingRequest(PairingRequestDto dto)
     {
         Logger.LogDebug("Client_UserPairingRequest: {uid}", dto.Requester.UID);

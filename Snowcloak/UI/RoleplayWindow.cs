@@ -82,7 +82,6 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
     private readonly HashSet<RpTheme> _peopleThemes = [];
     private readonly HashSet<string> _selectedCurrentHooks = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RpCurrentHookDto> _initialCurrentHooks = new(StringComparer.Ordinal);
-    private string? _interestHookId;
     private int _currentHookTtl = 120;
     private RpAvailabilityAudience _currentHookAudience = RpAvailabilityAudience.Pairs;
     private bool _currentHookSettingsDirty;
@@ -177,7 +176,6 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
         _hooksInitialised = false;
         _selectedCurrentHooks.Clear();
         _initialCurrentHooks.Clear();
-        _interestHookId = null;
         StartEligibilityCheck();
         _safety.EnsureLoaded();
         _ = RefreshOnOpenAsync();
@@ -649,49 +647,35 @@ public sealed class RoleplayWindow : WindowMediatorSubscriberBase, IStaticWindow
             if (ImGui.Button("View profile")) Queue(_pairRequests.RequestProfileAsync(profile.Ident), string.Empty);
             ImGui.SameLine();
             var targetIntro = CreateIntro(profile.CurrentHook);
-            var ownHooks = GetAvailableCurrentHooks();
-            var ownHook = ownHooks.FirstOrDefault(candidate =>
-                string.Equals(candidate.HookId, _interestHookId, StringComparison.Ordinal));
-            if (ownHook == null)
-                _interestHookId = null;
-            var ownIntro = CreateIntro(ownHook);
-            if (pair == null)
+            if (pair == null && entry.CanSendPairRequest)
             {
-                if (ownHooks.Count > 0)
+                if (ImGui.Button("Send pair request"))
+                    Queue(_pairRequests.SendPairRequestAsync(profile.Ident, null, PairingRequestSource.RoleplayDirectory), "Pair request sent.");
+                if (entry.AllowIntroductions && GetAvailableCurrentHooks() is { Count: > 0 } ownHooks)
                 {
-                    ImGui.SetNextItemWidth(230f * ImGuiHelpers.GlobalScale);
-                    var introLabel = ownHook == null
-                        ? "No introduction hook"
-                        : $"{ownHook.Title} ({AudienceLabel(ownHook.Audience)})";
-                    if (ImGui.BeginCombo("##rp-introduction-hook", introLabel))
+                    ImGui.SameLine();
+                    if (ImGui.Button("Send with introduction...")) ImGui.OpenPopup("##rp-introduction-hook");
+                    if (ImGui.BeginPopup("##rp-introduction-hook"))
                     {
-                        if (ImGui.Selectable("No introduction hook", ownHook == null))
-                            _interestHookId = null;
                         foreach (var hook in ownHooks)
                         {
-                            var label = $"{hook.Title} ({AudienceLabel(hook.Audience)})";
-                            if (ImGui.Selectable(label,
-                                    string.Equals(hook.HookId, _interestHookId, StringComparison.Ordinal)))
-                                _interestHookId = hook.HookId;
+                            using var hookId = ImRaii.PushId(hook.HookId);
+                            if (ImGui.MenuItem($"{hook.Title} ({AudienceLabel(hook.Audience)})"))
+                                Queue(_pairRequests.SendPairRequestAsync(profile.Ident, CreateIntro(hook), PairingRequestSource.RoleplayDirectory),
+                                    "Pair request sent.");
                         }
-                        ImGui.EndCombo();
+                        ImGui.EndPopup();
                     }
-                    ImGui.SameLine();
                 }
-                if (ImGui.Button("Register interest"))
-                    Queue(_pairRequests.SendPairRequestAsync(profile.Ident, ownIntro, PairingRequestSource.RoleplayDirectory), "Interest request sent.");
-                ElezenImgui.AttachTooltip(ownHook == null
-                    ? "Sends a pair request without an introduction hook. Direct messages become available after it is accepted."
-                    : $"Explicitly shares '{ownHook.Title}' with this recipient. Its {AudienceLabel(ownHook.Audience)} audience still controls passive visibility; Adult-rated content is presented according to the recipient's local NSFW setting.");
             }
-            else if (!pair.IsMutualDirectPair)
+            else if (pair is { IsMutualDirectPair: false })
             {
                 using (ImRaii.Disabled())
                 {
                     ImGui.Button("Awaiting mutual pairing");
                 }
             }
-            else
+            else if (pair != null)
             {
                 if (ImGui.Button(targetIntro == null ? "Open DM" : "Message about hook")) OpenDirectMessage(pair, targetIntro);
             }

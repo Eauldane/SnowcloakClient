@@ -87,6 +87,7 @@ internal static class PairCallbacks
         CallbackRouter.RegisterSession<UserDto>(hub, nameof(ApiController.Client_UserUpdateProfile), api, api.Client_UserUpdateProfile);
         CallbackRouter.RegisterSession<CharacterProfileChangedDto>(hub, nameof(ApiController.Client_CharacterProfileChanged), api, api.Client_CharacterProfileChanged);
         hub.On<List<PairingAvailabilityDto>>(nameof(ApiController.Client_UserPairingAvailability), api.Client_UserPairingAvailability);
+        hub.On(nameof(ApiController.Client_FrostbrandChanged), api.Client_FrostbrandChanged);
         hub.On<PairingRequestDto>(nameof(ApiController.Client_UserPairingRequest), api.Client_UserPairingRequest);
         hub.On<PairingAvailabilityResumeRequestDto>(nameof(ApiController.Client_RequestPairingAvailabilitySubscription), api.Client_RequestPairingAvailabilitySubscription);
         hub.On<PairingAvailabilityDeltaDto>(nameof(ApiController.Client_UserPairingAvailabilityDelta), api.Client_UserPairingAvailabilityDelta);

@@ -14,7 +14,6 @@ public sealed class FrostbrandEnableFlow
     private bool _modalShown;
     private bool _useUriangerText;
 
-
     public void Draw(AvailabilityViewState state, IDispatcher dispatcher)
     {
         ArgumentNullException.ThrowIfNull(state);
@@ -22,7 +21,7 @@ public sealed class FrostbrandEnableFlow
 
         var pairingEnabled = state.PairingEnabled;
         var requestedPairingEnabled = pairingEnabled;
-        if (ImGui.Checkbox("Enable Frostbrand pairing features", ref requestedPairingEnabled))
+        if (ImGui.Checkbox("Enable Frostbrand", ref requestedPairingEnabled))
         {
             if (requestedPairingEnabled && !pairingEnabled)
             {
@@ -36,7 +35,7 @@ public sealed class FrostbrandEnableFlow
             }
         }
 
-        ElezenImgui.DrawHelpText("Disable to hide pairing highlights, suppress right-click pairing actions, and pause auto-rejection.");
+        ElezenImgui.DrawHelpText("Disable to hide pairing highlights, suppress right-click pairing actions, and stop receiving new pair requests.");
         DrawModal(dispatcher);
     }
 
@@ -53,42 +52,33 @@ public sealed class FrostbrandEnableFlow
 
     private void DrawConsent(IDispatcher dispatcher)
     {
-        if (!_useUriangerText) {
+        if (_useUriangerText)
+        {
+            ElezenImgui.WrappedText("Frostbrand be a covenant of mutual accord, whereby those who do willingly partake therein may perceive, among the souls nearby, others likewise disposed unto pairing.");
+            ElezenImgui.WrappedText("Know also that though Snowcloak doth grant thee wards and strictures, by which thou mayest deny communion with those thou wouldst not suffer, yet whilst Frostbrand remaineth enabled, any who behold thee through its sight shall discern that thou makest use of Snowcloak.");
+            ElezenImgui.WrappedText("Ponder well, then, the peril to thine own privacy that this revelation entailest. Shouldst thou resolve to walk this path regardless, thou art strongly counseled to set thy filters with all haste - best done where few eyes linger and fewer ears attend.");
+        }
+        else
+        {
             ElezenImgui.WrappedText(
-                    "Frostbrand is a system that, when opted-in to, shows other nearby users who've opted in that you're open to pairing.");
+                "Frostbrand is a system that, when opted-in to, shows other nearby users who've opted in that you're open to pairing.");
             ElezenImgui.WrappedText(
-                "Whilst Snowcloak provides filters to automatically reject those you're not interested in pairing with, please be aware that while you have it enabled, anyone using Frostbrand will be able to see that you're using Snowcloak.");
+                "Whilst Snowcloak provides filters to limit who can find you, please be aware that anyone who can see you through Frostbrand will know that you're using Snowcloak.");
             ElezenImgui.WrappedText(
                 "Please take the time to understand the privacy risk this introduces, and if you choose to enable the system, you're advised to configure filters immediately, preferably in a quiet area.");
-            ElezenImgui.WrappedText("Continue?");
-            FrostbrandPanelChrome.DrawSoftSeparator();
-            ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
-
-            var buttonSize = GetConsentButtonWidth();
-            if (ImGui.Button("Confirm", new Vector2(buttonSize, 0)))
-                Confirm(dispatcher);
-
-            ImGui.SameLine();
-
-            if (ImGui.Button("Cancel##cancelFrostbrandEnable", new Vector2(buttonSize, 0)))
-                Cancel();
-        } else {
-            ElezenImgui.WrappedText("Frostbrand be a covenant of mutual accord, whereby those who do willingly partake therein may perceive, among the souls nearby, others likewise disposed unto pairing.");
-            ElezenImgui.WrappedText("Know this also: though Snowcloak doth grant thee wards and strictures, by which thou mayest deny communion with those thou wouldst not suffer, yet whilst Frostbrand remaineth enabled, any who wield its sight shall discern that thou makest use of Snowcloak.");
-            ElezenImgui.WrappedText("Ponder well, then, the peril to thine own privacy that this revelation entailest. Shouldst thou resolve to walk this path regardless, thou art strongly counseled to set thy filters with all haste - best done where few eyes linger and fewer ears attend.");
-            ElezenImgui.WrappedText("Wilt thou press on?");
-            FrostbrandPanelChrome.DrawSoftSeparator();
-            ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
-
-            var buttonSize = GetConsentButtonWidth();
-            if (ImGui.Button("Thus do I assent", new Vector2(buttonSize, 0)))
-                Confirm(dispatcher);
-
-            ImGui.SameLine();
-
-            if (ImGui.Button("I shall refrain##cancelFrostbrandEnable", new Vector2(buttonSize, 0)))
-                Cancel();
         }
+
+        ElezenImgui.WrappedText("Snowcloak sends your level, home world, race, clan, game gender, interests, filters, adult profile setting and a rotating party or alliance hash to the server for matching.");
+        ElezenImgui.WrappedText(_useUriangerText ? "Wilt thou press on?" : "Continue?");
+        FrostbrandPanelChrome.DrawSoftSeparator();
+        ImGuiHelpers.ScaledDummy(new Vector2(0, 2));
+
+        var size = new Vector2(GetConsentButtonWidth(), 0);
+        if (ImGui.Button(_useUriangerText ? "Thus do I assent" : "Confirm", size))
+            Confirm(dispatcher);
+        ImGui.SameLine();
+        if (ImGui.Button(_useUriangerText ? "I shall refrain##cancelFrostbrandEnable" : "Cancel##cancelFrostbrandEnable", size))
+            Cancel();
     }
 
     private static float GetConsentButtonWidth()

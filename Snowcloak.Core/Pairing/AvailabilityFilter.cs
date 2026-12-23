@@ -61,6 +61,8 @@ public static class AvailabilityFilter
         yield return row.CharacterName;
         yield return row.DisplayName;
         yield return row.Status;
+        if (row.Intent != Snowcloak.API.Dto.User.FrostbrandIntent.None)
+            yield return row.Intent.ToString();
         yield return row.HomeWorldName;
         yield return row.ClassName;
         yield return row.GenderText;

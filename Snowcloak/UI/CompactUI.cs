@@ -45,8 +45,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
     {
         IndividualPairs,
         Syncshells,
-        Performance,
-        Frostbrand
+        Performance
     }
 
     private enum PatreonLoginFeedbackLevel
@@ -81,8 +80,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
     private readonly DalamudUtilService _dalamudUtilService;
     private readonly UiFontService _fontService;
     private readonly UidDisplayHandler _uidDisplayHandler;
-    private readonly PairDisplayDecorationService _guiHookService;
-    private readonly FrostbrandPanel _frostbrandPanel;
     private readonly AvailabilityDispatcher _availabilityDispatcher;
     private readonly CompactPairNotePopup _newPairNotePopup;
     private readonly CompactUiShellState _shellState = new();
@@ -120,10 +117,10 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
 
     public CompactUi(ILogger<CompactUi> logger, UiFontService fontService,
         SnowcloakConfigService configService, ApiController apiController, PairManager pairManager, PairRequestService pairRequestService,
-        PairDisplayDecorationService guiHookService, ServerRegistry serverManager, NotesStore notesStore, TagStore tagStore, SnowMediator mediator, FileUploadManager fileTransferManager, DownloadStatusStore statusStore, UidDisplayHandler uidDisplayHandler, CharaDataManager charaDataManager,
+        ServerRegistry serverManager, NotesStore notesStore, TagStore tagStore, SnowMediator mediator, FileUploadManager fileTransferManager, DownloadStatusStore statusStore, UidDisplayHandler uidDisplayHandler, CharaDataManager charaDataManager,
         PerformanceCollectorService performanceCollectorService, AccountRegistrationService registerService, SyncshellBudgetService syncshellBudgetService,
         GpuMemoryBudgetService gpuMemoryBudgetService, PlayerPerformanceService playerPerformanceService,
-        PlayerPerformanceConfigService playerPerformanceConfigService, PairingFilterConfigService pairingFilterConfigService,
+        PlayerPerformanceConfigService playerPerformanceConfigService,
         DalamudUtilService dalamudUtilService, ChatNotifier chatNotifier, SnowProfileManager snowProfileManager,
         RoleplayClientService roleplayClientService, UserSafetyStore userSafetyStore, Snowcloak.EnvironmentSnapshots.SnapshotService snapshotService,
         RpNotesService rpNotesService)
@@ -137,7 +134,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
         _serverManager = serverManager;
         _notesStore = notesStore;
         _rpNotesService = rpNotesService;
-        _guiHookService = guiHookService;
         _registerService = registerService;
         _fileTransferManager = fileTransferManager;
         _snapshotService = snapshotService;
@@ -151,9 +147,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
         _userSafetyStore = userSafetyStore;
         _tagHandler = new TagHandler(tagStore);
         _availabilityDispatcher = new AvailabilityDispatcher(logger, _pairRequestService, _dalamudUtilService, mediator);
-        _frostbrandPanel = new FrostbrandPanel(_configService, pairingFilterConfigService, _fontService,
-            _dalamudUtilService, _guiHookService, _pairRequestService.AvailabilityStore,
-            _availabilityDispatcher, "SettingsUi");
         _performanceDashboardPanel = new PerformanceDashboardPanel(_pairManager, playerPerformanceService, playerPerformanceConfigService, gpuMemoryBudgetService);
         _newPairNotePopup = new CompactPairNotePopup(_notesStore);
         _characterKeyFlow = new StandaloneKeyRegistrationFlow(logger);
@@ -175,11 +168,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
         WindowName = $"{windowTitle}###SnowcloakSyncMainUI";
 #endif
         Mediator.Subscribe<SwitchToMainUiMessage>(this, (_) => IsOpen = true);
-        Mediator.Subscribe<OpenFrostbrandUiMessage>(this, (_) =>
-        {
-            IsOpen = true;
-            _selectedMenu = Menu.Frostbrand;
-        });
         Mediator.Subscribe<SwitchToIntroUiMessage>(this, (_) => IsOpen = false);
         Mediator.Subscribe<CutsceneStartMessage>(this, (_) => GposeStart());
         Mediator.Subscribe<CutsceneEndMessage>(this, (_) => GposeEnd());
@@ -261,9 +249,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase, IStaticWindow
                         break;
                     case Menu.Performance:
                         using (ImRaii.PushId("performance")) _performanceDashboardPanel.Draw();
-                        break;
-                    case Menu.Frostbrand:
-                        using (ImRaii.PushId("frostbrand")) _frostbrandPanel.Draw();
                         break;
                 }
 

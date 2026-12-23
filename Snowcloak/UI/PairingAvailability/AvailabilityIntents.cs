@@ -1,9 +1,14 @@
 using ElezenTools.UI.Mvu;
 using Snowcloak.API.Data;
+using Snowcloak.API.Dto.TemporaryAppearance;
 
 namespace Snowcloak.UI.PairingAvailability;
 
-public sealed record SendPairRequestIntent(string Ident) : IIntent;
+public sealed record SendPairRequestIntent(string Ident, string? Introduction = null) : IIntent;
+public sealed record WithdrawRequestIntent(Guid Id) : IIntent;
+public sealed record ReportRequesterIntent(string Uid, string Ident) : IIntent;
+
+public sealed record StopTemporaryPairIntent(Guid PairId) : IIntent;
 
 public sealed record ViewProfileIntent(string Ident) : IIntent;
 
@@ -27,7 +32,7 @@ public sealed record SetLockedIntent(bool Locked) : IIntent;
 
 public sealed record RefreshAvailabilityIntent : IIntent;
 
-public sealed record RespondPairRequestIntent(Guid RequestId, bool Accepted) : IIntent;
+public sealed record RespondPairRequestIntent(Guid RequestId, bool Accepted, TemporaryPairDuration? Duration = null) : IIntent;
 
 public sealed record BlockPairRequesterIntent(Guid RequestId, string Uid) : IIntent;
 

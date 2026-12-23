@@ -466,7 +466,7 @@ internal sealed partial class CharacterApplicationPipeline
         if (!_dalamudUtil.CanReadCharacterObjects || handler != _handler.CharaHandler || handler.Address == nint.Zero)
             return null;
 
-        var address = _dalamudUtil.GetLivePlayerCharacterFromCachedTableByIdent(Pair.Ident);
+        var address = _dalamudUtil.GetLivePlayerCharacterFromCachedTableByIdent(_handler.PlayerNameHash);
         if (address != handler.Address || handler.GetGameObject() is not { ObjectIndex: < ushort.MaxValue } actor)
             return null;
 

@@ -2,11 +2,13 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Windowing;
 using Microsoft.Extensions.Logging;
+using Snowcloak.Configuration;
 using Snowcloak.Services;
 using Snowcloak.Services.Mediator;
 using Snowcloak.Services.Pairing;
 using Snowcloak.UI.PairingAvailability;
 using Snowcloak.UI.Components;
+using Snowcloak.WebAPI;
 using System;
 using System.Numerics;
 
@@ -15,25 +17,38 @@ namespace Snowcloak.UI;
 
 public sealed class PairingAvailabilityWindow : WindowMediatorSubscriberBase, IStaticWindow
 {
+    private readonly ApiController _api;
     private readonly AvailabilityDispatcher _dispatcher;
     private readonly PairingAvailabilityStore _store;
-    private readonly PairingAvailabilityView _view;
+    private readonly FrostbrandPanel _panel;
     private readonly TitleBarButton _lockButton;
     private bool _locked;
 
     public PairingAvailabilityWindow(ILogger<PairingAvailabilityWindow> logger, SnowMediator mediator,
-        PairRequestService pairRequestService, DalamudUtilService dalamudUtilService,
-        BbCodeRenderService bbCodeRenderService,
+        ApiController api, PairRequestService pairRequestService, DalamudUtilService dalamudUtilService,
+        SnowcloakConfigService configService, PairingFilterConfigService filterConfigService,
+        PairDisplayDecorationService guiHookService, BbCodeRenderService bbCodeRenderService,
         PerformanceCollectorService performanceCollectorService)
         : base(logger, mediator, "Frostbrand - Open to Pairs###SnowcloakPairingAvailability", performanceCollectorService)
     {
         ArgumentNullException.ThrowIfNull(pairRequestService);
 
+        _api = api;
         _store = pairRequestService.AvailabilityStore;
         _dispatcher = new AvailabilityDispatcher(logger, pairRequestService, dalamudUtilService, mediator);
-        _view = new PairingAvailabilityView(bbCodeRenderService);
+        _panel = new FrostbrandPanel(configService, filterConfigService, dalamudUtilService,
+            guiHookService, pairRequestService, _dispatcher, bbCodeRenderService);
 
-        SetScaledSizeConstraints(new Vector2(350, 200));
+        Mediator.Subscribe<OpenFrostbrandUiMessage>(this, _ =>
+        {
+            if (IsOpen) _panel.SelectOpeningTab();
+            else IsOpen = true;
+            BringToFront();
+        });
+
+        Size = new Vector2(960, 640);
+        SizeCondition = ImGuiCond.FirstUseEver;
+        SetScaledSizeConstraints(new Vector2(410, 320));
 
         RespectCloseHotkey = true;
 
@@ -55,11 +70,19 @@ public sealed class PairingAvailabilityWindow : WindowMediatorSubscriberBase, IS
         _store.RefreshState();
     }
 
+    public override void OnOpen() => _panel.SelectOpeningTab();
+
     protected override void DrawInternal()
     {
+        if (!_api.IsConnected)
+        {
+            ImGui.TextDisabled("Connect to Snowcloak to use Frostbrand.");
+            return;
+        }
+
         var state = _store.State;
         SyncLockButton(state.Locked);
-        _view.Draw(state, _dispatcher);
+        _panel.Draw(state);
     }
 
     private void SyncLockButton(bool locked)

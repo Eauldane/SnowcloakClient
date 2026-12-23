@@ -14,6 +14,10 @@ public sealed record AnalysisTextureTraits(
     bool ColorsetPath)
 {
     public string FormatSummary => $"{Format} ({Width}x{Height})";
+    public bool CanConvertWithWeave => Width > 0 && Height > 0 && Width % 4 == 0 && Height % 4 == 0
+        && Format is "L8" or "A8" or "R4G4B4A4" or "B4G4R4A4" or "R5G5B5A1" or "B5G5R5A1"
+            or "B8G8R8A8" or "A8R8G8B8" or "B8G8R8X8" or "R8G8B8X8" or "R32F" or "R16G16F"
+            or "R32G32F" or "R16G16B16A16F" or "R32G32B32A32F";
     public bool IsGreyscale => AverageChannelSpread < 2 && Math.Max(RedVariance, Math.Max(GreenVariance, BlueVariance)) < 150;
     public bool IsNormalMapStyle => !HasAlpha && BlueVariance < 50 && (RedVariance > 100 || GreenVariance > 100);
     public bool HasHighFrequencyAlpha => AlphaTransitionDensity > 0.25f && HasAlpha;

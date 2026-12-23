@@ -41,7 +41,7 @@ public partial class ApiController
     private readonly Lock _connectionStateLock = new();
     private readonly SemaphoreSlim _pairCallbackGate = new(1, 1);
     private long _pairEventRevision;
-    private long _snapshotEventRevision;
+    private List<(long Sequence, Func<Task> Apply)>? _pendingPairEvents;
 
     private void ExpirePairConnection()
     {
@@ -51,6 +51,7 @@ public partial class ApiController
             _pairConnectionCts.Cancel();
             _pairConnectionCts.Dispose();
             _pairConnectionCts = new();
+            _pendingPairEvents = null;
             _manifestResolutionsInFlight.Clear();
             _inboundDispatcher.ExpireConnection();
             _pairManager.SuspendSynchronisation();
@@ -70,33 +71,58 @@ public partial class ApiController
         if (payload is RoomMemberJoinedDto or RoomMemberLeftDto)
             return _sessionResumeState.RouteAsync(payload, () => handler(payload), coveredByPairSnapshot: false);
         var revision = Interlocked.Increment(ref _pairEventRevision);
-        var generation = _inboundDispatcher.Generation;
-        return _sessionResumeState.RouteAsync(payload, async () =>
+        var (generation, token) = CapturePairConnection();
+        Task Apply() => _sessionResumeState.RouteAsync(payload, () =>
         {
-            await _pairCallbackGate.WaitAsync().ConfigureAwait(false);
-            try
+            if (generation != _inboundDispatcher.Generation) return Task.CompletedTask;
+            if (payload is ManifestNotificationDto manifest && revision != Volatile.Read(ref _pairEventRevision))
             {
-                if (generation != _inboundDispatcher.Generation || revision <= _snapshotEventRevision) return;
-                if (payload is ManifestNotificationDto manifest && revision != Volatile.Read(ref _pairEventRevision))
-                {
-                    if (_chatPairStateReady)
-                        _ = _backgroundTasks.Run(() => RequestPairManifest(manifest.User), nameof(RequestPairManifest));
-                    return;
-                }
-                await handler(payload).ConfigureAwait(false);
+                if (_chatPairStateReady)
+                    _ = _backgroundTasks.Run(() => RequestPairManifest(manifest.User), nameof(RequestPairManifest));
+                return Task.CompletedTask;
             }
-            finally { _pairCallbackGate.Release(); }
+            return handler(payload);
         });
+
+        lock (_connectionStateLock)
+        {
+            if (generation != _inboundDispatcher.Generation) return Task.CompletedTask;
+            if (_pendingPairEvents != null)
+            {
+                if (payload is ManifestNotificationDto)
+                    return _sessionResumeState.RouteAsync(payload, static () => Task.CompletedTask);
+                _pendingPairEvents.Add((payload.SessionSequence, Apply));
+                return Task.CompletedTask;
+            }
+        }
+        return ApplyPairEventAsync(Apply, token);
+    }
+
+    private async Task ApplyPairEventAsync(Func<Task> apply, CancellationToken token)
+    {
+        await _pairCallbackGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (!token.IsCancellationRequested) await apply().ConfigureAwait(false);
+        }
+        finally { _pairCallbackGate.Release(); }
     }
 
     private async Task<bool> TryResumeSessionAsync(ConnectionDto connection)
     {
+        CancellationToken token;
+        lock (_connectionStateLock)
+        {
+            _sessionGraceFlight.Cancel();
+            token = _pairConnectionCts.Token;
+        }
         if (string.IsNullOrEmpty(connection.SessionId)
             || !string.Equals(_sessionResumeState.SessionId, connection.SessionId, StringComparison.Ordinal))
         {
             _sessionResumeState.AbandonBuffer();
             _sessionResumeState.Establish(connection.SessionId);
             var boundary = await SessionResume(new SessionResumeRequestDto { SessionId = connection.SessionId }).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             _sessionResumeState.BeginFullResync(connection.SessionId, boundary.ReplayThrough);
             return false;
         }
@@ -104,6 +130,7 @@ public partial class ApiController
         Logger.LogDebug("Resuming session");
         ServerState = ConnectionServerState.Resuming;
         var response = await SessionResume(_sessionResumeState.CreateRequest()).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
         if (response.Result != SessionResumeResult.Resumed)
         {
             ServerState = ConnectionServerState.Connected;
@@ -115,13 +142,14 @@ public partial class ApiController
         {
             await _sessionResumeState.CompleteAsync(response, ApplyReplayEventAsync).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!token.IsCancellationRequested)
         {
             Logger.LogWarning(ex, "Session replay failed; requesting full re-sync");
             _sessionResumeState.BeginFullResync(connection.SessionId, response.ReplayThrough);
             ServerState = ConnectionServerState.Connected;
             return false;
         }
+        token.ThrowIfCancellationRequested();
         Logger.LogDebug("Session replay completed");
         ServerState = ConnectionServerState.Connected;
         return true;

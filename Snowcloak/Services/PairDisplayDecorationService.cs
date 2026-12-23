@@ -150,8 +150,7 @@ public sealed partial class PairDisplayDecorationService : DisposableMediatorSub
             .ToDictionary(pair => (ulong)pair.PlayerCharacterId);
 
         var availableForPairing = usePairingHighlights
-            ? _pairRequestService.GetAvailabilityFilterSnapshot()
-                .Accepted
+            ? _pairRequestService.AvailableIdents
                 .Select(id => (Player: _dalamudUtil.FindPlayerByNameHash(id), Ident: id))
                 .Where(candidate => candidate.Player.EntityId != 0)
                 .ToDictionary(candidate => (ulong)candidate.Player.EntityId, candidate => candidate.Ident)

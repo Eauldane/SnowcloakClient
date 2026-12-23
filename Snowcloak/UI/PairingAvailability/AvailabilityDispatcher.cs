@@ -45,7 +45,18 @@ public sealed class AvailabilityDispatcher : IDispatcher
         switch (intent)
         {
             case SendPairRequestIntent send:
-                Run(() => _pairRequestService.SendPairRequestAsync(send.Ident));
+                Run(() => _pairRequestService.SendPairRequestAsync(send.Ident,
+                    send.Introduction == null ? null : new() { Description = send.Introduction }));
+                break;
+            case WithdrawRequestIntent withdraw:
+                Run(() => _pairRequestService.WithdrawAsync(withdraw.Id));
+                break;
+            case ReportRequesterIntent requester:
+                _mediator.Publish(new OpenReportPopupMessage(new(requester.Uid), requester.Ident,
+                    Snowcloak.API.Data.Enum.ProfileVisibility.Public, 0, Snowcloak.API.Data.Enum.ProfileReportSurface.User));
+                break;
+            case StopTemporaryPairIntent stop:
+                Run(() => _pairRequestService.Temporary.StopPairAsync(stop.PairId));
                 break;
             case ViewProfileIntent view:
                 Run(() => _pairRequestService.RequestProfileAsync(view.Ident));
@@ -83,7 +94,7 @@ public sealed class AvailabilityDispatcher : IDispatcher
                 Run(RefreshAsync);
                 break;
             case RespondPairRequestIntent response:
-                Run(() => _pairRequestService.RespondAsync(response.RequestId, response.Accepted));
+                Run(() => _pairRequestService.RespondAsync(response.RequestId, response.Accepted, duration: response.Duration));
                 break;
             case BlockPairRequesterIntent block:
                 Run(() => _pairRequestService.BlockRequesterAsync(block.RequestId, block.Uid));

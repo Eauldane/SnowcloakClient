@@ -32,6 +32,7 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
     private int _disposed;
     private string _lastDataHash = string.Empty;
     private long _lastResourceRevision;
+    private HashSet<string>? _pendingTextureSizes;
 
     public AnalysisEngine(
         ILogger logger,
@@ -64,19 +65,44 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         Volatile.Write(ref _activeAnalysisGeneration, 0);
     }
 
+    public void RequestTextureSizes(IEnumerable<string> paths)
+    {
+        lock (_analysisLock)
+        {
+            var pending = paths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (_pendingTextureSizes != null) pending.UnionWith(_pendingTextureSizes);
+            _pendingTextureSizes = pending;
+        }
+    }
+
     public void QueueBaseAnalysis(CharacterData charaData, AnalysisFileSource source)
     {
         var scope = _baseAnalysisFlight.Begin();
+        HashSet<string>? textures;
+        lock (_analysisLock)
+        {
+            if (source != AnalysisFileSource.NativeResources) _pendingTextureSizes = null;
+            textures = _pendingTextureSizes;
+        }
         _ = _backgroundTasks.Run(async () =>
         {
             using (scope)
             {
                 await BaseAnalysis(charaData, source, scope.Token).ConfigureAwait(false);
+                if (textures == null) return;
+                scope.Token.ThrowIfCancellationRequested();
+                await ComputeAnalysis(print: false, texturePaths: textures).ConfigureAwait(false);
+                lock (_analysisLock)
+                {
+                    if (!scope.Token.IsCancellationRequested && _pendingTextureSizes == textures)
+                        _pendingTextureSizes = null;
+                }
             }
         }, nameof(BaseAnalysis));
     }
 
-    public async Task ComputeAnalysis(bool print = true, bool recalculate = false, Action? beforePublish = null)
+    public async Task ComputeAnalysis(bool print = true, bool recalculate = false, Action? beforePublish = null,
+        HashSet<string>? texturePaths = null)
     {
         LogCalculatingAnalysis(_logger);
 
@@ -88,7 +114,8 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         {
             var cancelToken = scope.Token;
             var snapshot = GetLastAnalysisSnapshot();
-            var allFiles = snapshot.Files.ToList();
+            var allFiles = texturePaths == null ? snapshot.Files.ToList()
+                : snapshot.Files.Where(file => file.FilePaths.Any(texturePaths.Contains)).ToList();
 
             if (allFiles.Exists(file => !file.IsComputed || recalculate))
             {
@@ -179,6 +206,7 @@ internal sealed partial class AnalysisEngine : IDisposable, IAsyncDisposable
         {
             _lastAnalysis = AnalysisSnapshot.Empty;
             _lastDataHash = string.Empty;
+            _pendingTextureSizes = null;
         }
     }
 

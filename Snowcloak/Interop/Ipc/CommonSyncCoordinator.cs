@@ -18,12 +18,13 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         public required string Token { get; init; }
         public required string Name { get; init; }
         public required ProviderManifest Manifest { get; init; }
-        public required ICallGateSubscriber<string, ulong, byte[], object> Completed { get; init; }
-        public required Action<string, ulong, byte[]> OnCompleted { get; init; }
+        public required ICallGateSubscriber<string, string, ulong, byte[], object> Completed { get; init; }
+        public required Action<string, string, ulong, byte[]> OnCompleted { get; init; }
         public required ICallGateSubscriber<object> Disposed { get; init; }
         public required Action OnDisposed { get; init; }
     }
     private readonly IDalamudPluginInterface _plugin;
+    internal readonly ICallGateSubscriber<string[], string[], Action<string, int, float>, CancellationToken, Task<int>> ConvertModTextures;
     private readonly IFramework _framework;
     private readonly IObjectTable _objects;
     private readonly SnowMediator _mediator;
@@ -51,7 +52,7 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     private readonly Dictionary<(string Token, string Lease), PendingRelease> _releases = [];
     private readonly Dictionary<ushort, (nint Address, ulong Id, ulong Generation)> _actors = [];
     private readonly List<Action> _unregister = [];
-    private readonly ICallGateProvider<object> _initialized, _disposedEvent;
+    private CoordinatorNetwork Network { get; }
     private ulong _generation, _request;
     private volatile bool _disposed;
     private volatile bool _discoveryComplete;
@@ -63,19 +64,30 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     public CommonSyncCoordinator(IDalamudPluginInterface plugin, IFramework framework, IObjectTable objects, SnowMediator mediator, ILogger<CommonSyncCoordinator> logger)
     {
         _plugin = plugin; _framework = framework; _objects = objects; _mediator = mediator; _logger = logger;
-        _initialized = plugin.GetIpcProvider<object>("CommonSync.Initialized.V1");
-        _disposedEvent = plugin.GetIpcProvider<object>("CommonSync.Disposed.V1");
-        var version = plugin.GetIpcProvider<(int, int)>("CommonSync.ApiVersion.V1"); version.RegisterFunc(() => (1, 0)); _unregister.Add(version.UnregisterFunc);
-        var generation = plugin.GetIpcProvider<ushort, ulong>("CommonSync.GetActorGeneration.V1"); generation.RegisterFunc(ActorGeneration); _unregister.Add(generation.UnregisterFunc);
-        var register = plugin.GetIpcProvider<string, string, string>("CommonSync.RegisterProvider.V1"); register.RegisterFunc(Register); _unregister.Add(register.UnregisterFunc);
-        var unregister = plugin.GetIpcProvider<string, string>("CommonSync.UnregisterProvider.V1"); unregister.RegisterFunc(Unregister); _unregister.Add(unregister.UnregisterFunc);
-        var status = plugin.GetIpcProvider<string, string>("CommonSync.GetProviderStatus.V1"); status.RegisterFunc(Status); _unregister.Add(status.UnregisterFunc);
-        var changed = plugin.GetIpcProvider<string, ushort, ulong, byte[], object>("CommonSync.ProviderChanged.V1"); changed.RegisterAction(Changed); _unregister.Add(changed.UnregisterAction);
-        framework.Update += Update;
+        ConvertModTextures = plugin.GetIpcSubscriber<string[], string[], Action<string, int, float>, CancellationToken, Task<int>>("Weave.ConvertModTextures.V2");
+        Network = new(plugin, "Snowcloak",
+            error => logger.LogWarning(error, "CommonSync discovery failed"));
+        var prefix = Network.Id.Prefix;
+        try
+        {
+            var version = plugin.GetIpcProvider<(int, int)>($"{prefix}.ApiVersion.V1"); version.RegisterFunc(() => (1, 0)); _unregister.Add(version.UnregisterFunc);
+            var generation = plugin.GetIpcProvider<ushort, ulong>($"{prefix}.GetActorGeneration.V1"); generation.RegisterFunc(ActorGeneration); _unregister.Add(generation.UnregisterFunc);
+            var register = plugin.GetIpcProvider<string, string, string>($"{prefix}.RegisterProvider.V1"); register.RegisterFunc(Register); _unregister.Add(register.UnregisterFunc);
+            var unregister = plugin.GetIpcProvider<string, string>($"{prefix}.UnregisterProvider.V1"); unregister.RegisterFunc(Unregister); _unregister.Add(unregister.UnregisterFunc);
+            var status = plugin.GetIpcProvider<string, string>($"{prefix}.GetProviderStatus.V1"); status.RegisterFunc(Status); _unregister.Add(status.UnregisterFunc);
+            var changed = plugin.GetIpcProvider<string, ushort, ulong, byte[], object>($"{prefix}.ProviderChanged.V1"); changed.RegisterAction(Changed); _unregister.Add(changed.UnregisterAction);
+            framework.Update += Update;
+        }
+        catch
+        {
+            DisposeCore();
+            throw;
+        }
         framework.RunOnFrameworkThread(() =>
         {
             if (_disposed) return;
-            try { _initialized.SendMessage(); }
+            try { Network.Start(); }
+            catch { DisposeCore(); throw; }
             finally { _discoveryComplete = true; }
         });
     }
@@ -109,18 +121,21 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
             Validate(name, manifest);
             if (_providers.Values.Any(p => p.Manifest.IpcPrefix == manifest.IpcPrefix)) return Result(false, "DuplicateProvider");
             var prefix = manifest.IpcPrefix;
-            if (!_plugin.GetIpcSubscriber<ushort, ulong, byte[], byte[]>($"{prefix}.Capture.V1").HasFunction
-                || !_plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{prefix}.Apply.V1").HasFunction
-                || !_plugin.GetIpcSubscriber<string, byte[]>($"{prefix}.Release.V1").HasFunction
-                || manifest.ResourceExchange == 1 && (!_plugin.GetIpcSubscriber<ushort, ulong, byte[]>($"{prefix}.CaptureResources.V1").HasFunction
-                    || !_plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{prefix}.BindResources.V1").HasFunction
-                    || !_plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{prefix}.RequestRedraw.V1").HasFunction))
+            if (!_plugin.GetIpcSubscriber<string, ushort, ulong, byte[], byte[]>($"{prefix}.Capture.V1").HasFunction
+                || !_plugin.GetIpcSubscriber<string, ushort, ulong, string, byte[], byte[]>($"{prefix}.Apply.V1").HasFunction
+                || !_plugin.GetIpcSubscriber<string, string, byte[]>($"{prefix}.Release.V1").HasFunction
+                || manifest.ResourceExchange == 1 && (!_plugin.GetIpcSubscriber<string, ushort, ulong, byte[]>($"{prefix}.CaptureResources.V1").HasFunction
+                    || !_plugin.GetIpcSubscriber<string, ushort, ulong, string, byte[], byte[]>($"{prefix}.BindResources.V1").HasFunction
+                    || !_plugin.GetIpcSubscriber<string, ushort, ulong, string, ulong, byte[]>($"{prefix}.RequestRedraw.V1").HasFunction))
                 return Result(false, "EndpointUnavailable");
-            if (manifest.GposeActors == 1 && (!_plugin.GetIpcSubscriber<ulong, byte[]>($"{prefix}.SpawnActor.V1").HasFunction
-                || !_plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{prefix}.DespawnActor.V1").HasFunction)) return Result(false, "EndpointUnavailable");
+            if (manifest.GposeActors == 1 && (!_plugin.GetIpcSubscriber<string, ulong, byte[]>($"{prefix}.SpawnActor.V1").HasFunction
+                || !_plugin.GetIpcSubscriber<string, ushort, ulong, string, ulong, byte[]>($"{prefix}.DespawnActor.V1").HasFunction)) return Result(false, "EndpointUnavailable");
             var token = Guid.NewGuid().ToString("N");
-            var completed = _plugin.GetIpcSubscriber<string, ulong, byte[], object>($"{prefix}.ApplicationCompleted.V1");
-            Action<string, ulong, byte[]> onCompleted = (lease, request, bytes) => Complete(token, lease, request, bytes);
+            var completed = _plugin.GetIpcSubscriber<string, string, ulong, byte[], object>($"{prefix}.ApplicationCompleted.V1");
+            Action<string, string, ulong, byte[]> onCompleted = (registration, lease, request, bytes) =>
+            {
+                if (registration == token) Complete(token, lease, request, bytes);
+            };
             var disposed = _plugin.GetIpcSubscriber<object>($"{prefix}.Disposed.V1"); Action onDisposed = () => Unregister(token);
             completed.Subscribe(onCompleted); disposed.Subscribe(onDisposed);
             _providers.TryAdd(token, new() { Token = token, Name = name, Manifest = manifest, Completed = completed, OnCompleted = onCompleted, Disposed = disposed, OnDisposed = onDisposed });
@@ -286,25 +301,25 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
         }
     }
     public byte[] Apply(Provider p, ushort index, ulong generation, string lease, LocalApply apply)
-        => _plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Apply.V1").InvokeFunc(index, generation, lease, ProviderCodec.Encode(apply));
+        => _plugin.GetIpcSubscriber<string, ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Apply.V1").InvokeFunc(p.Token, index, generation, lease, ProviderCodec.Encode(apply));
     public byte[] Bind(Provider p, ushort index, ulong generation, string lease, LocalResourceBinding binding)
-        => _plugin.GetIpcSubscriber<ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.BindResources.V1").InvokeFunc(index, generation, lease, ProviderCodec.Encode(binding));
+        => _plugin.GetIpcSubscriber<string, ushort, ulong, string, byte[], byte[]>($"{p.Manifest.IpcPrefix}.BindResources.V1").InvokeFunc(p.Token, index, generation, lease, ProviderCodec.Encode(binding));
     public byte[] Redraw(Provider p, ushort index, ulong generation, string lease, ulong request)
-        => _plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.RequestRedraw.V1").InvokeFunc(index, generation, lease, request);
-    public byte[] Release(Provider p, string lease) => _plugin.GetIpcSubscriber<string, byte[]>($"{p.Manifest.IpcPrefix}.Release.V1").InvokeFunc(lease);
+        => _plugin.GetIpcSubscriber<string, ushort, ulong, string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.RequestRedraw.V1").InvokeFunc(p.Token, index, generation, lease, request);
+    public byte[] Release(Provider p, string lease) => _plugin.GetIpcSubscriber<string, string, byte[]>($"{p.Manifest.IpcPrefix}.Release.V1").InvokeFunc(p.Token, lease);
     public CaptureResult Capture(Provider p, ushort index, ulong generation, ushort[]? modules = null)
-        => ProviderCodec.DecodeCapture(_plugin.GetIpcSubscriber<ushort, ulong, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Capture.V1").InvokeFunc(index, generation, ProviderCodec.EncodeModuleIds(modules == null ? [1, 2, 3, 4, 5] : modules.ToImmutableArray())));
+        => ProviderCodec.DecodeCapture(_plugin.GetIpcSubscriber<string, ushort, ulong, byte[], byte[]>($"{p.Manifest.IpcPrefix}.Capture.V1").InvokeFunc(p.Token, index, generation, ProviderCodec.EncodeModuleIds(modules == null ? [1, 2, 3, 4, 5] : modules.ToImmutableArray())));
     public LocalResourceCapture CaptureResources(Provider p, ushort index, ulong generation)
-        => ProviderCodec.DecodeResources(_plugin.GetIpcSubscriber<ushort, ulong, byte[]>($"{p.Manifest.IpcPrefix}.CaptureResources.V1").InvokeFunc(index, generation));
+        => ProviderCodec.DecodeResources(_plugin.GetIpcSubscriber<string, ushort, ulong, byte[]>($"{p.Manifest.IpcPrefix}.CaptureResources.V1").InvokeFunc(p.Token, index, generation));
     internal string[]? GetInstalledResourcePaths(Provider provider)
     {
-        var catalog = _plugin.GetIpcSubscriber<string[]?>($"{provider.Manifest.IpcPrefix}.GetInstalledResourcePaths.V1");
-        return catalog.HasFunction ? catalog.InvokeFunc() : [];
+        var catalog = _plugin.GetIpcSubscriber<string, string[]?>($"{provider.Manifest.IpcPrefix}.GetInstalledResourcePaths.V1");
+        return catalog.HasFunction ? catalog.InvokeFunc(provider.Token) : [];
     }
     public LocalActorResult Spawn(Provider p, ulong request)
-        => ActorOperationCodec.Decode(_plugin.GetIpcSubscriber<ulong, byte[]>($"{p.Manifest.IpcPrefix}.SpawnActor.V1").InvokeFunc(request));
+        => ActorOperationCodec.Decode(_plugin.GetIpcSubscriber<string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.SpawnActor.V1").InvokeFunc(p.Token, request));
     public byte[] Despawn(Provider p, ushort index, ulong generation, string operation, ulong request)
-        => _plugin.GetIpcSubscriber<ushort, ulong, string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.DespawnActor.V1").InvokeFunc(index, generation, operation, request);
+        => _plugin.GetIpcSubscriber<string, ushort, ulong, string, ulong, byte[]>($"{p.Manifest.IpcPrefix}.DespawnActor.V1").InvokeFunc(p.Token, index, generation, operation, request);
     public nint ActorAddress(ushort index, ulong generation) => ActorGeneration(index) == generation ? _objects[index]?.Address ?? nint.Zero : nint.Zero;
     private void Update(IFramework framework)
     {
@@ -320,8 +335,7 @@ public sealed class CommonSyncCoordinator : IAsyncDisposable
     {
         if (_disposed) return; _disposed = true;
         _framework.Update -= Update;
-        try { _disposedEvent.SendMessage(); }
-        catch (Exception error) { _logger.LogWarning(error, "CommonSync disposal notification failed"); }
+        Network.Dispose();
         foreach (var action in _unregister) action();
         _unregister.Clear();
         foreach (var token in _providers.Keys.ToArray()) Unregister(token);

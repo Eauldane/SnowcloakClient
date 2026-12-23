@@ -84,9 +84,11 @@ public sealed class GeneralSettingsPanel
         }
         foreach (var pair in _pairManager.GetTemporaryAppearancePairs())
         {
-            var grant = pair.TemporaryAppearance!.Grants.OrderByDescending(item => item.RemainingMs).FirstOrDefault();
-            var sourceLabel = grant?.Source == TemporaryAppearanceSourceKind.Alliance ? "alliance" : "party";
-            var remainingMs = grant == null ? 0 : _temporaryParty.GetRemainingLeaseMs(pair.UserData.UID, grant.Source);
+            var grant = pair.TemporaryAppearance!.Grants.Where(item => item.Source != TemporaryAppearanceSourceKind.Frostbrand)
+                .OrderByDescending(item => item.RemainingMs).FirstOrDefault();
+            if (grant == null) continue;
+            var sourceLabel = grant.Source == TemporaryAppearanceSourceKind.Alliance ? "alliance" : "party";
+            var remainingMs = _temporaryParty.GetRemainingLeaseMs(pair.UserData.UID, grant.Source);
             ImGui.PushID("temporary-party-" + pair.UserData.UID);
             ImGui.TextUnformatted($"{pair.GetNoteOrName() ?? pair.UserData.AliasOrUID} — {sourceLabel}, {remainingMs / 1000}s lease");
             ImGui.SameLine();
