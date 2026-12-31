@@ -115,49 +115,23 @@ public sealed partial class ModApplicator
         foreach (var change in CharacterDataChangeSet.GetOrderedChanges(changes))
         {
             LogProcessingChange(logger, change, kind);
-            if (change == PlayerChanges.Moodles && _domains != null)
+            if (IsPlayerScopedOptionalChange(change))
             {
-                charaData.StatusDisplaysData.TryGetValue(kind, out var statuses);
-                if (statuses == null && charaData.CommonSyncVersion < 3)
-                    statuses = AppearanceManifestCodec.OptionalDocument(SyncDomain.StatusDisplays, kind, StatusDisplaysSourceCodec.DecodeLegacy(charaData.MoodlesData));
-                await _domains.ApplyOptionalAsync(logger, _owner, handle, kind, SyncDomain.StatusDisplays, statuses, applicationId, token).ConfigureAwait(false);
+                try
+                {
+                    await ApplyOptionalChangeAsync(logger, handle, kind, change, charaData, appliedState, applicationId, token).ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    token.ThrowIfCancellationRequested();
+                    logger.LogWarning(error, "Skipping optional {Change} for {Kind} in application {ApplicationId}", change, kind, applicationId);
+                }
                 token.ThrowIfCancellationRequested();
                 continue;
             }
-            if (_commonSync && charaData.CommonSyncVersion >= 2 && change is PlayerChanges.Morphs or PlayerChanges.Positionals or PlayerChanges.Title or PlayerChanges.Pet)
-            {
-                var domain = change switch { PlayerChanges.Morphs => Snowcloak.API.CommonSync.SyncDomain.Morphs, PlayerChanges.Positionals => Snowcloak.API.CommonSync.SyncDomain.Positionals, PlayerChanges.Title => Snowcloak.API.CommonSync.SyncDomain.Title, _ => Snowcloak.API.CommonSync.SyncDomain.Pet };
-                var documents = change switch { PlayerChanges.Morphs => charaData.MorphsData, PlayerChanges.Positionals => charaData.PositionalsData, PlayerChanges.Title => charaData.TitleData, _ => charaData.PetData };
-                documents.TryGetValue(kind, out var document);
-                try { await _domains!.ApplyOptionalAsync(logger, _owner, handle, kind, domain, document, applicationId, token).ConfigureAwait(false); }
-                catch (CommonSyncUnsupportedException error) when (domain == SyncDomain.Pet)
-                {
-                    logger.LogWarning("Skipping pet data: {Reason}", error.Message);
-                }
-                token.ThrowIfCancellationRequested(); continue;
-            }
+
             switch (change)
             {
-                case PlayerChanges.Morphs:
-                    if (charaData.CustomizePlusData.TryGetValue(kind, out var customizePlusData))
-                    {
-                        appliedState.CustomizeIds[kind] = await _customize.SetBodyScaleAsync(handle.Address, customizePlusData).ConfigureAwait(false);
-                    }
-                    else if (appliedState.CustomizeIds.TryGetValue(kind, out var customizeId))
-                    {
-                        await _customize.RevertByIdAsync(customizeId).ConfigureAwait(false);
-                        appliedState.CustomizeIds.Remove(kind);
-                    }
-                    break;
-
-                case PlayerChanges.Positionals:
-                    await _heels.SetOffsetForPlayerAsync(handle.Address, charaData.HeelsData).ConfigureAwait(false);
-                    break;
-
-                case PlayerChanges.Title:
-                    await _honorific.SetTitleAsync(handle.Address, charaData.HonorificData).ConfigureAwait(false);
-                    break;
-
                 case PlayerChanges.Appearance:
                     if (_commonSync)
                     {
@@ -169,14 +143,6 @@ public sealed partial class ModApplicator
                     {
                         await _glamourer.ApplyAllAsync(logger, handle, glamourerData, applicationId, token).ConfigureAwait(false);
                     }
-                    break;
-
-                case PlayerChanges.Moodles:
-                    await _moodles.SetStatusAsync(handle.Address, charaData.MoodlesData).ConfigureAwait(false);
-                    break;
-
-                case PlayerChanges.Pet:
-                    await _petNames.SetPlayerData(handle.Address, charaData.PetNamesData).ConfigureAwait(false);
                     break;
 
                 case PlayerChanges.ForcedRedraw:
@@ -198,6 +164,55 @@ public sealed partial class ModApplicator
             token.ThrowIfCancellationRequested();
         }
         return unsupportedAppearance;
+    }
+
+    private async Task ApplyOptionalChangeAsync(ILogger logger, IGameObjectHandle handle, ObjectKind kind, PlayerChanges change,
+        CharacterData data, PairAppliedState appliedState, Guid applicationId, CancellationToken token)
+    {
+        if (_domains != null && (change == PlayerChanges.Moodles || data.CommonSyncVersion >= 2))
+        {
+            var (domain, documents) = change switch
+            {
+                PlayerChanges.Morphs => (SyncDomain.Morphs, data.MorphsData),
+                PlayerChanges.Positionals => (SyncDomain.Positionals, data.PositionalsData),
+                PlayerChanges.Title => (SyncDomain.Title, data.TitleData),
+                PlayerChanges.Moodles => (SyncDomain.StatusDisplays, data.StatusDisplaysData),
+                PlayerChanges.Pet => (SyncDomain.Pet, data.PetData),
+                _ => throw new ArgumentOutOfRangeException(nameof(change)),
+            };
+            documents.TryGetValue(kind, out var document);
+            if (domain == SyncDomain.StatusDisplays && document == null && data.CommonSyncVersion < 3)
+                document = AppearanceManifestCodec.OptionalDocument(domain, kind, StatusDisplaysSourceCodec.DecodeLegacy(data.MoodlesData));
+            await _domains.ApplyOptionalAsync(logger, _owner, handle, kind, domain, document, applicationId, token).ConfigureAwait(false);
+            return;
+        }
+
+        switch (change)
+        {
+            case PlayerChanges.Morphs:
+                if (data.CustomizePlusData.TryGetValue(kind, out var customizePlusData))
+                {
+                    appliedState.CustomizeIds[kind] = await _customize.SetBodyScaleAsync(handle.Address, customizePlusData).ConfigureAwait(false);
+                }
+                else if (appliedState.CustomizeIds.TryGetValue(kind, out var customizeId))
+                {
+                    await _customize.RevertByIdAsync(customizeId).ConfigureAwait(false);
+                    appliedState.CustomizeIds.Remove(kind);
+                }
+                break;
+            case PlayerChanges.Positionals:
+                await _heels.SetOffsetForPlayerAsync(handle.Address, data.HeelsData).ConfigureAwait(false);
+                break;
+            case PlayerChanges.Title:
+                await _honorific.SetTitleAsync(handle.Address, data.HonorificData).ConfigureAwait(false);
+                break;
+            case PlayerChanges.Moodles:
+                await _moodles.SetStatusAsync(handle.Address, data.MoodlesData).ConfigureAwait(false);
+                break;
+            case PlayerChanges.Pet:
+                await _petNames.SetPlayerData(handle.Address, data.PetNamesData).ConfigureAwait(false);
+                break;
+        }
     }
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Processing {change} for {kind}")]

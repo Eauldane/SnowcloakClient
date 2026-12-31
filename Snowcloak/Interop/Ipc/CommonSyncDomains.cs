@@ -95,6 +95,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             .SelectMany(p => p.Manifest.Domains.Where(d => ProviderPrefix(d.Id) == p.Manifest.IpcPrefix).Select(d => d.Id)).ToArray();
         _selectedAppearanceToken = coordinator.Find(AppearanceProvider, "appearance")?.Token;
         _selectedResourceToken = coordinator.Find(ResourceProvider, "resources")?.Token;
+        _optionalTokens = OptionalTokens();
         coordinator.ProvidersChanged += ProvidersChanged;
     }
 
@@ -103,10 +104,12 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         var appearance = _coordinator.Find(AppearanceProvider, "appearance")?.Token;
         var resources = _coordinator.Find(ResourceProvider, "resources")?.Token;
         var optional = OptionalTokens();
-        if (appearance == _selectedAppearanceToken && resources == _selectedResourceToken && optional == _optionalTokens) return;
+        var requiredChanged = !string.Equals(appearance, _selectedAppearanceToken, StringComparison.Ordinal)
+            || !string.Equals(resources, _selectedResourceToken, StringComparison.Ordinal);
+        if (!requiredChanged && string.Equals(optional, _optionalTokens, StringComparison.Ordinal)) return;
         _optionalTokens = optional;
         _selectedAppearanceToken = appearance; _selectedResourceToken = resources;
-        _mediator.Publish(new Snowcloak.Services.Mediator.CommonSyncProviderSelectionChangedMessage());
+        _mediator.Publish(new Snowcloak.Services.Mediator.CommonSyncProviderSelectionChangedMessage(requiredChanged));
     }
 
     public async Task SelectProvider(string domain, string prefix)
@@ -118,7 +121,8 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             _config.Update(config => { SetProvider(config, domain, prefix); });
             _selectedAppearanceToken = _coordinator.Find(AppearanceProvider, "appearance")?.Token;
             _selectedResourceToken = _coordinator.Find(ResourceProvider, "resources")?.Token;
-            _mediator.Publish(new Snowcloak.Services.Mediator.CommonSyncProviderSelectionChangedMessage());
+            _optionalTokens = OptionalTokens();
+            _mediator.Publish(new Snowcloak.Services.Mediator.CommonSyncProviderSelectionChangedMessage(domain is "appearance" or "resources"));
         }
         catch (Exception error) { _logger.LogError(error, "Provider selection failed"); }
         finally { _gate.Release(); }

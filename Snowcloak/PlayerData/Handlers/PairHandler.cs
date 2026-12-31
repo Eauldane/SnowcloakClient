@@ -61,7 +61,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
     private Task? _pairDownloadTask;
     private int _modRecoveryRetryAttempt;
     private int _modRecoveryRetryScheduled;
-    private int _requiredIpcRecoveryScheduled;
+    private int _ipcReapplyScheduled;
     private int _disposed;
 
     public PairHandler(ILogger<PairHandler> logger, Pair pair, PairAnalyzer pairAnalyzer,
@@ -128,19 +128,22 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
                 _charaHandler.Dispose();
                 _charaHandler = null;
             }
-            ScheduleRequiredIpcRecovery();
+            ScheduleIpcReapply();
         });
-        Mediator.Subscribe<CommonSyncProviderSelectionChangedMessage>(this, _ =>
+        Mediator.Subscribe<CommonSyncProviderSelectionChangedMessage>(this, message =>
         {
-            _appliedState.RequireModRecovery();
-            _appliedState.RedrawOnNextApplication = true;
-            ScheduleRequiredIpcRecovery();
+            if (message.RequiredProviderChanged)
+            {
+                _appliedState.RequireModRecovery();
+                _appliedState.RedrawOnNextApplication = true;
+            }
+            ScheduleIpcReapply();
         });
         Mediator.Subscribe<RequiredIpcAvailabilityChangedMessage>(this, message =>
         {
             if (message.IsAvailable)
             {
-                ScheduleRequiredIpcRecovery();
+                ScheduleIpcReapply();
             }
         });
         Mediator.Subscribe<ClassJobChangedMessage>(this, (msg) =>
@@ -414,9 +417,9 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         => ApplicationHoldPolicy.ShouldHoldForCombatOrPerformance(_configService.Current.HoldCombatApplication,
             _dalamudUtil.IsInCombatOrPerforming);
 
-    private void ScheduleRequiredIpcRecovery()
+    private void ScheduleIpcReapply()
     {
-        if (Interlocked.Exchange(ref _requiredIpcRecoveryScheduled, 1) != 0)
+        if (Interlocked.Exchange(ref _ipcReapplyScheduled, 1) != 0)
         {
             return;
         }
@@ -437,9 +440,9 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             }
             finally
             {
-                Volatile.Write(ref _requiredIpcRecoveryScheduled, 0);
+                Volatile.Write(ref _ipcReapplyScheduled, 0);
             }
-        }, nameof(ScheduleRequiredIpcRecovery));
+        }, nameof(ScheduleIpcReapply));
     }
 
     private void LogCharacterDataChanges(CharacterDataChangeSet changes)

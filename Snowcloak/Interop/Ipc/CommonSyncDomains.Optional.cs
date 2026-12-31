@@ -33,7 +33,7 @@ public sealed partial class CommonSyncDomains
                 foreach (var lease in _leases.Values.Where(lease => lease.KtisisEpoch.HasValue).ToArray())
                     await Release(lease).ConfigureAwait(false);
             _config.Update(config => config.EnableKtisisBrioInterop = enabled);
-            _mediator.Publish(new Snowcloak.Services.Mediator.CommonSyncProviderSelectionChangedMessage());
+            _mediator.Publish(new Snowcloak.Services.Mediator.CommonSyncProviderSelectionChangedMessage(RequiredProviderChanged: false));
         }
         catch (Exception error) { _logger.LogError(error, "Could not change Ktisis interop"); }
         finally { _gate.Release(); }
