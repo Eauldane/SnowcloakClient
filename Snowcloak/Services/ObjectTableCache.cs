@@ -10,7 +10,6 @@ using ElezenTools.Data;
 using ElezenTools.Data.Classes;
 using ElezenTools.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
-using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Microsoft.Extensions.Logging;
 using Snowcloak.Game.Interop;
 using Snowcloak.PlayerData.Handlers;
@@ -19,7 +18,6 @@ using Snowcloak.Core.PlayerData;
 using System.Globalization;
 using DalamudGameObject = Dalamud.Game.ClientState.Objects.Types.IGameObject;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
-using VisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 
 namespace Snowcloak.Services;
 
@@ -35,8 +33,6 @@ public sealed class ObjectTableCache
     private readonly HashSet<ulong> _capturedContentIds = [];
     private PlayerSnapshot _snapshot = new(new Dictionary<string, PlayerCharacterData>(StringComparer.Ordinal),
         new Dictionary<ulong, PlayerCharacterData>());
-    private nint _lastGlobalBlockAddress;
-    private string _lastGlobalBlockReason = string.Empty;
     private uint _classJobId;
 
     public ObjectTableCache(
@@ -51,7 +47,6 @@ public sealed class ObjectTableCache
         _blockedCharacterHandler = blockedCharacterHandler;
     }
 
-    public bool IsAnythingDrawing { get; private set; }
     public uint ClassJobId => _classJobId;
     public IReadOnlyDictionary<string, PlayerCharacterData> PlayerCharactersSnapshot => Volatile.Read(ref _snapshot).ByIdent;
     public IReadOnlyDictionary<ulong, PlayerCharacterData> PlayerCharactersByContentId => Volatile.Read(ref _snapshot).ByContentId;
@@ -61,32 +56,6 @@ public sealed class ObjectTableCache
         if (localPlayer != null)
         {
             _classJobId = localPlayer.ClassJob.RowId;
-        }
-    }
-
-    public void RefreshDrawingState(bool skipUpdate)
-    {
-        Service.EnsureOnFramework();
-        IsAnythingDrawing = false;
-
-        if (skipUpdate)
-        {
-            return;
-        }
-
-        for (var i = 0; i < _objectTable.Length; i++)
-        {
-            var address = _objectTable.GetObjectAddress(i);
-            if (address == nint.Zero)
-            {
-                continue;
-            }
-
-            CheckCharacterForDrawing(address);
-            if (IsAnythingDrawing)
-            {
-                break;
-            }
         }
     }
 
@@ -161,16 +130,6 @@ public sealed class ObjectTableCache
             }
         }
         Volatile.Write(ref _snapshot, new PlayerSnapshot(byIdent, byContentId));
-    }
-
-    public void FinishDrawingPass()
-    {
-        if (!IsAnythingDrawing && _lastGlobalBlockAddress != nint.Zero)
-        {
-            _logger.LogTrace("Global draw block: END => {address}", _lastGlobalBlockAddress.ToString("X", CultureInfo.InvariantCulture));
-            _lastGlobalBlockAddress = nint.Zero;
-            _lastGlobalBlockReason = string.Empty;
-        }
     }
 
     public IGameObject? CreateGameObject(IntPtr reference)
@@ -481,7 +440,7 @@ public sealed class ObjectTableCache
         {
             token.ThrowIfCancellationRequested();
             if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= timeOut)
-                throw new TimeoutException("The actor did not finish drawing.");
+                throw new DrawTimeoutException(TimeSpan.FromMilliseconds(timeOut), "The actor did not finish drawing.");
             await Task.Delay(250, token).ConfigureAwait(false);
         }
         token.ThrowIfCancellationRequested();
@@ -547,66 +506,6 @@ public sealed class ObjectTableCache
             && a.Level == b.Level
             && a.EffectiveLevel == b.EffectiveLevel
             && a.IsLevelSynced == b.IsLevelSynced;
-    }
-
-    private unsafe void CheckCharacterForDrawing(nint address)
-    {
-        var gameObj = (GameObject*)address;
-        if ((int)gameObj->ObjectKind != (int)ObjectKind.Pc)
-        {
-            return;
-        }
-
-        var drawObj = gameObj->DrawObject;
-        var isDrawing = false;
-        var isDrawingChanged = false;
-
-        if ((nint)drawObj != IntPtr.Zero)
-        {
-            isDrawing = gameObj->RenderFlags == VisibilityFlags.Model;
-            if (!isDrawing)
-            {
-                isDrawing = ((CharacterBase*)drawObj)->HasModelInSlotLoaded != 0;
-                if (!isDrawing)
-                {
-                    isDrawing = ((CharacterBase*)drawObj)->HasModelFilesInSlotLoaded != 0;
-                    if (isDrawing && (_lastGlobalBlockAddress != address
-                        || !string.Equals(_lastGlobalBlockReason, "HasModelFilesInSlotLoaded", StringComparison.Ordinal)))
-                    {
-                        _lastGlobalBlockAddress = address;
-                        _lastGlobalBlockReason = "HasModelFilesInSlotLoaded";
-                        isDrawingChanged = true;
-                    }
-                }
-                else
-                {
-                    if (_lastGlobalBlockAddress != address
-                        || !string.Equals(_lastGlobalBlockReason, "HasModelInSlotLoaded", StringComparison.Ordinal))
-                    {
-                        _lastGlobalBlockAddress = address;
-                        _lastGlobalBlockReason = "HasModelInSlotLoaded";
-                        isDrawingChanged = true;
-                    }
-                }
-            }
-            else
-            {
-                if (_lastGlobalBlockAddress != address
-                    || !string.Equals(_lastGlobalBlockReason, "RenderFlags", StringComparison.Ordinal))
-                {
-                    _lastGlobalBlockAddress = address;
-                    _lastGlobalBlockReason = "RenderFlags";
-                    isDrawingChanged = true;
-                }
-            }
-        }
-
-        if (isDrawingChanged)
-        {
-            _logger.LogTrace("Global draw block: START => {address} ({reason})", address.ToString("X", CultureInfo.InvariantCulture), _lastGlobalBlockReason);
-        }
-
-        IsAnythingDrawing |= isDrawing;
     }
 
     private readonly record struct PlayerInfo(PlayerCharacterData Character, string Hash);

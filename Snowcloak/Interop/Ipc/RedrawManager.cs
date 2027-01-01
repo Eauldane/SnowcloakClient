@@ -59,7 +59,8 @@ public sealed class RedrawManager : IDisposable
     private async Task RunPenumbraRedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, Action<ICharacter> action, CancellationToken token)
     {
         var disposalToken = _disposalCts.Token;
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var drawTimeout = TimeSpan.FromSeconds(15);
+        using var timeout = new CancellationTokenSource(drawTimeout);
         _snowMediator.Publish(new PenumbraStartRedrawMessage(handler.Address));
 
         try
@@ -83,7 +84,7 @@ public sealed class RedrawManager : IDisposable
         }
         catch (OperationCanceledException error) when (timeout.IsCancellationRequested && !token.IsCancellationRequested && !disposalToken.IsCancellationRequested)
         {
-            throw new TimeoutException("The actor did not finish drawing within 15 seconds. Redraw the actor and try again.", error);
+            throw new DrawTimeoutException(drawTimeout, "The actor did not finish drawing within 15 seconds. Redraw the actor and try again.", error);
         }
         finally
         {

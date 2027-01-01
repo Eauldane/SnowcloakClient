@@ -5,6 +5,8 @@ using Penumbra.Api.IpcSubscribers;
 using Snowcloak.Configuration.Models;
 using Snowcloak.PlayerData.Handlers;
 using Snowcloak.Services;
+using Snowcloak.Services.Events;
+using ObjectKind = Snowcloak.API.Data.Enum.ObjectKind;
 using Snowcloak.Services.Mediator;
 using System.Diagnostics;
 
@@ -118,7 +120,8 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         CheckAPI();
         CheckModDirectory();
 
-        Mediator.Subscribe<PenumbraRedrawCharacterMessage>(this, msg => InvokeRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose));
+        Mediator.Subscribe<PenumbraRedrawCharacterMessage>(this, msg => InvokeRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose,
+            () => LogPlayerRedraw(msg.Character.Name.TextValue, "animation sync")));
     }
 
     public IpcStatus Status { get; private set; } = IpcStatus.Missing(IpcName, IpcRole.Required, SupportedCapabilities, RequiredVersion);
@@ -193,14 +196,14 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         if (result != PenumbraApiEc.Success) throw new InvalidOperationException($"Resource assignment was rejected: {result}.");
     });
 
-    public async Task RedrawCommonSyncAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, CancellationToken token, Func<bool> isCurrent)
+    public async Task RedrawCommonSyncAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, Action? onRedraw, CancellationToken token, Func<bool> isCurrent)
     {
         if (!APIAvailable || _dalamudUtil.IsZoning) throw new InvalidOperationException("Resource redraw is unavailable.");
         await _redrawManager.RunWithRedrawSlotAsync(logger, (GameObjectHandler)handler, applicationId, actor =>
         {
             token.ThrowIfCancellationRequested();
             if (!isCurrent()) throw new InvalidOperationException("Resource redraw actor changed.");
-            InvokeRedraw(actor.ObjectIndex, RedrawType.Redraw);
+            InvokeRedraw(actor.ObjectIndex, RedrawType.Redraw, onRedraw);
         }, token).ConfigureAwait(false);
     }
 
@@ -272,7 +275,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
             var gameObject = await _dalamudUtil.CreateGameObjectAsync(await _dalamudUtil.GetPlayerPointerAsync().ConfigureAwait(false)).ConfigureAwait(false);
             if (gameObject != null)
             {
-                InvokeRedraw(gameObject.ObjectIndex, RedrawType.Redraw);
+                InvokeRedraw(gameObject.ObjectIndex, RedrawType.Redraw, () => LogPlayerRedraw("Self", "textures converted"));
             }
         }).ConfigureAwait(false);
     }
@@ -336,7 +339,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         return _penumbraGetMetaManipulations.Invoke();
     }
 
-    public async Task RedrawAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, CancellationToken token)
+    public async Task RedrawAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, Action? onRedraw, CancellationToken token)
     {
         using var restoreAdmission = Snowcloak.Core.EnvironmentSnapshots.SnapshotExclusion.Enter(token);
         token = restoreAdmission.Token;
@@ -346,7 +349,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
         {
             logger.LogDebug("[{appid}] Calling redraw on {backend}", applicationId, _backend);
             var started = Stopwatch.GetTimestamp();
-            InvokeRedraw(chara.ObjectIndex, RedrawType.Redraw);
+            InvokeRedraw(chara.ObjectIndex, RedrawType.Redraw, onRedraw);
             WarnIfSlow(logger, "RedrawObject", started, 1);
         }, token).ConfigureAwait(false);
     }
@@ -456,7 +459,10 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
     private static partial void LogSlowFrameworkDispatch(ILogger logger, string operation, double totalMs,
         double invocationMs, double queueAndContinuationMs, int itemCount);
 
-    private void InvokeRedraw(int? objectIndex, RedrawType setting)
+    private void LogPlayerRedraw(string character, string reason)
+        => _snowMediator.Publish(new EventMessage(Event.Redraw(character, null, nameof(IpcCallerPenumbra), ObjectKind.Player, reason)));
+
+    private void InvokeRedraw(int? objectIndex, RedrawType setting, Action? onRedraw)
     {
         if (objectIndex == null)
         {
@@ -465,6 +471,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
 
         if (_backend == ModBackend.Penumbra)
         {
+            onRedraw?.Invoke();
             _penumbraRedraw.Invoke(objectIndex.Value, setting);
         }
     }
@@ -498,7 +505,7 @@ public sealed partial class IpcCallerPenumbra : DisposableMediatorSubscriberBase
             Status = IpcStatus.Available(IpcName, IpcRole.Required, SupportedCapabilities, Status.Version);
             ModDirectory = _penumbraResolveModDir.Invoke();
             _snowMediator.Publish(new PenumbraInitializedMessage());
-            InvokeRedraw(0, RedrawType.Redraw);
+            InvokeRedraw(0, RedrawType.Redraw, () => LogPlayerRedraw("Self", "Penumbra initialized"));
         }
     }
 }

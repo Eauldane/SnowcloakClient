@@ -279,6 +279,11 @@ internal sealed class CharacterReverter
 
     private async Task RevertCustomizationDataAsync(ObjectKind objectKind, string name, Guid applicationId, CancellationToken cancelToken)
     {
+        Task RedrawIfLegacyAsync(GameObjectHandler target)
+            => _appliedState.CachedData?.CommonSyncVersion >= 1 ? Task.CompletedTask
+                : _ipcManager.Penumbra.RedrawAsync(Logger, target, applicationId,
+                    () => _handler.LogRedraw(objectKind, "restoring original appearance"), cancelToken);
+
         nint address = await Service.RunOnFrameworkAsync(() => GetLiveRevertAddress(ObjectKind.Player, cancelToken)).ConfigureAwait(false);
         if (address == nint.Zero) return;
 
@@ -302,7 +307,7 @@ internal sealed class CharacterReverter
             Logger.LogDebug("Restoring Customization and Equipment for {alias}/{name}", Pair.UserData.AliasOrUID, name);
             if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
             tempHandler.CompareNameAndThrow(name);
-            if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+            await RedrawIfLegacyAsync(tempHandler).ConfigureAwait(false);
             tempHandler.CompareNameAndThrow(name);
             Logger.LogDebug("Restoring Heels for {alias}/{name}", Pair.UserData.AliasOrUID, name);
             await RunLiveCleanupAsync(address, () => _ipcManager.Heels.RestoreOffsetForPlayerAsync(address)).ConfigureAwait(false);
@@ -327,7 +332,7 @@ internal sealed class CharacterReverter
                 await RunLiveCleanupAsync(address, () => _ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
                 using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.MinionOrMount, () => GetLiveRevertAddress(objectKind, cancelToken), isWatched: false).ConfigureAwait(false);
                 if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
-                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                await RedrawIfLegacyAsync(tempHandler).ConfigureAwait(false);
             }
         }
         else if (objectKind == ObjectKind.Pet)
@@ -338,7 +343,7 @@ internal sealed class CharacterReverter
                 await RunLiveCleanupAsync(address, () => _ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
                 using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Pet, () => GetLiveRevertAddress(objectKind, cancelToken), isWatched: false).ConfigureAwait(false);
                 if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
-                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                await RedrawIfLegacyAsync(tempHandler).ConfigureAwait(false);
             }
         }
         else if (objectKind == ObjectKind.Companion)
@@ -349,7 +354,7 @@ internal sealed class CharacterReverter
                 await RunLiveCleanupAsync(address, () => _ipcManager.CustomizePlus.RevertByIdAsync(customizeId)).ConfigureAwait(false);
                 using GameObjectHandler tempHandler = await _gameObjectHandlerFactory.Create(ObjectKind.Companion, () => GetLiveRevertAddress(objectKind, cancelToken), isWatched: false).ConfigureAwait(false);
                 if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Glamourer.RevertAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
-                if (_appliedState.CachedData?.CommonSyncVersion is not (>= 1)) await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, cancelToken).ConfigureAwait(false);
+                await RedrawIfLegacyAsync(tempHandler).ConfigureAwait(false);
             }
         }
     }

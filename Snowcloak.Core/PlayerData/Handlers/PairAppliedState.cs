@@ -7,7 +7,7 @@ namespace Snowcloak.PlayerData.Handlers;
 public sealed class PairAppliedState
 {
     private readonly object _modRecoverySync = new();
-    private bool _forceApplyMods;
+    private string? _modRecoveryReason;
     private int _modRecoveryGeneration;
 
     public CharacterData? CachedData { get; set; }
@@ -21,27 +21,27 @@ public sealed class PairAppliedState
         {
             lock (_modRecoverySync)
             {
-                return _forceApplyMods;
+                return _modRecoveryReason != null;
             }
         }
     }
-    public bool RedrawOnNextApplication { get; set; }
+    public string? PendingRedrawReason { get; set; }
     public bool HasPlayerScopedOptionalDataApplied { get; set; }
 
-    public void RequireModRecovery()
+    public void RequireModRecovery(string reason)
     {
         lock (_modRecoverySync)
         {
-            _forceApplyMods = true;
+            _modRecoveryReason = reason;
             _modRecoveryGeneration++;
         }
     }
 
-    public int CaptureModRecoveryGeneration()
+    public (int Generation, string? Reason) CaptureModRecovery()
     {
         lock (_modRecoverySync)
         {
-            return _forceApplyMods ? _modRecoveryGeneration : 0;
+            return _modRecoveryReason == null ? default : (_modRecoveryGeneration, _modRecoveryReason);
         }
     }
 
@@ -54,9 +54,9 @@ public sealed class PairAppliedState
 
         lock (_modRecoverySync)
         {
-            if (_forceApplyMods && _modRecoveryGeneration == generation)
+            if (_modRecoveryReason != null && _modRecoveryGeneration == generation)
             {
-                _forceApplyMods = false;
+                _modRecoveryReason = null;
                 return true;
             }
 

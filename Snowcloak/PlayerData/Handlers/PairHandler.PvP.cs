@@ -14,7 +14,7 @@ public sealed partial class PairHandler
             NeedsPvPResume = true;
             _downloadFlight.Cancel();
             _applicationFlight.Cancel();
-            _appliedState.RequireModRecovery();
+            _appliedState.RequireModRecovery("sync resumed after PvP");
         }
         else if (IsVisible && _dalamudUtil.CanReadCharacterObjects)
         {

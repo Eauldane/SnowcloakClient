@@ -63,7 +63,6 @@ public sealed partial class GameStateTracker : IHostedService
             RefreshPlayerSnapshot, FrameGates.Dead, FrameGates.Zoning, FrameGates.Cutscene);
     }
 
-    public bool IsAnythingDrawing => _objectTableCache.IsAnythingDrawing;
     public bool IsInCutscene { get; private set; }
     public bool IsInGpose { get; private set; }
     public bool IsLoggedIn => _loginState.IsLoggedIn;
@@ -123,9 +122,6 @@ public sealed partial class GameStateTracker : IHostedService
 
         _performanceCollector.LogPerformance(this, $"FrameworkOnUpdateInternal+{(isNormalFrameworkUpdate ? "Regular" : "Delayed")}", () =>
         {
-            _objectTableCache.RefreshDrawingState(_sentBetweenAreas);
-            _objectTableCache.FinishDrawingPass();
-
             if (_clientState.IsGPosing && !IsInGpose)
             {
                 LogGposeStart(_logger);

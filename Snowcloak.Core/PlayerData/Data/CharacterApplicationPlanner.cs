@@ -6,33 +6,33 @@ namespace Snowcloak.PlayerData.Data;
 public static class CharacterApplicationPlanner
 {
     public static void ApplyForceModifiers(CharacterDataChangeSet changes, CharacterData? oldData, CharacterData newData,
-        bool forceApplyCustomization, bool forceApplyMods)
+        bool forceApplyCustomization, string? modRecoveryReason)
     {
         ArgumentNullException.ThrowIfNull(changes);
         ArgumentNullException.ThrowIfNull(newData);
 
         oldData ??= new CharacterData();
 
-        if (forceApplyMods)
-            ApplyForcedModChanges(changes, oldData, newData);
+        if (modRecoveryReason != null)
+            ApplyForcedModChanges(changes, oldData, newData, modRecoveryReason);
 
-        if (forceApplyCustomization || forceApplyMods)
+        if (forceApplyCustomization || modRecoveryReason != null)
             ApplyForcedCustomizationChanges(changes, oldData, newData);
     }
 
-    private static void ApplyForcedModChanges(CharacterDataChangeSet changes, CharacterData oldData, CharacterData newData)
+    private static void ApplyForcedModChanges(CharacterDataChangeSet changes, CharacterData oldData, CharacterData newData, string reason)
     {
         foreach (var objectKind in Enum.GetValues<ObjectKind>())
         {
             if (newData.ResourceData.ContainsKey(objectKind) || oldData.ResourceData.ContainsKey(objectKind) || oldData.FileReplacements.ContainsKey(objectKind) && newData.FileReplacements.ContainsKey(objectKind))
             {
                 changes.Add(objectKind, PlayerChanges.ModFiles);
-                changes.Add(objectKind, PlayerChanges.ForcedRedraw);
+                changes.RequestRedraw(objectKind, reason);
             }
         }
 
         changes.Add(ObjectKind.Player, PlayerChanges.ModManip);
-        changes.Add(ObjectKind.Player, PlayerChanges.ForcedRedraw);
+        changes.RequestRedraw(ObjectKind.Player, reason);
     }
 
     private static void ApplyForcedCustomizationChanges(CharacterDataChangeSet changes, CharacterData oldData, CharacterData newData)

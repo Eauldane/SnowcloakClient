@@ -94,9 +94,7 @@ public sealed class VenueRegistrationService : IHostedService, IDisposable
         if (_state == RegistrationFlowState.Idle)
             return;
 
-        // Bail out the moment the player leaves the plot they started on.
-        if (!_plotPresence.TryGetCurrentPlot(out var currentPlot)
-            || !PlotPresenceTracker.IsSameHousingStructure(currentPlot, _pendingPlot))
+        if (!IsInRegistrationArea())
         {
             CancelPendingRegistration(
                 "[Snowcloak] Registration cancelled: you changed areas. Please start registration again from the new plot.");
@@ -120,6 +118,18 @@ public sealed class VenueRegistrationService : IHostedService, IDisposable
             return;
 
         CapturePlacard();
+    }
+
+    private bool IsInRegistrationArea()
+    {
+        // The placard can be reached from the street outside the plot.
+        var location = HousingLocationReader.ReadCurrentLocation();
+        return location.ServerId == _pendingPlot.WorldId
+            && location.TerritoryId == _pendingPlot.TerritoryId
+            && location.WardId == _pendingPlot.WardId
+            && location.DivisionId == _pendingPlot.DivisionId
+            && (!_plotPresence.TryGetCurrentPlot(out var currentPlot)
+                || PlotPresenceTracker.IsSameHousingStructure(currentPlot, _pendingPlot));
     }
 
     private void CapturePlacard()
@@ -193,7 +203,7 @@ public sealed class VenueRegistrationService : IHostedService, IDisposable
 
         if (plot != _pendingPlot.PlotId || (ward.HasValue && ward != _pendingPlot.WardId))
         {
-            CancelPendingRegistration("[Snowcloak] Placard address does not match the tracked plot. Please open the placard for the plot you are standing on.");
+            CancelPendingRegistration($"[Snowcloak] Wrong placard. Start registration again on {_pendingPlot.FriendlyName} and open that plot's placard.");
             return;
         }
 

@@ -21,6 +21,7 @@ public sealed class CharacterDataChangeSet : IEnumerable<KeyValuePair<ObjectKind
     ];
 
     private readonly Dictionary<ObjectKind, HashSet<PlayerChanges>> _changes = [];
+    private readonly Dictionary<ObjectKind, string> _redrawReasons = [];
 
     public static IReadOnlyList<PlayerChanges> ApplyOrder => OrderedChanges;
 
@@ -41,6 +42,14 @@ public sealed class CharacterDataChangeSet : IEnumerable<KeyValuePair<ObjectKind
 
     public bool Contains(ObjectKind kind, PlayerChanges change)
         => _changes.TryGetValue(kind, out var changes) && changes.Contains(change);
+
+    public void RequestRedraw(ObjectKind kind, string reason)
+    {
+        Add(kind, PlayerChanges.ForcedRedraw);
+        _redrawReasons[kind] = reason;
+    }
+
+    public string? RedrawReason(ObjectKind kind) => _redrawReasons.GetValueOrDefault(kind);
 
     public bool ContainsAny(params PlayerChanges[] requestedChanges)
     {

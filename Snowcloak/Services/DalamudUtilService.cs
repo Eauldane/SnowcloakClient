@@ -71,7 +71,6 @@ public sealed partial class DalamudUtilService : IHostedService, IMediatorSubscr
 
     public bool IsWine { get; }
 
-    public bool IsAnythingDrawing => _gameStateTracker.IsAnythingDrawing;
     public bool IsInCutscene => _gameStateTracker.IsInCutscene;
     public bool IsInGpose => _gameStateTracker.IsInGpose;
     public bool IsInPvP => _clientState.IsPvP;

@@ -304,12 +304,6 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
             RefreshFromFramework();
         }
 
-        if (!gposeActor && _dalamudUtil.IsAnythingDrawing)
-        {
-            LogGlobalDrawBlock(Logger, this);
-            return true;
-        }
-
         LogDrawCondition(Logger, this, CurrentDrawCondition);
         return CurrentDrawCondition != GameObjectDrawCondition.None;
     }
@@ -433,9 +427,6 @@ public sealed partial class GameObjectHandler : DisposableMediatorSubscriberBase
 
     [LoggerMessage(EventId = 4002, Level = LogLevel.Debug, Message = "[{Handler}] Changed, Sending CreateCacheObjectMessage")]
     private static partial void LogSendingCreateCacheObjectMessage(ILogger logger, GameObjectHandler handler);
-
-    [LoggerMessage(EventId = 4004, Level = LogLevel.Trace, Message = "[{Handler}] IsBeingDrawn, Global draw block")]
-    private static partial void LogGlobalDrawBlock(ILogger logger, GameObjectHandler handler);
 
     [LoggerMessage(EventId = 4005, Level = LogLevel.Trace, Message = "[{Handler}] IsBeingDrawn, Condition: {Condition}")]
     private static partial void LogDrawCondition(ILogger logger, GameObjectHandler handler, GameObjectDrawCondition condition);

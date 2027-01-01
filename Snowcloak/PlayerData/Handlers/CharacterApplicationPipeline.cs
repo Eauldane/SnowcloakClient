@@ -124,7 +124,7 @@ internal sealed partial class CharacterApplicationPipeline
         }
         catch (InvalidOperationException ex) when (string.Equals(ex.Message, "FileTransferManager is not initialized", StringComparison.Ordinal))
         {
-            _appliedState.RequireModRecovery();
+            _appliedState.RequireModRecovery("file transfers were unavailable");
             LogSkippingDownloadNotInitialized(_handler);
             PublishApplicationState(SnowcloakApplicationState.Failed, "File transfers are not ready.");
         }
@@ -134,7 +134,7 @@ internal sealed partial class CharacterApplicationPipeline
         }
         catch (Exception)
         {
-            _appliedState.RequireModRecovery();
+            _appliedState.RequireModRecovery("retry after download failed");
             PublishApplicationState(SnowcloakApplicationState.Failed, "The appearance application failed.");
             throw;
         }
@@ -231,7 +231,7 @@ internal sealed partial class CharacterApplicationPipeline
                         LogDeferringIncompleteDownload(Logger, _handler.PlayerName, missingCount);
                         Mediator.Publish(new EventMessage(new Event(_handler.PlayerName, Pair.UserData, nameof(PairHandler),
                             EventSeverity.Warning, $"Deferring appearance application: {missingCount} required files are unavailable")));
-                        _appliedState.RequireModRecovery();
+                        _appliedState.RequireModRecovery("retry after missing files");
                         PublishApplicationState(SnowcloakApplicationState.Failed,
                             $"Waiting for {missingCount} required file(s) to become available.");
                         _handler.ScheduleModRecoveryRetry();
@@ -350,7 +350,7 @@ internal sealed partial class CharacterApplicationPipeline
                     return;
                 }
 
-                _appliedState.RequireModRecovery();
+                _appliedState.RequireModRecovery("target was unavailable");
                 PublishApplicationState(SnowcloakApplicationState.Failed, "A required appearance integration rejected the application.");
                 return;
             }
@@ -367,7 +367,8 @@ internal sealed partial class CharacterApplicationPipeline
             {
                 foreach (var kind in updatedData)
                 {
-                    var (attempted, unsupportedReason) = await ApplyCustomizationDataAsync(_handler.ApplicationId, kind, charaData, handler, identity, token).ConfigureAwait(false);
+                    var (attempted, unsupportedReason) = await ApplyCustomizationDataAsync(_handler.ApplicationId, kind,
+                        updatedData.RedrawReason(kind.Key), charaData, handler, identity, token).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
                     if (unsupportedReason != null)
                     {
@@ -415,7 +416,12 @@ internal sealed partial class CharacterApplicationPipeline
         }
         catch (Exception ex)
         {
-            _appliedState.RequireModRecovery();
+            _appliedState.RequireModRecovery(ex switch
+            {
+                DrawTimeoutException draw => $"retry after {draw.Timeout.TotalSeconds:g}s draw timeout",
+                TimeoutException => "retry after provider timeout",
+                _ => "retry after application failed"
+            });
             var handler = _handler.CharaHandler;
             if (handler == null || handler.Address == nint.Zero)
             {
@@ -474,7 +480,7 @@ internal sealed partial class CharacterApplicationPipeline
     }
 
     private async Task<(bool Attempted, string? UnsupportedReason)> ApplyCustomizationDataAsync(Guid applicationId,
-        KeyValuePair<ObjectKind, IReadOnlyList<PlayerChanges>> changes, CharacterData charaData, GameObjectHandler player,
+        KeyValuePair<ObjectKind, IReadOnlyList<PlayerChanges>> changes, string? redrawReason, CharacterData charaData, GameObjectHandler player,
         (ushort Index, nint Address, ulong GameObjectId) identity, CancellationToken token)
     {
         nint ResolveRelatedAddress(Func<nint, nint> getAddress)
@@ -498,7 +504,9 @@ internal sealed partial class CharacterApplicationPipeline
                 return default;
             }
 
-            var unsupportedReason = await _modApplicator.ApplyKindAsync(Logger, handler, changes.Key, changes.Value, charaData, _appliedState, applicationId, token).ConfigureAwait(false);
+            Action? onRedraw = redrawReason == null ? null : () => _handler.LogRedraw(changes.Key, redrawReason);
+            var unsupportedReason = await _modApplicator.ApplyKindAsync(Logger, handler, changes.Key, changes.Value,
+                charaData, _appliedState, applicationId, onRedraw, token).ConfigureAwait(false);
             return (true, unsupportedReason);
         }
         finally

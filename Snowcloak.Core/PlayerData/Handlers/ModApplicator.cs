@@ -59,7 +59,8 @@ public sealed partial class ModApplicator
             target.PenumbraCollection = await _penumbra.CreateTemporaryCollectionAsync(logger, collectionOwnerUid).ConfigureAwait(false);
         await _penumbra.AssignTemporaryCollectionAsync(logger, target.PenumbraCollection, identity.Value).ConfigureAwait(false);
 
-        await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false);
+        if (updateModdedPaths || updateManip)
+            await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
 
         if (updateModdedPaths)
@@ -83,16 +84,16 @@ public sealed partial class ModApplicator
             or PlayerChanges.Pet;
 
     public async Task<string?> ApplyKindAsync(ILogger logger, IGameObjectHandle handle, ObjectKind kind, IReadOnlyCollection<PlayerChanges> changes,
-        CharacterData charaData, PairAppliedState appliedState, Guid applicationId, CancellationToken token)
+        CharacterData charaData, PairAppliedState appliedState, Guid applicationId, Action? onRedraw, CancellationToken token)
     {
-        if (kind == ObjectKind.Player && changes.Any(IsPlayerScopedOptionalChange))
-        {
-            appliedState.HasPlayerScopedOptionalDataApplied = true;
-            appliedState.LastPlayerScopedOptionalAddress = handle.Address;
-        }
-
         var drawWaitStarted = Stopwatch.GetTimestamp();
         try { await _gameState.WaitWhileCharacterIsDrawing(logger, handle, applicationId, 30000, token).ConfigureAwait(false); }
+        catch (TimeoutException error) when (changes.All(IsPlayerScopedOptionalChange))
+        {
+            token.ThrowIfCancellationRequested();
+            logger.LogWarning(error, "Skipping optional changes for {Kind} in application {ApplicationId} because the draw wait timed out", kind, applicationId);
+            return null;
+        }
         finally
         {
             var elapsed = Stopwatch.GetElapsedTime(drawWaitStarted).TotalMilliseconds;
@@ -100,6 +101,12 @@ public sealed partial class ModApplicator
                 logger.LogWarning("Slow CommonSync actor draw wait for {Kind} in application {ApplicationId}: {WaitMs:F0} ms", kind, applicationId, elapsed);
         }
         token.ThrowIfCancellationRequested();
+
+        if (kind == ObjectKind.Player && changes.Any(IsPlayerScopedOptionalChange))
+        {
+            appliedState.HasPlayerScopedOptionalDataApplied = true;
+            appliedState.LastPlayerScopedOptionalAddress = handle.Address;
+        }
 
         var legacyDrawOrder = _commonSync && _domains!.UsesPenumbraAndGlamourer;
         var redrawBeforeAppearance = _commonSync && !legacyDrawOrder && changes.Contains(PlayerChanges.ForcedRedraw) && changes.Contains(PlayerChanges.Appearance);
@@ -109,7 +116,7 @@ public sealed partial class ModApplicator
             await _domains!.ApplyResourceAsync(logger, _owner, handle, kind, resource, _paths, changes.Contains(PlayerChanges.ModFiles),
                 changes.Contains(PlayerChanges.ModManip), applicationId, token).ConfigureAwait(false);
             if (redrawBeforeAppearance)
-                await _domains.RedrawAsync(logger, _owner, handle, kind, applicationId, token, replayAppearance: false).ConfigureAwait(false);
+                await _domains.RedrawAsync(logger, _owner, handle, kind, applicationId, onRedraw, token, replayAppearance: false).ConfigureAwait(false);
         }
         string? unsupportedAppearance = null;
         foreach (var change in CharacterDataChangeSet.GetOrderedChanges(changes))
@@ -152,10 +159,10 @@ public sealed partial class ModApplicator
                     if (redrawBeforeAppearance) break;
                     if (_commonSync)
                     {
-                        var replayError = await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, token, replayAppearance: !legacyDrawOrder).ConfigureAwait(false);
+                        var replayError = await _domains!.RedrawAsync(logger, _owner, handle, kind, applicationId, onRedraw, token, replayAppearance: !legacyDrawOrder).ConfigureAwait(false);
                         unsupportedAppearance ??= replayError;
                     }
-                    else await _penumbra.RedrawAsync(logger, handle, applicationId, token).ConfigureAwait(false);
+                    else await _penumbra.RedrawAsync(logger, handle, applicationId, onRedraw, token).ConfigureAwait(false);
                     break;
 
                 default:

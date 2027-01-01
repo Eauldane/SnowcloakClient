@@ -9,6 +9,8 @@ using Snowcloak.API.Data.Enum;
 using Snowcloak.Configuration;
 using Snowcloak.Core.Appearance;
 using Snowcloak.PlayerData.Handlers;
+using Snowcloak.Services.Events;
+using Snowcloak.Services.Mediator;
 using Newtonsoft.Json.Linq;
 using System.Runtime.CompilerServices;
 
@@ -241,11 +243,13 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
             catch (NotSupportedException) when (AppearanceProvider.Length == 0) { legacy = true; }
         }
         await ApplyResourceAsync(logger, owner, target, ObjectKind.Player, resource, resolvedFiles, true, true, applicationId, token).ConfigureAwait(false);
+        void LogLocalRedraw() => _mediator.Publish(new EventMessage(Event.Redraw((target as GameObjectHandler)?.Name,
+            null, nameof(CommonSyncDomains), ObjectKind.Player, "applying saved appearance")));
         var redrawAfterAppearance = UsesPenumbraAndGlamourer;
-        if (!redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
+        if (!redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, LogLocalRedraw, token, replayAppearance: false).ConfigureAwait(false);
         if (legacy) await ApplyLegacyAppearance(logger, owner, target, ObjectKind.Player, appearance!, applicationId, token).ConfigureAwait(false);
         else await ApplyAppearanceAsync(logger, owner, target, ObjectKind.Player, state, applicationId, token).ConfigureAwait(false);
-        if (redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, token, replayAppearance: false).ConfigureAwait(false);
+        if (redrawAfterAppearance) await RedrawAsync(logger, owner, target, ObjectKind.Player, applicationId, LogLocalRedraw, token, replayAppearance: false).ConfigureAwait(false);
     }
 
     public async Task ApplyResourceAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, byte[]? document, Dictionary<string, string> paths, bool updateFiles, bool updateMetadata, Guid applicationId, CancellationToken token)
@@ -395,7 +399,7 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
         finally { _gate.Release(); }
     }
 
-    public async Task<string?> RedrawAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Guid applicationId, CancellationToken token, bool replayAppearance = true)
+    public async Task<string?> RedrawAsync(ILogger logger, string owner, IGameObjectHandle target, ObjectKind kind, Guid applicationId, Action? onRedraw, CancellationToken token, bool replayAppearance = true)
     {
         byte[]? replay = null; string? legacyReplay = null;
         await WaitForGateAsync(token).ConfigureAwait(false);
@@ -406,9 +410,13 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                 if (lease.Provider is { } provider)
                 {
                     var request = await Request(lease, target, token).ConfigureAwait(false);
-                    await _coordinator.Call(provider, lease.Id, request, () => _coordinator.Redraw(provider, lease.Index, lease.Generation, lease.Id, request), token).ConfigureAwait(false);
+                    await _coordinator.Call(provider, lease.Id, request, () =>
+                    {
+                        Interlocked.Exchange(ref onRedraw, null)?.Invoke();
+                        return _coordinator.Redraw(provider, lease.Index, lease.Generation, lease.Id, request);
+                    }, token).ConfigureAwait(false);
                 }
-                else await _resourceSource.RedrawCommonSyncAsync(logger, target, applicationId, token, () => IsCurrent(lease, target)).ConfigureAwait(false);
+                else await _resourceSource.RedrawCommonSyncAsync(logger, target, applicationId, onRedraw, token, () => IsCurrent(lease, target)).ConfigureAwait(false);
             }
             if (replayAppearance && _leases.TryGetValue((owner, kind, "appearance"), out var appearance)) { replay = appearance.Appearance; legacyReplay = appearance.LegacyAppearance; }
         }
@@ -517,7 +525,10 @@ public sealed partial class CommonSyncDomains : ICommonSyncDomains, IAsyncDispos
                     lease.CollectionRemoved = true;
                 }
                 using var handler = await _handlers.Create(lease.Kind, () => _coordinator.IsCurrent(lease.Index, lease.Generation, lease.Address) ? lease.Address : nint.Zero, false).ConfigureAwait(false);
-                if (handler.Address != nint.Zero) await _resource.RedrawAsync(_logger, handler, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
+                if (handler.Address != nint.Zero)
+                    await _resource.RedrawAsync(_logger, handler, Guid.NewGuid(),
+                        () => _mediator.Publish(new EventMessage(Event.Redraw(handler.Name, null, nameof(CommonSyncDomains),
+                            lease.Kind, "removing synced mods"))), CancellationToken.None).ConfigureAwait(false);
             }
             else if (lease.Domain == "appearance")
             {

@@ -1,4 +1,5 @@
 ﻿using Snowcloak.API.Data;
+using ObjectKind = Snowcloak.API.Data.Enum.ObjectKind;
 
 namespace Snowcloak.Services.Events;
 
@@ -30,8 +31,24 @@ public record Event
     {
     }
 
+    internal static Event Redraw(string? character, UserData? user, string source, ObjectKind kind, string reason)
+    {
+        var target = kind switch
+        {
+            ObjectKind.Player => "player",
+            ObjectKind.MinionOrMount => "minion/mount",
+            ObjectKind.Companion => "companion",
+            ObjectKind.Pet => "pet",
+            _ => kind.ToString()
+        };
+        return new Event(character, user ?? new UserData(string.Empty), source, EventSeverity.Informational,
+            $"Redraw {target} — {reason}");
+    }
+
     public override string ToString()
     {
+        if (string.IsNullOrEmpty(UID) && !string.IsNullOrEmpty(Character))
+            return $"{EventTime:HH:mm:ss.fff}\t[{EventSource}]{{{(int)EventSeverity}}}\t<{Character}> {Message}";
         if (string.IsNullOrEmpty(UID))
             return $"{EventTime:HH:mm:ss.fff}\t[{EventSource}]{{{(int)EventSeverity}}}\t{Message}";
         else

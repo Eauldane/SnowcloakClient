@@ -20,7 +20,7 @@ public interface IPenumbraApply
 
     Task SetManipulationDataAsync(ILogger logger, Guid applicationId, Guid collId, string manipulationData);
 
-    Task RedrawAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, CancellationToken token);
+    Task RedrawAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, Action? onRedraw, CancellationToken token);
 }
 
 public interface IGlamourerIpc : IIpcCaller

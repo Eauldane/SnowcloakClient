@@ -12,12 +12,15 @@ public static class CharacterDataDiffer
     {
         ArgumentNullException.ThrowIfNull(newData);
 
+        var initialSync = oldData == null;
         oldData ??= new CharacterData();
         CharacterDataChangeSet changes = new();
 
         foreach (var objectKind in ObjectKinds)
         {
             CompareFilesAndGlamourer(oldData, newData, objectKind, changes);
+            if (objectKind == ObjectKind.Player)
+                ComparePlayerData(oldData, newData, changes);
             oldData.AppearanceData.TryGetValue(objectKind, out var oldAppearance); newData.AppearanceData.TryGetValue(objectKind, out var newAppearance);
             if (!(oldAppearance ?? []).AsSpan().SequenceEqual(newAppearance ?? [])) changes.Add(objectKind, PlayerChanges.Appearance);
             oldData.ResourceData.TryGetValue(objectKind, out var oldResource); newData.ResourceData.TryGetValue(objectKind, out var newResource);
@@ -32,7 +35,8 @@ public static class CharacterDataDiffer
                 {
                     changes.Add(objectKind, PlayerChanges.ModManip);
                 }
-                changes.Add(objectKind, PlayerChanges.ForcedRedraw);
+                if (changes.RedrawReason(objectKind) == null)
+                    changes.RequestRedraw(objectKind, "mod resources changed");
             }
             CompareDomain(oldData.MorphsData, newData.MorphsData, objectKind, PlayerChanges.Morphs, changes);
             CompareDomain(oldData.TitleData, newData.TitleData, objectKind, PlayerChanges.Title, changes);
@@ -41,10 +45,8 @@ public static class CharacterDataDiffer
             CompareDomain(oldData.StatusDisplaysData, newData.StatusDisplaysData, objectKind, PlayerChanges.Moodles, changes);
             CompareCustomizePlus(oldData, newData, objectKind, changes);
 
-            if (objectKind != ObjectKind.Player)
-                continue;
-
-            ComparePlayerData(oldData, newData, changes);
+            if (initialSync && changes.Contains(objectKind, PlayerChanges.ForcedRedraw))
+                changes.RequestRedraw(objectKind, "initial sync");
         }
 
         return changes;
@@ -67,14 +69,17 @@ public static class CharacterDataDiffer
         {
             changes.Add(objectKind, PlayerChanges.ModFiles);
             changes.Add(objectKind, PlayerChanges.Appearance);
-            changes.Add(objectKind, PlayerChanges.ForcedRedraw);
+            var reason = hasNewFiles ? "mod files added" : "mod files removed";
+            if (hasNewFiles == hasOldFiles)
+                reason = hasNewGlamourer ? "appearance added" : "appearance removed";
+            changes.RequestRedraw(objectKind, reason);
             return;
         }
 
         if (hasOldFiles && hasNewFiles && oldFiles != null && newFiles != null && !FileReplacementsEqual(oldFiles, newFiles))
         {
             changes.Add(objectKind, PlayerChanges.ModFiles);
-            changes.Add(objectKind, PlayerChanges.ForcedRedraw);
+            changes.RequestRedraw(objectKind, "mod files changed");
         }
 
         if (hasOldGlamourer && hasNewGlamourer && !string.Equals(oldGlamourer, newGlamourer, StringComparison.Ordinal))
@@ -102,7 +107,8 @@ public static class CharacterDataDiffer
         if (!string.Equals(oldData.ManipulationData, newData.ManipulationData, StringComparison.Ordinal))
         {
             changes.Add(ObjectKind.Player, PlayerChanges.ModManip);
-            changes.Add(ObjectKind.Player, PlayerChanges.ForcedRedraw);
+            changes.RequestRedraw(ObjectKind.Player, changes.RedrawReason(ObjectKind.Player) is { } reason
+                ? reason + " + metadata" : "mod metadata changed");
         }
 
         if (!string.Equals(oldData.HeelsData, newData.HeelsData, StringComparison.Ordinal))

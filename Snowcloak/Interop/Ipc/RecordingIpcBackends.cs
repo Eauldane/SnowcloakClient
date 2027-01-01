@@ -66,14 +66,14 @@ internal sealed class RecordingPenumbraIpc(IPenumbraIpc inner, IpcTraceRecorder 
         await inner.RemoveTemporaryCollectionAsync(logger, applicationId, collId).ConfigureAwait(false);
     }
 
-    public async Task RedrawAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, CancellationToken token)
+    public async Task RedrawAsync(ILogger logger, IGameObjectHandle handler, Guid applicationId, Action? onRedraw, CancellationToken token)
     {
         if (recorder.IsCapturing)
         {
             recorder.Record(new PenumbraRedraw(recorder.Application(applicationId), recorder.Handle(handler.Address)));
         }
 
-        await inner.RedrawAsync(logger, handler, applicationId, token).ConfigureAwait(false);
+        await inner.RedrawAsync(logger, handler, applicationId, onRedraw, token).ConfigureAwait(false);
     }
 
     public Task ConvertTextureFiles(ILogger logger, Dictionary<string, (TextureType TextureType, string[] Duplicates)> textures, IProgress<(string, int)> progress, CancellationToken token)

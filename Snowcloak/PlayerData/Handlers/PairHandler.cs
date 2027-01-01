@@ -120,7 +120,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             _penumbraCollection = Guid.Empty;
             if (_appliedState.CachedData != null || Pair.LastReceivedCharacterData != null)
             {
-                _appliedState.RequireModRecovery();
+                _appliedState.RequireModRecovery("Penumbra initialized");
             }
             if (!IsVisible && _charaHandler != null)
             {
@@ -134,8 +134,8 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         {
             if (message.RequiredProviderChanged)
             {
-                _appliedState.RequireModRecovery();
-                _appliedState.RedrawOnNextApplication = true;
+                _appliedState.RequireModRecovery("sync provider changed");
+                _appliedState.PendingRedrawReason = "sync provider changed";
             }
             ScheduleIpcReapply();
         });
@@ -150,7 +150,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         {
             if (msg.GameObjectHandler == _charaHandler)
             {
-                _appliedState.RedrawOnNextApplication = true;
+                _appliedState.PendingRedrawReason = "class or job changed";
             }
         });
         Mediator.Subscribe<CombatOrPerformanceEndMessage>(this, (msg) =>
@@ -167,7 +167,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             if (ShouldHoldApplicationForCombatOrPerformance())
             {
                 var interrupted = PendingApplicationTask is { IsCompleted: false };
-                if (interrupted) _appliedState.RequireModRecovery();
+                if (interrupted) _appliedState.RequireModRecovery("combat or performance interrupted sync");
                 if (Pair.LastReceivedCharacterData is { } latest)
                     _dataReceivedInDowntime = new(Guid.NewGuid(), latest, interrupted || (_dataReceivedInDowntime?.Forced ?? false));
                 _downloadFlight.Cancel();
@@ -228,6 +228,9 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
 
     internal void RearmVisibilityTracking() => _visibilityService.RearmTracking(this);
 
+    internal void LogRedraw(ObjectKind kind, string reason)
+        => Mediator.Publish(new EventMessage(Event.Redraw(PlayerName, Pair.UserData, nameof(PairHandler), kind, reason)));
+
     internal void StopVisibleApplication()
     {
         IsVisible = false;
@@ -235,7 +238,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         _applicationFlight.Cancel();
         if (_ipcManager.Domains.UsesNativeResources
             && (_appliedState.CachedData?.ResourceData.Count > 0 || Pair.LastReceivedCharacterData?.ResourceData.Count > 0))
-            _appliedState.RequireModRecovery();
+            _appliedState.RequireModRecovery("back in view");
     }
 
     internal void ResetModRecoveryRetry()
@@ -330,7 +333,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             Mediator.Publish(new EventMessage(new Event(PlayerName, Pair.UserData, nameof(PairHandler), EventSeverity.Warning,
                 "Cannot apply character data: Receiving Player is in an invalid state, deferring application")));
             LogReceivedInvalidState(Logger, _charaHandler == null, PlayerCharacter == IntPtr.Zero);
-            _appliedState.RequireModRecovery();
+            _appliedState.RequireModRecovery("character became available");
             // Defer: RetryDeferredApplicationIfReady (framework tick) re-attempts once the
             // character reaches a valid/ready state, instead of bouncing the visibility service.
             HasDeferredApplication = true;
@@ -356,7 +359,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
             return;
         }
 
-        var modRecoveryGeneration = _appliedState.CaptureModRecoveryGeneration();
+        var (modRecoveryGeneration, modRecoveryReason) = _appliedState.CaptureModRecovery();
         var forceApplyMods = modRecoveryGeneration != 0;
 
         LogApplyingData(Logger, this, forceApplyCustomization, forceApplyMods);
@@ -386,12 +389,12 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
 
         var charaDataToUpdate = CharacterDataDiffer.Diff(_appliedState.CachedData, characterData, _ipcManager.Domains.UsesNativeResources);
         CharacterApplicationPlanner.ApplyForceModifiers(charaDataToUpdate, _appliedState.CachedData, characterData,
-            forceApplyCustomization, forceApplyMods);
+            forceApplyCustomization, modRecoveryReason);
 
-        if (_appliedState.RedrawOnNextApplication && charaDataToUpdate.TryGetValue(ObjectKind.Player, out _))
+        if (_appliedState.PendingRedrawReason is { } pendingReason && charaDataToUpdate.TryGetValue(ObjectKind.Player, out _))
         {
-            charaDataToUpdate.Add(ObjectKind.Player, PlayerChanges.ForcedRedraw);
-            _appliedState.RedrawOnNextApplication = false;
+            charaDataToUpdate.RequestRedraw(ObjectKind.Player, modRecoveryReason ?? pendingReason);
+            _appliedState.PendingRedrawReason = null;
         }
 
         LogCharacterDataChanges(charaDataToUpdate);
@@ -565,7 +568,7 @@ public sealed partial class PairHandler : DisposableMediatorSubscriberBase, IAsy
         _applicationFlight.Cancel(); _downloadFlight.Cancel();
         _dataReceivedInDowntime = null;
         _appliedState.UnsupportedAppearances = _appliedState.UnsupportedAppearances.Clear();
-        _appliedState.CachedData = null; _appliedState.RequireModRecovery();
+        _appliedState.CachedData = null; _appliedState.RequireModRecovery("environment restored");
     }
 
     private void CompleteDisposal(string? name)
