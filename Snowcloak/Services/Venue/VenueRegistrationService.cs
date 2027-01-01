@@ -317,7 +317,9 @@ public sealed class VenueRegistrationService : IHostedService, IDisposable
                 new[] { "Bezirk" },
                 new[] { "Grundstück" },
                 new[] { "Besitzer", "Eigentümer" },
-                new[] { "Freie Gesellschaft" }),
+                new[] { "Freie Gesellschaft" },
+                WardPattern: @"([0-9０-９]+)\.\s*Bezirk\b",
+                PlotPattern: @"\bBezirk\s*,\s*(?:Hausnummer\s+)?([0-9０-９]+)"),
             ClientLanguage.French => new PlacardKeywords(
                 new[] { "Secteur" },
                 new[] { "Parcelle", "Terrain" },
